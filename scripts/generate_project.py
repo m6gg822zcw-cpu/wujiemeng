@@ -22,7 +22,7 @@ def refs(values):
     return "(" + ", ".join(values) + ("," if values else "") + ")"
 
 def settings(values):
-    return "{ " + " ".join(f"{k} = {q(v)};" for k, v in values.items()) + " }"
+    return "{ " + " ".join(f"{q(k) if '[' in k else k} = {q(v)};" for k, v in values.items()) + " }"
 
 def file(path, kind, tree="<group>"):
     return obj("file:" + path, f"isa = PBXFileReference; lastKnownFileType = {kind}; path = {q(path)}; sourceTree = {q(tree)};")
@@ -113,6 +113,7 @@ project_configs = configs("project", {
 app_configs = configs("app", {
     "PRODUCT_NAME": "$(TARGET_NAME)", "PRODUCT_BUNDLE_IDENTIFIER": "com.wujie.artiststudio",
     "INFOPLIST_FILE": "App/Info.plist", "TARGETED_DEVICE_FAMILY": "1,2", "CODE_SIGN_STYLE": "Automatic",
+    "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": "Tests/Simulator.entitlements",
     "SWIFT_OBJC_BRIDGING_HEADER": "App/Bridge.h", "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
     "LD_RUNPATH_SEARCH_PATHS": "$(inherited) @executable_path/Frameworks",
     "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator", "SUPPORTS_MACCATALYST": "NO",
