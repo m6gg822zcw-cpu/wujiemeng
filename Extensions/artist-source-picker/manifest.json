@@ -1,0 +1,9 @@
+{
+  "apiVersion": 1,
+  "kind": "plugin",
+  "identifier": "wujie.artist-source-picker",
+  "name": "无间梦境 · 画师串来源",
+  "version": "1.0.0",
+  "hooks": ["analysis"],
+  "entry": "sources.js"
+}

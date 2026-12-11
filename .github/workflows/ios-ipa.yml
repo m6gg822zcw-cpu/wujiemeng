@@ -1,0 +1,38 @@
+name: Build iOS IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check project
+        run: |
+          xcodebuild -version
+          python3 scripts/verify_project.py
+      - name: Run iOS unit and API contract tests
+        run: bash scripts/test-ios.sh
+      - name: Build unsigned IPA
+        run: bash scripts/build-unsigned.sh
+      - name: Upload IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: WujieAtelier-unsigned-IPA
+          path: |
+            build/WujieAtelier-unsigned.ipa
+            build/WujieAtelier-unsigned.ipa.sha256
+          if-no-files-found: error
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOS-build-diagnostics
+          path: |
+            build/*.log
+            build/*.xcresult
+          if-no-files-found: ignore

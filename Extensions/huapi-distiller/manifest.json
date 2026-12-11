@@ -1,0 +1,1 @@
+{"apiVersion":1,"kind":"plugin","name":"画皮 · 画风蒸馏器","identifier":"huapi.style-distiller","version":"1.0.0","hooks":["analysis","review"],"entry":"distiller.js"}

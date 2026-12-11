@@ -1,0 +1,943 @@
+import XCTest
+import UIKit
+@testable import WujieAtelier
+
+final class StudioTests: XCTestCase {
+    func testWeightCompilationAndContentSeparation() throws {
+        let a = ArtistRecord(tag: "example artist", source: "https://example.com/artist", evidence: "example artist", note: "")
+        let recipe = Recipe(name: "test", artists: [ArtistWeight(id: a.id, weight: 0.8)],
+                            scene: "1girl, solo", style: "watercolor", negative: "blurry", analysis: "")
+        XCTAssertEqual(try PromptBuilder.build(recipe, library: [a]), "0.80::artist:example artist::, watercolor, 1girl, solo")
+    }
+    func testMissingAndDuplicateArtistsAreRejected() {
+        let id = UUID()
+        let a = ArtistRecord(id: id, tag: "example", source: "", evidence: "", note: "")
+        var recipe = Recipe(name: "", artists: [ArtistWeight(id: id, weight: 1)], scene: "solo", style: "", negative: "", analysis: "")
+        XCTAssertThrowsError(try PromptBuilder.build(recipe, library: []))
+        recipe.artists.append(ArtistWeight(id: id, weight: 2))
+        XCTAssertThrowsError(try PromptBuilder.build(recipe, library: [a]))
+        recipe.artists = [ArtistWeight(id: id, weight: .nan)]
+        XCTAssertThrowsError(try PromptBuilder.build(recipe, library: [a]))
+    }
+    func testInvalidTagDoesNotInjectWeights() {
+        for tag in ["", "alice, bob", "1.5::artist::", "artist\ninjection", "{artist}"] {
+            XCTAssertThrowsError(try PromptBuilder.validTag(tag))
+        }
+    }
+    func testNAIPayloadUsesBothV4CaptionsAndOneSample() throws {
+        var s = Settings()
+        s.seed = 987
+        let p = try NAIRequest.payload(prompt: "1girl", negative: "blurry", settings: s)
+        let parameters = try XCTUnwrap(p["parameters"] as? [String: Any])
+        let positive = try XCTUnwrap(parameters["v4_prompt"] as? [String: Any])
+        let caption = try XCTUnwrap(positive["caption"] as? [String: Any])
+        let negative = try XCTUnwrap(parameters["v4_negative_prompt"] as? [String: Any])
+        let uc = try XCTUnwrap(negative["caption"] as? [String: Any])
+        XCTAssertEqual(caption["base_caption"] as? String, "1girl")
+        XCTAssertEqual(uc["base_caption"] as? String, "blurry")
+        XCTAssertEqual(parameters["n_samples"] as? Int, 1)
+        XCTAssertEqual(parameters["seed"] as? UInt32, 987)
+        XCTAssertEqual(parameters["qualityToggle"] as? Bool, false)
+        XCTAssertNil(parameters["reference_image"])
+        s.width = 831
+        XCTAssertThrowsError(try NAIRequest.payload(prompt: "x", negative: "", settings: s))
+    }
+    func testEndpointAndHTTPSValidation() throws {
+        XCTAssertEqual(try APIURL.endpoint("https://example.com/v1/", path: "/chat/completions").absoluteString,
+                       "https://example.com/v1/chat/completions")
+        for bad in ["http://example.com", "https://user:secret@example.com", "https://example.com?key=x"] {
+            XCTAssertThrowsError(try APIURL.endpoint(bad, path: "models"))
+        }
+    }
+    func testZIPStoredDeflatedAndDataDescriptor() throws {
+        for name in ["stored", "deflated", "descriptor"] {
+            let data = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: name, withExtension: "zip")))
+            let extracted = try ZipImage.extract(data)
+            XCTAssertNotNil(UIImage(data: extracted))
+        }
+    }
+    func testCorruptedZIPFails() throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "corrupt", withExtension: "zip"))
+        XCTAssertThrowsError(try ZipImage.extract(Data(contentsOf: url)))
+        XCTAssertThrowsError(try ZipImage.extract(Data("not a zip".utf8)))
+    }
+}
+
+final class MockProtocol: URLProtocol {
+    static var handler: ((URLRequest) throws -> (Int, Data))?
+    static var requests = 0
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        do {
+            Self.requests += 1
+            guard let handler = Self.handler else { throw StudioError("missing mock handler") }
+            let (status, data) = try handler(request)
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+    override func stopLoading() {}
+}
+
+final class APITests: XCTestCase {
+    private func client() -> APIClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockProtocol.self]
+        return APIClient(session: URLSession(configuration: config))
+    }
+    override func setUp() {
+        MockProtocol.requests = 0
+        MockProtocol.handler = nil
+    }
+    func testLocalModelCacheUsesExactInputsAndSkipsPaidRequestsAfterRelaunch() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file); MockProtocol.handler = nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockProtocol.self]
+        let session = URLSession(configuration: config)
+        let cache = ModelCache(file: file)
+        let api = APIClient(session: session, cache: cache)
+        var s = Settings()
+        s.model = "vision-one"
+        let messages: [[String: Any]] = [["role":"user", "content":"compare brushwork"]]
+        MockProtocol.handler = { _ in
+            (200, Data(#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"layered strokes"}}]}"#.utf8))
+        }
+        _ = try await api.completion(messages: messages, tools: [], settings: s, key: "first", reuse: .opinion, referenceScope: "image-A")
+        _ = try await api.completion(messages: messages, tools: [], settings: s, key: "first", reuse: .opinion, referenceScope: "image-A")
+        XCTAssertEqual(MockProtocol.requests, 1)
+        let afterRelaunch = APIClient(session: session, cache: ModelCache(file: file))
+        _ = try await afterRelaunch.completion(messages: messages, tools: [], settings: s, key: "first", reuse: .opinion, referenceScope: "image-A")
+        XCTAssertEqual(MockProtocol.requests, 1)
+        _ = try await api.completion(messages: messages, tools: [], settings: s, key: "first", reuse: .opinion, referenceScope: "image-B")
+        _ = try await api.completion(messages: messages, tools: [], settings: s, key: "other-key", reuse: .opinion, referenceScope: "image-A")
+        s.model = "vision-two"
+        _ = try await api.completion(messages: messages, tools: [], settings: s, key: "first", reuse: .opinion, referenceScope: "image-A")
+        s.systemAddition = "changed preset"
+        _ = try await api.completion(messages: messages, tools: [], settings: s, key: "first", reuse: .opinion, referenceScope: "image-A")
+        XCTAssertEqual(MockProtocol.requests, 5)
+        s.useModelCache = false
+        _ = try await api.completion(messages: messages, tools: [], settings: s, key: "first", reuse: .opinion, referenceScope: "image-A")
+        XCTAssertEqual(MockProtocol.requests, 6)
+        let stats = await cache.stats()
+        XCTAssertEqual(stats.hits, 1)
+        try await cache.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testMemoizedPlansExcludeWritesAndInvalidReplies() {
+        func reply(_ name: String, _ args: String) -> [String: Any] {
+            ["tool_calls":[["id":"c", "type":"function", "function":["name":name,"arguments":args]]]]
+        }
+        XCTAssertNotNil(ModelCacheUse.searchPlan.reusablePart(of: reply("find_artists","{}")))
+        XCTAssertNil(ModelCacheUse.searchPlan.reusablePart(of: reply("generate_test","{}")))
+        XCTAssertNil(ModelCacheUse.searchPlan.reusablePart(of: reply("assemble_recipe","{}")))
+        XCTAssertNil(ModelCacheUse.searchPlan.reusablePart(of: reply("save_artist","{}")))
+        XCTAssertNotNil(ModelCacheUse.sceneTags.reusablePart(of: reply("apply_scene_tags", #"{"tags":["rain"]}"#)))
+        XCTAssertNil(ModelCacheUse.sceneTags.reusablePart(of: reply("apply_scene_tags", #"{"tags":[]}"#)))
+        XCTAssertNil(ModelCacheUse.opinion.reusablePart(of: ["content": "", "refusal": "unavailable"]))
+    }
+
+    func testCompletionPreservesToolCall() async throws {
+        let json = """
+        {"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_page","arguments":"{}"}}]}}]}
+        """
+        MockProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/v1/chat/completions")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-key")
+            return (200, Data(json.utf8))
+        }
+        var s = Settings()
+        s.model = "vision-tools"
+        let result = try await client().completion(messages: [["role": "user", "content": "test"]],
+                                                   tools: [], settings: s, key: "test-key")
+        let calls = try XCTUnwrap(result["tool_calls"] as? [[String: Any]])
+        XCTAssertEqual(calls.first?["id"] as? String, "c1")
+    }
+    func testGenerateDecodesZIP() async throws {
+        let fixture = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: "deflated", withExtension: "zip")))
+        MockProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/ai/generate-image")
+            return (201, fixture)
+        }
+        let data = try await client().generate(prompt: "solo", negative: "", settings: Settings(), key: "test")
+        XCTAssertNotNil(UIImage(data: data))
+        XCTAssertEqual(MockProtocol.requests, 1)
+    }
+    func testHTTPErrorDoesNotExposeSecretOrRetryGeneration() async {
+        MockProtocol.handler = { _ in (429, Data("echoed-super-secret".utf8)) }
+        do {
+            _ = try await client().generate(prompt: "solo", negative: "", settings: Settings(), key: "echoed-super-secret")
+            XCTFail("expected failure")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("429"))
+            XCTAssertFalse(error.localizedDescription.contains("echoed-super-secret"))
+        }
+        XCTAssertEqual(MockProtocol.requests, 1)
+    }
+}
+
+final class RevisionTests: XCTestCase {
+    func testFullV5AndLegacyPayloads() throws {
+        var s = Settings()
+        XCTAssertEqual(s.naiModel, "nai-diffusion-5-full")
+        for (id,version) in [("nai-diffusion-5-full",4),("nai-diffusion-4-5-full",3),("nai-diffusion-4-full",3)] {
+            s.naiModel = id
+            let request = try NAIRequest.payload(prompt: "1.2::artist:example::", negative: "blurry", settings: s)
+            XCTAssertEqual(request["model"] as? String, id)
+            let params = try XCTUnwrap(request["parameters"] as? [String: Any])
+            XCTAssertEqual(params["params_version"] as? Int, version)
+            XCTAssertEqual(params["noise_schedule"] as? String, "karras")
+            XCTAssertNil(params["sm"])
+            XCTAssertNotNil(params["v4_prompt"])
+            XCTAssertNotNil(params["v4_negative_prompt"])
+        }
+    }
+    func testMigrationKeepsParameters() {
+        var s = Settings()
+        s.codexURL = "https://tags.gallery/zh-cn/v4-5?s=score"
+        s.naiModel = "nai-diffusion-4-5-full"
+        s.steps = 25
+        s.scale = 4.8
+        s.migrateFromV1()
+        XCTAssertEqual(s.codexURL, "https://novelai.quicktagcloud.com/")
+        XCTAssertEqual(s.naiModel, Settings.full5)
+        XCTAssertEqual(s.steps,25)
+        XCTAssertEqual(s.scale,4.8)
+    }
+    func testHistoryBoundKeepsToolPairs() {
+        var history: [[String:Any]] = [["role":"system"],["role":"user","content":"reference"]]
+        for n in 0..<80 {
+            history.append(["role":"assistant","id":n])
+            history.append(["role":"tool","id":n])
+            history.append(["role":"user","content":"image\(n)"])
+            AgentEngine.trimHistory(&history)
+        }
+        XCTAssertEqual(history.count,17)
+        XCTAssertEqual(history[1]["content"] as? String,"reference")
+        XCTAssertEqual(history.last?["content"] as? String,"image79")
+        for i in stride(from: 2, through: 14, by: 2) {
+            XCTAssertEqual(history[i]["id"] as? Int,history[i+1]["id"] as? Int)
+        }
+    }
+    func testImageDownsampling() throws {
+        let f = UIGraphicsImageRendererFormat()
+        f.scale = 1
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 2500, height: 800), format:f).pngData { _ in }
+        let small = try XCTUnwrap(ImageLoader.load(png, limit: 420))
+        XCTAssertLessThanOrEqual(small.size.width,420)
+        XCTAssertNil(ImageLoader.load(Data(),limit: 420))
+    }
+}
+
+import WebKit
+
+final class AtlasTests: XCTestCase {
+    @MainActor func testQuickTagCloudSearchAndDetail() async throws {
+        let browser = BrowserEngine()
+        browser.webView.frame = CGRect(x: 0, y: 0, width: 390, height: 780)
+        let fixture = """
+        <select id="codexSelect" onchange="document.querySelector('#codexBtnText').textContent=this.selectedOptions[0].text"><option>v5</option><option>v4.5</option></select><span id="codexBtnText">v5</span>
+        <input type="search" id="search" oninput="document.querySelector('.card-title').textContent=this.value">
+        <article class="card"><h3 class="card-title">Example</h3>
+        <button class="card-detail-btn" onclick="const x=document.querySelector('#lightbox');x.hidden=false;x.classList.add('is-open');">查看详情</button>
+        <div class="card-tags">artist:example</div></article>
+        <div id="lightbox" hidden><h2 id="lightboxTitle">画师串</h2>
+        <pre id="lightboxTags">1.2::artist:example::, 0.8::artist:second::, <span class="tag-zh-en">watercolor</span><span class="tag-zh-zh">水彩</span></pre>
+        <pre id="lightboxNegative">blurry</pre></div>
+        """
+        browser.webView.loadHTMLString(fixture, baseURL: URL(string: Settings.atlas))
+        for _ in 0..<100 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            if !browser.webView.isLoading, browser.webView.url != nil { break }
+        }
+        let page = try await browser.snapshot()
+        XCTAssertTrue((page["books"] as? [String] ?? []).contains("v4.5"))
+        try await browser.selectCodex("v4.5")
+        let switched = try await browser.snapshot()
+        XCTAssertEqual(switched["book"] as? String,"v4.5")
+        let inputs = try XCTUnwrap(page["elements"] as? [[String: Any]])
+        let search = try XCTUnwrap(inputs.first { $0["inputType"] as? String == "search" }?["id"] as? String)
+        try await browser.fill(search, value: "example")
+        let results = try await browser.snapshot()
+        let cards = try XCTUnwrap(results["cards"] as? [[String:Any]])
+        XCTAssertEqual(cards.first?["title"] as? String,"example")
+        try await browser.click(XCTUnwrap(cards.first?["detailID"] as? String))
+        let detail = try await browser.snapshot()
+        let weights = try XCTUnwrap(detail["weights"] as? [[String: Any]])
+        XCTAssertEqual(weights.count,2)
+        XCTAssertEqual(weights.first?["weight"] as? Double,1.2)
+        XCTAssertEqual(weights.last?["tag"] as? String,"artist:second")
+        XCTAssertEqual(detail["positive"] as? String,"1.2::artist:example::, 0.8::artist:second::, watercolor")
+        XCTAssertEqual(detail["negative"] as? String,"blurry")
+        XCTAssertNoThrow(try browser.evidence(for:"artist:example"))
+        XCTAssertThrowsError(try browser.evidence(for:"invented"))
+    }
+}
+
+final class PersistenceStressTests: XCTestCase {
+    func testRapidSavesRestoreNewestRevision() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let writer = StateWriter(write: { state in
+            try JSONEncoder().encode(state).write(to: file, options: .atomic)
+        }, failure: { XCTFail($0) })
+        var state = SavedState()
+        for index in 0..<500 {
+            state.logs.append(RunLog(kind: "test", text: String(index)))
+            writer.submit(state)
+        }
+        await writer.flush()
+        let saved = try JSONDecoder().decode(SavedState.self, from: Data(contentsOf: file))
+        XCTAssertEqual(saved.logs.count,500)
+        XCTAssertEqual(saved.logs.last?.text,"499")
+    }
+
+    @MainActor func testReleasingBrowserAfterMemoryPressure() {
+        let browser = BrowserEngine()
+        XCTAssertFalse(browser.requested)
+        XCTAssertFalse(browser.hasPage)
+        browser.attach()
+        let original = browser.webView
+        browser.releasePage()
+        XCTAssertNil(original.navigationDelegate)
+        XCTAssertFalse(browser.requested)
+        XCTAssertFalse(original === browser.webView)
+    }
+}
+
+final class RecipeWorkflowTests: XCTestCase {
+    private func sessionForRecipeTests() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    private func reply(_ tool: String, _ args: [String: Any]) throws -> (Int, Data) {
+        let encoded = try JSONSerialization.data(withJSONObject: args)
+        let call: [String: Any] = ["id": UUID().uuidString, "type": "function",
+                                   "function": ["name":tool, "arguments":String(decoding: encoded, as: UTF8.self)]]
+        return (200, try JSONSerialization.data(withJSONObject: ["choices":[["message":["role":"assistant","tool_calls":[call]]]]]))
+    }
+
+    @MainActor func testSavedArtistSurvivesBrowsingAndNextImageStartsEmpty() async throws {
+        let store = StudioStore()
+        let previousSettings = store.settings, previousGoal = store.goal, previousSelection = store.currentRecipeID
+        defer {
+            store.settings = previousSettings; store.goal = previousGoal; store.currentRecipeID = previousSelection
+            MockProtocol.handler = nil
+        }
+        store.settings = Settings()
+        store.settings.model = "assembly-budget-test"
+        store.settings.useModelCache = false
+        store.settings.maxRounds = 5
+        store.goal = "分析本图线条"
+        try store.addRecipe(Recipe(name:"selected", artists:[], scene:"old scene", style:"", negative:"", analysis:""))
+        let browser = BrowserEngine()
+        browser.webView.loadHTMLString("""
+        <select id="codexSelect"><option>v5</option></select><div id="lightbox" class="is-open">
+        <pre id="lightboxTags">1.27::artist:budget-artist::, watercolor</pre></div>
+        """, baseURL: URL(string: Settings.atlas))
+        for _ in 0..<100 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            if !browser.webView.isLoading, browser.hasPage { break }
+        }
+        _ = try await browser.snapshot()
+        let agent = AgentEngine(store: store, browser: browser, api: APIClient(session: sessionForRecipeTests()), readKey: { _ in "fixture" })
+        var requests = 0
+        MockProtocol.handler = { _ in
+            requests += 1
+            if requests == 1 { return try self.reply("save_artist", ["tag":"artist:budget-artist"]) }
+            // A provider that keeps returning browsing calls despite the narrowed tool list.
+            return try self.reply("read_page", [:])
+        }
+        agent.start(optimizingCurrent: true)
+        for _ in 0..<300 where agent.running { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(requests, 5)
+        XCTAssertEqual(store.state.recipes.count, 2, store.notice)
+        XCTAssertEqual(store.prompt, "1.27::artist:budget-artist::")
+        XCTAssertTrue(store.recipe?.name.hasPrefix("待完善") == true)
+        XCTAssertTrue(store.state.logs.contains { $0.kind == "组装" })
+        XCTAssertEqual(agent.attempts, 0)
+        store.settings.maxRounds = 1
+        store.notice = ""
+        agent.start()
+        for _ in 0..<100 where agent.running { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(store.state.recipes.count, 2, "New independent task unexpectedly recovered an older draft")
+        XCTAssertTrue(store.notice.contains("本轮未保存"), store.notice)
+    }
+
+    @MainActor func testLookupReservesRoomForAssemblyAndReview() async throws {
+        let store = StudioStore()
+        let old = store.settings, goal = store.goal, selection = store.currentRecipeID
+        defer { store.settings = old; store.goal = goal; store.currentRecipeID = selection; MockProtocol.handler = nil }
+        store.settings = Settings()
+        store.settings.model = "review-budget-test"
+        store.settings.useModelCache = false
+        store.settings.maxRounds = 4
+        store.goal = "雨中水彩"
+        store.extensions = [AnalysisExtension(name:"复核",kind:.skill,hooks:[.review],source:"检查画师权重")]
+        let record = try store.addArtist(tag:"budget-review",source:"https://example.org/a",evidence:"artist:budget-review",note:"watercolor")
+        var requests = 0
+        MockProtocol.handler = { request in
+            requests += 1
+            var data = request.httpBody
+            if data == nil, let stream = request.httpBodyStream {
+                stream.open(); defer { stream.close() }
+                var bytes = [UInt8](repeating: 0, count: 8192), result = Data()
+                while true { let n = stream.read(&bytes, maxLength: bytes.count); if n <= 0 { break }; result.append(contentsOf: bytes.prefix(n)) }
+                data = result
+            }
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(data)) as? [String:Any])
+            let tools = try XCTUnwrap(body["tools"] as? [[String:Any]])
+            if requests == 1 { return try self.reply("find_artists", ["query":"watercolor"]) }
+            if requests <= 3 {
+                XCTAssertEqual(tools.count, 1)
+                let fn = try XCTUnwrap(tools.first?["function"] as? [String:Any])
+                XCTAssertEqual(fn["name"] as? String, "assemble_recipe")
+                let schema = try XCTUnwrap(fn["parameters"] as? [String:Any])
+                XCTAssertTrue((schema["required"] as? [String])?.contains("parameters") == true)
+                let args: [String:Any] = ["name":requests == 2 ? "草案" : "定稿","scene":"rain","style":"watercolor",
+                    "artists":[["id":record.id.uuidString,"weight":requests == 2 ? 1.20 : 1.35] as [String:Any]],
+                    "parameters":["width":832,"height":1216,"steps":23,"scale":5.0,"sampler":"k_euler","seed":42] as [String:Any]]
+                if requests == 3 {
+                    let content = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
+                    return (200, try JSONSerialization.data(withJSONObject: ["choices":[["message":["role":"assistant","content":"```json\n" + content + "\n```"]]]]))
+                }
+                return try self.reply("assemble_recipe", args)
+            }
+            return try self.reply("finish", ["summary":"完成"])
+        }
+        let agent = AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),readKey:{ _ in "fixture" })
+        agent.start()
+        for _ in 0..<100 where agent.running { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(store.state.recipes.count,1,store.notice)
+        XCTAssertEqual(store.recipe?.name,"定稿")
+        XCTAssertEqual(store.prompt,"1.35::artist:budget-review::, watercolor, rain")
+        XCTAssertEqual(requests,4)
+        XCTAssertEqual(agent.attempts,0)
+    }
+
+
+    @MainActor func testAssemblyRequiresArtistAndParametersFromThisRun() async throws {
+        let store = StudioStore()
+        let agent = AgentEngine(store: store, browser: BrowserEngine())
+        let artist = try store.addArtist(tag: "example", source: "https://tags.gallery/", evidence: "example", note: "")
+        let settings = Settings()
+        let params: [String:Any] = ["width":1216,"height":832,"steps":27,"scale":4.5,"sampler":"k_euler","seed":123]
+        var args: [String:Any] = ["name":"new", "scene":"rain", "artists":[], "parameters":params]
+        try store.addRecipe(Recipe(name:"legacy", artists:[], scene:"untouched",style:"",negative:"",analysis:""))
+        do { _ = try await agent.execute("finish", args:["summary":"done"], settings:settings); XCTFail("stale recipe") } catch {}
+        do { _ = try await agent.execute("assemble_recipe",args:args,settings:settings); XCTFail("empty artists") } catch {}
+        XCTAssertEqual(store.state.recipes.count,1)
+        args["artists"] = [["id":artist.id.uuidString,"weight":1.35] as [String:Any]]
+        _ = try await agent.execute("assemble_recipe",args:args,settings:settings)
+        let recipe = try XCTUnwrap(store.recipe)
+        let shot = recipe.withSceneTags("snow, night")
+        let prompt = try PromptBuilder.build(shot,library:store.state.artists)
+        XCTAssertEqual(prompt,"1.35::artist:example::, snow, night")
+        XCTAssertEqual(recipe.scene,"rain")
+        let applied = try XCTUnwrap(recipe.parameters).applying(to:settings)
+        let payload = try NAIRequest.payload(prompt:prompt,negative:"",settings:applied)
+        XCTAssertEqual(payload["input"] as? String,prompt)
+        XCTAssertEqual((payload["parameters"] as? [String:Any])?["steps"] as? Int,27)
+        XCTAssertEqual(applied.seed,123)
+        let finish = try await agent.execute("finish",args:["summary":"done"],settings:settings)
+        XCTAssertTrue(finish.done)
+    }
+
+    @MainActor func testDescriptionGeneratesOneImageAndDeletesPersist() async throws {
+        let settingsStore = StudioStore()
+        await settingsStore.restore()
+        let originalSettings = settingsStore.settings
+        defer { settingsStore.settings = originalSettings; MockProtocol.handler = nil }
+        settingsStore.settings.model = "test-model"
+        settingsStore.settings.automaticParameters = true
+        let artist = try settingsStore.addArtist(tag: "scene-test", source: "https://example.org", evidence: "scene-test", note: "")
+        let params = GenerationParameters(width: 1216, height: 832, steps: 28, scale: 4.5, sampler: "k_euler", seed: 27)
+        let recipe = Recipe(name: "conversion test", artists: [ArtistWeight(id: artist.id, weight: 1.2)], scene: "old scene", style: "watercolor", negative: "blurry", analysis: "", parameters: params)
+        try settingsStore.addRecipe(recipe)
+        let zip = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: "deflated", withExtension: "zip")))
+        let arguments = try JSONSerialization.data(withJSONObject: ["tags":["night","snow"]])
+        let call: [String:Any] = ["id":"t1", "type":"function", "function":["name":"apply_scene_tags","arguments":String(decoding:arguments,as:UTF8.self)]]
+        let reply = try JSONSerialization.data(withJSONObject: ["choices":[["message":["role":"assistant","tool_calls":[call]]]]])
+        MockProtocol.requests = 0
+        MockProtocol.handler = { req in
+            if req.url?.path.hasSuffix("/chat/completions") == true { return (200,reply) }
+            XCTAssertEqual(req.url?.path,"/ai/generate-image")
+            return (200,zip)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockProtocol.self]
+        let cacheFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cacheFile) }
+        settingsStore.settings.useModelCache = true
+        let engine = AgentEngine(store: settingsStore, browser: BrowserEngine(), api: APIClient(session: URLSession(configuration: config), cache: ModelCache(file: cacheFile)), readKey: { _ in "fixture" })
+        engine.manualTest(description: "夜晚下雪")
+        for _ in 0..<120 where engine.running { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertFalse(engine.running)
+        XCTAssertEqual(MockProtocol.requests, 2)
+        let image = try XCTUnwrap(settingsStore.state.images.first(where: { $0.recipe.id == recipe.id }), settingsStore.notice)
+        XCTAssertEqual(image.prompt, "1.20::artist:scene-test::, watercolor, night, snow")
+        engine.manualTest(description: "夜晚下雪")
+        for _ in 0..<120 where engine.running { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(MockProtocol.requests, 3, "Repeated scene should send only the new NAI request")
+        let second = try XCTUnwrap(settingsStore.state.images.first(where: { $0.recipe.id == recipe.id && $0.id != image.id }))
+        try settingsStore.deleteImage(second.id)
+        XCTAssertEqual(image.negative, "blurry")
+        XCTAssertEqual(image.settings.steps, 28)
+        XCTAssertEqual(image.seed, 27)
+        XCTAssertEqual(settingsStore.recipe?.scene, "old scene")
+        try settingsStore.deleteRecipe(recipe.id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: Disk.imageURL(image.file).path))
+        try settingsStore.deleteImage(image.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: Disk.imageURL(image.file).path))
+        let reloaded = try Disk.load()
+        XCTAssertFalse(reloaded.recipes.contains { $0.id == recipe.id })
+        XCTAssertFalse(reloaded.images.contains { $0.id == image.id })
+    }
+
+    func testDeletionRestoresImageOnFailedWrite() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([42]).write(to:file)
+        defer { try? FileManager.default.removeItem(at:file) }
+        let failed = StateWriter(write:{ _ in throw StudioError("write failed") },failure:{ _ in })
+        XCTAssertThrowsError(try failed.commitDeletion(SavedState(),image:file))
+        XCTAssertEqual(try Data(contentsOf:file),Data([42]))
+        let writer = StateWriter(write:{ _ in },failure:{ _ in })
+        try writer.commitDeletion(SavedState(),image:file)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:file.path))
+    }
+}
+
+private actor PanelCounter {
+    var peak = 0
+    var active = 0
+    func begin() { active += 1; peak = max(peak, active) }
+    func finish() { active -= 1 }
+}
+
+final class PanelAndSelectionTests: XCTestCase {
+    func testConcurrentOpinionsAndFailureIsolation() async throws {
+        let counter = PanelCounter()
+        let members = (0..<6).map { i -> PanelMember in
+            var settings = Settings()
+            settings.model = "member-\(i)"
+            return PanelMember(settings: settings, key: "fixture", sendImage: true)
+        }
+        let result = try await ReviewPanel.collect(members: members, assess: { index, _ in
+            await counter.begin()
+            try await Task.sleep(nanoseconds: 50_000_000)
+            await counter.finish()
+            if index == 2 { throw StudioError("fixture error") }
+            return "opinion \(index)"
+        }, received: { _ in })
+        let peak = await counter.peak
+        XCTAssertEqual(peak, 3)
+        XCTAssertEqual(result.map(\.index), Array(0..<6))
+        XCTAssertEqual(result.filter(\.succeeded).count, 5)
+    }
+
+    @MainActor func testSelectedRecordsAndSharedImageSurviveReload() async throws {
+        let store = StudioStore()
+        await store.restore()
+        let recipes = ["first","second","retained"].map {
+            Recipe(name:$0, artists:[], scene:"sky", style:"", negative:"", analysis:"")
+        }
+        for recipe in recipes { try store.addRecipe(recipe) }
+        let file = UUID().uuidString + ".png"
+        let shared = UUID().uuidString + ".png"
+        try Data([1]).write(to: Disk.imageURL(file))
+        try Data([2]).write(to: Disk.imageURL(shared))
+        let images = [file, shared, shared].map {
+            TestImage(file:$0, recipe:recipes[0], prompt:"sky", negative:"", seed:1, settings:Settings())
+        }
+        store.state.images.append(contentsOf: images)
+        store.save()
+        store.currentRecipeID = recipes[0].id
+        try await store.deleteSelection(recipes: Set(recipes.prefix(2).map(\.id)), images: Set(images.prefix(2).map(\.id)))
+        let saved = try Disk.load()
+        XCTAssertFalse(saved.recipes.contains { $0.id == recipes[1].id })
+        XCTAssertTrue(saved.recipes.contains { $0.id == recipes[2].id })
+        XCTAssertEqual(store.currentRecipeID, recipes[2].id)
+        XCTAssertFalse(saved.images.contains { $0.id == images[0].id || $0.id == images[1].id })
+        XCTAssertTrue(saved.images.contains { $0.id == images[2].id })
+        XCTAssertFalse(FileManager.default.fileExists(atPath:Disk.imageURL(file).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath:Disk.imageURL(shared).path))
+        try await store.deleteSelection(recipes:[recipes[2].id], images:[images[2].id])
+    }
+}
+
+extension PanelAndSelectionTests {
+    @MainActor func testPanelOpinionsReachLeadBeforeRecipeIsSaved() async throws {
+        let store = StudioStore()
+        let originalSettings = store.settings
+        let originalGoal = store.goal
+        let oldRecipe = store.currentRecipeID
+        defer {
+            store.settings = originalSettings
+            store.goal = originalGoal
+            store.currentRecipeID = oldRecipe
+            MockProtocol.handler = nil
+        }
+        store.extensions = [
+            AnalysisExtension(name:"test preset",kind:.preset,hooks:[.analysis],source:"EXTENSION-ANALYSIS"),
+            AnalysisExtension(name:"test skill",kind:.skill,hooks:[.review],source:"EXTENSION-REVIEW")
+        ]
+        let prior = Recipe(name:"PREVIOUS-IMAGE-RECIPE", artists:[], scene:"PREVIOUS-IMAGE-SCENE",style:"",negative:"",analysis:"")
+        try store.addRecipe(prior)
+        let priorImage = TestImage(file:"prior.png",recipe:prior,prompt:"PREVIOUS-IMAGE-PROMPT",negative:"",seed:1,settings:Settings())
+        store.state.images = [priorImage]
+        store.goal = "PREVIOUS-IMAGE-GOAL"
+        UserDefaults.standard.set(store.goal,forKey:"studio.lastAnalysisGoal")
+        let newRef = UIGraphicsImageRenderer(size:CGSize(width:8,height:8)).image { ctx in
+            UIColor.cyan.setFill(); ctx.fill(CGRect(x:0,y:0,width:8,height:8))
+        }
+        store.replaceReference(newRef)
+        XCTAssertNil(store.currentRecipeID)
+        XCTAssertEqual(store.goal,"")
+        store.settings.model = "lead-fixture"
+        store.settings.naiModel = "nai-diffusion-4-5-curated"
+        store.settings.useModelCache = false
+        store.settings.reviewers = [ReviewProfile(model:"second-fixture",base:"https://second.example/v1",sendImage:false)]
+        store.settings.apiBase = "https://lead.example/v1"
+        store.settings.parallelAnalysis = true
+        store.settings.automaticParameters = false
+        store.settings.maxRounds = 4
+        let artist = try store.addArtist(tag:"fixture-artist",source:"https://example.org",evidence:"fixture",note:"")
+        let artistID = artist.id.uuidString
+
+        MockProtocol.handler = { request in
+            var body = request.httpBody
+            if body == nil, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var bytes = [UInt8](repeating: 0, count: 8192)
+                while true {
+                    let n = stream.read(&bytes, maxLength: bytes.count)
+                    if n <= 0 { break }
+                    data.append(contentsOf: bytes.prefix(n))
+                }
+                body = data
+            }
+            let object = try JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String:Any]
+            let model = try XCTUnwrap(object?["model"] as? String)
+            let conversation = String(decoding: try XCTUnwrap(body),as:UTF8.self)
+            XCTAssertFalse(conversation.contains("PREVIOUS-IMAGE"))
+            XCTAssertTrue(conversation.contains("nai-diffusion-4-5-curated"))
+            let images = (object?["messages"] as? [[String:Any]] ?? []).flatMap {
+                $0["content"] as? [[String:Any]] ?? []
+            }.filter { $0["type"] as? String == "image_url" }
+            XCTAssertEqual(images.count, model == "second-fixture" ? 0 : 2)
+
+            let token = request.value(forHTTPHeaderField:"Authorization")
+            XCTAssertEqual(token, model == "second-fixture" ? "Bearer aux-key" : "Bearer lead-key")
+            var message: [String:Any] = ["role":"assistant"]
+            if object?["tools"] == nil {
+                let phase = conversation.contains("草案正向") ? "REVIEW" : "ANALYSIS"
+                XCTAssertTrue(conversation.contains("EXTENSION-" + phase))
+                message["content"] = phase + "-" + model
+            } else {
+                XCTAssertTrue(conversation.contains("ANALYSIS-second-fixture"))
+                if conversation.contains("recipe_id") && conversation.contains("FINAL-SAVED") {
+                    message["content"] = "done"
+                } else {
+                    let reviewed = conversation.contains("REVIEW-second-fixture")
+                    let name = reviewed ? "FINAL-SAVED" : "DRAFT"
+                    let args: [String:Any] = ["name":name,"scene":"sunset","artists":[["id":artistID,"weight":reviewed ? 1.35 : 1.1] as [String:Any]]]
+                    let json = try JSONSerialization.data(withJSONObject:args)
+                    message["tool_calls"] = [["id":name,"type":"function","function":["name":"assemble_recipe","arguments":String(decoding:json,as:UTF8.self)]]]
+                }
+            }
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":message]]]))
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockProtocol.self]
+        let agent = AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),
+                                readKey:{ $0 == "model" ? "lead-key" : "aux-key" })
+        agent.start(supplementaryReferences:[newRef])
+        for _ in 0..<200 where agent.running { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(store.state.recipes.count,2,store.notice)
+        XCTAssertTrue(store.state.recipes.contains { $0.id == prior.id })
+        XCTAssertEqual(store.recipe?.name,"FINAL-SAVED")
+        XCTAssertEqual(store.prompt,"1.35::artist:fixture-artist::, sunset")
+        XCTAssertEqual(store.state.logs.filter { $0.kind == "并行分析" }.count,2)
+        XCTAssertEqual(store.state.logs.filter { $0.kind == "配方复核" }.count,2)
+        do {
+            _ = try await agent.execute("review_test",args:["image_id":priorImage.id.uuidString,"review":"changed"],settings:store.settings)
+            XCTFail("new task could access old test image")
+        } catch {}
+        store.replaceReference(nil)
+        await store.flush()
+    }
+}
+
+final class ExtensionTests: XCTestCase {
+    @MainActor func testHuaPiLookupCarriesTargetAndRequiresSelectedArtistEvidence() async throws {
+        let library = try HuaPiLibrary.bundled.get()
+        XCTAssertEqual(library.recipes.count,32)
+        XCTAssertEqual(library.artists.count,83)
+        XCTAssertEqual(Set(library.artists.map(\.group)).count,9)
+        let store = StudioStore()
+        await store.restore()
+        let previous = store.extensions
+        defer { try? store.updateExtensions(previous) }
+        try store.updateExtensions([])
+        try await store.enableHuaPi()
+        let engine = AgentEngine(store:store,browser:BrowserEngine())
+        var s = Settings()
+        s.naiModel = "nai-diffusion-4-5-curated"
+        let found = try await engine.execute("search_distiller",args:["query":"鬼灭之刃"],settings:s)
+        XCTAssertEqual(found.payload["currentModel"] as? String,s.naiModel)
+        let recipes = try XCTUnwrap(found.payload["recipes"] as? [[String:Any]])
+        XCTAssertEqual(recipes.first?["id"] as? String,"anime_kimetsu")
+        XCTAssertEqual(recipes.first?["modelMatch"] as? String,"跨版本或未标注，待测")
+        let saved = try await engine.execute("save_artist",args:["tag":"artist:ciloranko","source":"distiller"],settings:s)
+        XCTAssertEqual(saved.payload["suggestedWeight"] as? Double,0.40)
+        XCTAssertNotNil(library.evidence(for:"artist:ciloranko"))
+        do { _ = try await engine.execute("save_artist",args:["tag":"artist:unlisted-local","source":"distiller"],settings:s); XCTFail("invented artist accepted") }
+        catch {}
+        try store.updateExtensions([])
+        do { _ = try await engine.execute("search_distiller",args:["query":"鬼灭"],settings:s); XCTFail("disabled tool ran") }
+        catch {}
+    }
+
+    func testTargetModelRoutesAndRescaleFollowSelectedGenerationSettings() throws {
+        for (model, expectedPath) in [(Settings.full5, "/en/v5"), ("nai-diffusion-4-5-full", "/en/v4-5"),
+                                     ("nai-diffusion-4-5-curated", "/en/v4-5"), ("nai-diffusion-4-full", ""), ("nai-diffusion-4-curated-preview","")] {
+            var s = Settings()
+            s.naiModel = model
+            XCTAssertEqual(s.targetNAI["id"] as? String, model)
+            let gallery = s.artistSources.first { $0.url.hasPrefix("https://tags.gallery/") }
+            XCTAssertEqual(gallery.flatMap { URL(string:$0.url)?.path } ?? "", expectedPath)
+            let params = GenerationParameters(width:832,height:1216,steps:28,scale:5.2,sampler:"k_euler",seed:123,rescale:0.2)
+            let applied = try params.applying(to:s)
+            let body = try NAIRequest.payload(prompt:"cel shading",negative:"blur",settings:applied)
+            XCTAssertEqual(body["model"] as? String,model)
+            XCTAssertEqual((body["parameters"] as? [String:Any])?["cfg_rescale"] as? Double,0.2)
+        }
+        var s = Settings()
+        s.cfgRescale = 2
+        XCTAssertThrowsError(try NAIRequest.payload(prompt:"test",negative:"",settings:s))
+    }
+
+
+    @MainActor func testArtistMixSkillAndSelectiveRemovalSurviveRelaunch() async throws {
+        let packed = try XCTUnwrap(Bundle.main.url(forResource: "NAIArtistMix", withExtension: "skill"))
+        let store = StudioStore()
+        await store.restore()
+        let original = store.extensions
+        defer { try? store.updateExtensions(original) }
+        try store.updateExtensions([])
+        let report = await store.importDocuments([packed], allowBackup: false)
+        let skill = try XCTUnwrap(store.extensions.first, report)
+        XCTAssertEqual(skill.name, "NAI 画师串制作教程")
+        XCTAssertEqual(skill.kind, .skill)
+        XCTAssertEqual(skill.hooks, [.analysis, .review])
+        let analysis = try await store.extensionNotes(.analysis, goal: "赛璐璐")
+        let review = try await store.extensionNotes(.review, goal: "检查权重")
+        let tags = try await store.extensionNotes(.tags, goal: "rain")
+        for fragment in ["2～5", "1～3", "1.2～1.5", "0.9", "0.5", "空跑", "不要加入厚涂画师"] {
+            XCTAssertTrue(analysis.contains(fragment))
+            XCTAssertTrue(review.contains(fragment))
+        }
+        XCTAssertTrue(tags.isEmpty)
+        let preset = AnalysisExtension(name: skill.name, kind: .preset, hooks: [.tags], source: "keep this one")
+        let plugin = AnalysisExtension(name: "another", kind: .plugin, hooks: [.analysis], source: "function analyze() { return 'example' }")
+        try store.updateExtensions([preset, skill, plugin])
+        try store.deleteExtensions(ids: [skill.id, plugin.id])
+        let restored = StudioStore()
+        await restored.restore()
+        XCTAssertEqual(restored.extensions.map(\.id), [preset.id])
+        let removed = try await restored.extensionNotes(.analysis, goal: "next")
+        XCTAssertTrue(removed.isEmpty)
+        try restored.deleteExtensions(ids: [preset.id])
+        XCTAssertTrue(restored.extensions.isEmpty)
+    }
+
+    @MainActor func testBothDeliveredStyleFilesImportAndSurviveRelaunch() async throws {
+        let packed = try XCTUnwrap(Bundle.main.url(forResource: "ArtStyleRecognition", withExtension: "skill"))
+        let json = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ArtStyleRecognition", withExtension: "json"))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let local = folder.appendingPathComponent("画风识别_v1.0.skill")
+        let renamed = folder.appendingPathComponent("画风识别_无间梦境.json.txt")
+        try FileManager.default.copyItem(at: packed, to: local)
+        try FileManager.default.copyItem(at: json, to: renamed)
+        for (source, allowBackup) in [(local, false), (json, false), (json, true), (renamed, false)] {
+            guard case .module(let item) = try StudioDocument.read(source, allowBackup: allowBackup) else {
+                return XCTFail("Style document routed to backup")
+            }
+            XCTAssertEqual(item.name, "画风识别")
+            XCTAssertEqual(item.kind, .skill)
+            XCTAssertEqual(item.hooks, [.analysis, .review])
+        }
+        let backup = folder.appendingPathComponent("backup.json")
+        try JSONEncoder().encode(SavedState()).write(to: backup)
+        guard case .backup = try StudioDocument.read(backup, allowBackup: true) else { return XCTFail("Backup routed to extensions") }
+        XCTAssertThrowsError(try StudioDocument.read(backup, allowBackup: false))
+        let store = StudioStore()
+        await store.restore()
+        let original = store.extensions
+        defer { try? store.updateExtensions(original) }
+        try store.updateExtensions([])
+        let report = await store.importDocuments([folder.appendingPathComponent("missing.skill"), local, json], allowBackup: false)
+        XCTAssertTrue(report.contains("missing.skill"), report)
+        XCTAssertTrue(report.contains("已导入 · 画风识别"), report)
+        XCTAssertTrue(report.contains("已安装 · 画风识别"), report)
+        XCTAssertEqual(store.extensions.count, 1)
+        let restored = StudioStore()
+        await restored.restore()
+        XCTAssertEqual(restored.extensions.first?.name, "画风识别")
+        XCTAssertEqual(restored.extensions.first?.enabled, true)
+        XCTAssertEqual(restored.extensions.first?.source, store.extensions.first?.source)
+    }
+
+    func testOrderedPresetAndSkillBundle() throws {
+        let json = #"{"prompts":[{"identifier":"a","content":"first"},{"identifier":"b","content":"second"},{"identifier":"c","content":"off"}],"prompt_order":[{"order":[{"identifier":"b","enabled":true},{"identifier":"c","enabled":false},{"identifier":"a","enabled":true}]}]}"#
+        let preset = try ExtensionImport.parse(Data(json.utf8),filename:"import.json")
+        XCTAssertEqual(preset.source,"second\n\nfirst")
+        let archive = try XCTUnwrap(Data(base64Encoded:"UEsDBBQAAAAIALeKi13v2dF6MAAAAC8AAAAQAAAAcGFsZXR0ZS9TS0lMTC5tZNPV1eXKS8xNtVIISMxJLSlJ5dIFigSlJqYoFKWmpRal5iWnFusn5+fkFxXr5aYAAFBLAwQUAAAACAC3iotd4FhsaA8AAAAPAAAAHAAAAHBhbGV0dGUvcmVmZXJlbmNlcy9jb2xvcnMubWQrTyzKVcjITM/IAeKSYgBQSwECFAMUAAAACAC3iotd79nRejAAAAAvAAAAEAAAAAAAAAAAAAAAgAEAAAAAcGFsZXR0ZS9TS0lMTC5tZFBLAQIUAxQAAAAIALeKi13gWGxoDwAAAA8AAAAcAAAAAAAAAAAAAACAAV4AAABwYWxldHRlL3JlZmVyZW5jZXMvY29sb3JzLm1kUEsFBgAAAAACAAIAiAAAAKcAAAAAAA=="))
+        let skill = try ExtensionImport.parse(archive,filename:"palette.skill")
+        XCTAssertEqual(skill.name,"Palette")
+        XCTAssertTrue(skill.source.contains("warm highlights"))
+        XCTAssertEqual(skill.kind,.skill)
+    }
+    @MainActor func testPluginExecutesAndPassesResultsOnlyToItsHook() async throws {
+        let store = StudioStore()
+        let js = #"{"apiVersion":1,"name":"tester","kind":"plugin","hooks":["tags"],"source":"function analyze(input) { return { result: input.goal + '!'}; }"}"#
+        store.extensions = [try ExtensionImport.parse(Data(js.utf8),filename:"manifest.json")]
+        let off = try await store.extensionNotes(.analysis,goal:"scene")
+        XCTAssertEqual(off,"")
+        let output = try await store.extensionNotes(.tags,goal:"scene")
+        XCTAssertTrue(output.contains("scene!"), store.state.logs.last?.text ?? "")
+    }
+    func testReviewerDiscoveryAndInferenceUseSameCredentials() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockProtocol.self]
+        let api = APIClient(session:URLSession(configuration:cfg))
+        var primary = Settings()
+        primary.apiBase = "https://main.example/v1"
+        var profile = ReviewProfile(model:"aux")
+        var resolved = try profile.connection(primary:primary,primaryKey:"main-key",override:"own-key")
+        XCTAssertEqual(resolved.1,"own-key")
+        profile.credentialBase = primary.apiBase
+        XCTAssertEqual(profile.storedKey(primaryBase:primary.apiBase,read:{ _ in "own-key" }),"own-key")
+        XCTAssertEqual(profile.storedKey(primaryBase:"https://other.example/v1",read:{ _ in "own-key" }),"")
+        profile.base = "https://aux.example/v1"
+        XCTAssertThrowsError(try profile.connection(primary:primary,primaryKey:"main-key",override:""))
+        resolved = try profile.connection(primary:primary,primaryKey:"main-key",override:"own-key")
+        MockProtocol.handler = { request in
+            XCTAssertEqual(request.url?.absoluteString,"https://aux.example/v1/models")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Authorization"),"Bearer own-key")
+            return (200,Data(#"{"data":[{"id":"vision-a"},{"id":"vision-b"}]}"#.utf8))
+        }
+        defer { MockProtocol.handler = nil }
+        let models = try await api.models(settings:resolved.0,key:resolved.1)
+        XCTAssertEqual(models,["vision-a","vision-b"])
+    }
+}
+
+final class ArtistSourceTests: XCTestCase {
+    func testCatalogPrioritizesSelectedModelAndKeepsCrossVersionLabels() throws {
+        var s = Settings()
+        s.codexURL = "https://NOVELAI.QUICKTAGCLOUD.COM"
+        for model in [Settings.full5, "nai-diffusion-4-5-curated", "nai-diffusion-4-full"] {
+            s.naiModel = model
+            let sources = s.artistSources
+            XCTAssertEqual(sources.first?.id, "quicktag")
+            XCTAssertEqual(sources.filter { $0.fit == .preferred }.count, 1)
+            XCTAssertEqual(sources.map { $0.fit.rawValue }, sources.map { $0.fit.rawValue }.sorted())
+            XCTAssertEqual(Set(sources.map(\.id)).count, sources.count)
+            XCTAssertEqual(Set(sources.map { ArtistSource.addressKey($0.url) }).count, sources.count)
+            for source in sources { XCTAssertNotNil(URL(string:source.url)?.host) }
+            XCTAssertEqual(sources.first { $0.id == "mix-v5" }?.fit, model == Settings.full5 ? .exact : .other)
+            XCTAssertEqual(sources.first { $0.id == "pingu" }?.fit, .other)
+            XCTAssertEqual(sources.first { $0.id == "myspell" }?.fit, model == "nai-diffusion-4-full" ? .family : .other)
+            XCTAssertTrue(["grimoire","sese","mix-v45"].allSatisfy { id in sources.contains { $0.id == id } })
+            let plugins = try XCTUnwrap(s.targetNAI["sources"] as? [[String:String]])
+            XCTAssertEqual(plugins.map { $0["url"] }, sources.map { Optional($0.url) })
+        }
+        s.codexURL = "https://example.org/custom"
+        XCTAssertEqual(s.artistSources.first?.url, s.codexURL)
+        XCTAssertTrue(s.artistSources.contains { $0.id == "quicktag" })
+        s.codexURL = "invalid-url"
+        XCTAssertEqual(s.artistSources.first?.id, "quicktag")
+    }
+
+    @MainActor func testLookupRetainsCurrentEvidenceAcrossArtistLibraryDeduplication() async throws {
+        let store = StudioStore()
+        let browser = BrowserEngine()
+        let agent = AgentEngine(store:store,browser:browser)
+        var s = Settings()
+        s.automaticParameters = false
+        let first = try store.addArtist(tag:"source_artist",source:"https://old.example/first",evidence:"older record",note:"")
+        let address = "https://example.org/new-page"
+        browser.webView.loadHTMLString("""
+          <main><h2>Watercolors</h2>
+          <p>1.32::artist:source_artist::, 0.78::artist:other::</p>
+          <p>Negative prompt: artist:negative_only</p></main>
+          """,baseURL:URL(string:address))
+        for _ in 0..<100 {
+            try await Task.sleep(nanoseconds:50_000_000)
+            if browser.webView.url != nil && !browser.webView.isLoading { break }
+        }
+        let page = try await agent.execute("read_page",args:["query":"Watercolors","include_image":false],settings:s)
+        XCTAssertNil(page.image)
+        XCTAssertEqual(page.payload["matched"] as? Bool,true)
+        XCTAssertEqual(page.payload["screenshotStatus"] as? String,"text_only")
+        XCTAssertThrowsError(try browser.evidence(for:"source"))
+        XCTAssertThrowsError(try browser.evidence(for:"negative_only"))
+        let saved = try await agent.execute("save_artist",args:["tag":"artist:source artist"],settings:s)
+        XCTAssertEqual(saved.payload["id"] as? String, first.id.uuidString)
+        XCTAssertEqual(saved.payload["source"] as? String, address)
+        XCTAssertEqual(saved.payload["suggestedWeight"] as? Double,1.32)
+        _ = try await agent.execute("assemble_recipe",args:[
+            "name":"多源验证","scene":"rain","artists":[["id":first.id.uuidString,"weight":1.22] as [String:Any]]
+        ],settings:s)
+        let recipe = try XCTUnwrap(store.recipe)
+        XCTAssertEqual(recipe.artists.first?.source, address)
+        XCTAssertEqual(recipe.targetImageModel, s.naiModel)
+        XCTAssertEqual(store.state.artists.first { $0.id == first.id }?.source, "https://old.example/first")
+        let roundTrip = try JSONDecoder().decode(Recipe.self,from:JSONEncoder().encode(recipe))
+        XCTAssertEqual(roundTrip.artists.first?.source,address)
+        let imported = StudioStore()
+        try imported.importData(JSONEncoder().encode(store.state))
+        XCTAssertEqual(imported.recipe?.artists.first?.source, address)
+        XCTAssertNotEqual(imported.recipe?.artists.first?.id, first.id)
+        let old = try JSONDecoder().decode(ArtistWeight.self,from:Data("{\"id\":\"\(first.id)\",\"weight\":1}".utf8))
+        XCTAssertNil(old.source)
+    }
+
+    @MainActor func testCuratedSourceOpensInSharedBrowserAndKeepsLookupOnPage() async throws {
+        let browser = BrowserEngine()
+        let engine = AgentEngine(store:StudioStore(),browser:browser)
+        var s = Settings()
+        s.codexURL = "https://example.org/sources"
+        browser.webView.loadHTMLString("<main>Watercolor<br>1.3::artist:alice::, 0.6::artist:bob::</main>",baseURL:URL(string:s.codexURL))
+        for _ in 0..<100 {
+            try await Task.sleep(nanoseconds:50_000_000)
+            if browser.url == s.codexURL && !browser.webView.isLoading { break }
+        }
+        let result = try await engine.execute("open_source",args:["id":"custom","query":"watercolor"],settings:s)
+        XCTAssertEqual(result.payload["selectedSource"] as? String,"自定义首选法典")
+        XCTAssertEqual(result.payload["matched"] as? Bool,true)
+        XCTAssertNil(result.image)
+        let miss = try await engine.execute("open_source",args:["id":"custom","query":"不存在的画风","include_image":false],settings:s)
+        let other = try XCTUnwrap(miss.payload["otherSourceIDs"] as? [String])
+        XCTAssertFalse(other.contains("custom"))
+        XCTAssertTrue(other.contains("quicktag"))
+        XCTAssertThrowsError(try browser.evidence(for:"alice"))
+        do {
+            _ = try await engine.execute("open_source",args:["id":"missing"],settings:s)
+            XCTFail("Unlisted source accepted")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("来源")) }
+    }
+}

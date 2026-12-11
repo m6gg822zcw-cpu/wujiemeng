@@ -1,0 +1,844 @@
+import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+import UIKit
+
+enum Theme {
+    static let ink = Color(red: 0.90, green: 0.95, blue: 0.99)
+    static let cyan = Color(red: 0.38, green: 0.91, blue: 0.91)
+    static let violet = Color(red: 0.73, green: 0.69, blue: 1.0)
+    static let paper = Color(red: 0.045, green: 0.065, blue: 0.11)
+    static let panel = Color(red: 0.085, green: 0.12, blue: 0.18)
+    static let rim = Color(red: 0.17, green: 0.28, blue: 0.36)
+    static let action = LinearGradient(colors:[cyan,Color(red:0.55,green:0.75,blue:1)],startPoint:.leading,endPoint:.trailing)
+}
+
+struct SharePayload: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
+struct StudioView: View {
+    @ObservedObject var store: StudioStore
+    @ObservedObject var browser: BrowserEngine
+    @ObservedObject var agent: AgentEngine
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showSettings = false
+    @State private var showExtensions = false
+    @State private var showLogs = false
+    @State private var showImport = false
+    @State private var share: SharePayload?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            ZStack {
+                if store.tab == 1 || (agent.running && browser.requested) {
+                    BrowserPane(store: store, browser: browser)
+                        .opacity(store.tab == 1 ? 1 : 0.01)
+                        .allowsHitTesting(store.tab == 1)
+                        .accessibilityHidden(store.tab != 1)
+                }
+                if store.tab == 0 {
+                    Workbench(store: store, agent: agent)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
+                } else if store.tab == 2 {
+                    RecipePane(store: store, share: $share) { url in
+                        Task {
+                            store.tab = 1
+                            do { try await browser.navigate(url) }
+                            catch is CancellationError { return }
+                            catch { store.notice = error.localizedDescription }
+                        }
+                    }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
+                } else if store.tab == 3 {
+                    GalleryPane(store: store, share: $share)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
+                }
+            }
+            if agent.running { runningBar }
+            bottomBar
+        }
+        .background(Theme.paper)
+        .tint(Theme.cyan)
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showExtensions) { NavigationStack { ExtensionCenter(store:store).toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成") { showExtensions = false } } } } }
+        .sheet(isPresented: $showSettings) { SettingsPane(store: store) }
+        .sheet(isPresented: $showLogs) { LogsPane(store: store) }
+        .sheet(item: $share) { ActivityView(items: $0.items) }
+        .sheet(isPresented: $showImport) {
+            StudioDocumentPicker(multiple: false) { urls in
+                showImport = false
+                if !urls.isEmpty {
+                    Task { store.notice = await store.importDocuments(urls, allowBackup: true) }
+                }
+            }
+        }
+        .alert("无间梦境", isPresented: Binding(get: { !store.notice.isEmpty }, set: { if !$0 { store.notice = "" } })) {
+            Button("知道了") { store.notice = "" }
+        } message: { Text(store.notice) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            Diagnostics.shared.mark("系统内存警告")
+            if store.tab != 1 {
+                if agent.running && browser.requested { agent.stop(reason: "内存不足，已暂停任务") }
+                browser.releasePage()
+            }
+        }
+        .onChange(of: store.tab) { _, tab in
+            switch tab {
+            case 1: Diagnostics.shared.mark("法典页")
+            case 2: Diagnostics.shared.mark("配方页")
+            case 3: Diagnostics.shared.mark("画廊页")
+            default: Diagnostics.shared.mark("工坊页")
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Diagnostics.shared.mark("恢复前台") }
+            if phase == .background {
+                Diagnostics.shared.mark("进入后台")
+                if store.tab != 1 && !agent.running { browser.releasePage() }
+                Task { await store.flush() }
+            }
+            if phase == .background && agent.running {
+                agent.stop(reason: "进入后台，任务已暂停")
+                store.log("暂停", "iOS 进入后台，已停止当前任务，回到前台后可继续优化。")
+            }
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Image("PainterCover").resizable().scaledToFill().frame(width: 45, height: 45)
+                .clipShape(RoundedRectangle(cornerRadius: 12)).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("无间梦境").font(.headline).foregroundStyle(Theme.ink)
+                Text(store.settings.naiModel == Settings.full5 ? "NAI  V5 FULL" : store.settings.naiModel).font(.caption2.monospaced()).tracking(1).foregroundStyle(Theme.violet)
+            }
+            Spacer()
+            Button { showLogs = true } label: { Image(systemName: "list.bullet.rectangle").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }
+                .accessibilityLabel("操作记录").accessibilityIdentifier("history")
+            Menu {
+                Button("反推扩展",systemImage:"puzzlepiece.extension") { showExtensions = true }.disabled(store.busy)
+                Button("连接与参数", systemImage: "slider.horizontal.3") { showSettings = true }
+                Button("导出闪退诊断", systemImage: "stethoscope") {
+                    let file = FileManager.default.temporaryDirectory.appendingPathComponent("Wujie-Diagnostics.txt")
+                    do {
+                        try Diagnostics.shared.report().write(to: file, atomically: true, encoding: .utf8)
+                        share = SharePayload(items: [file])
+                    } catch { store.notice = error.localizedDescription }
+                }
+                Button("导入配方或扩展", systemImage: "square.and.arrow.down") { showImport = true }.disabled(store.busy)
+                Button("导出画师与配方", systemImage: "square.and.arrow.up") {
+                    do { share = SharePayload(items: [try Disk.export(store.state)]) }
+                    catch { store.notice = error.localizedDescription }
+                }
+            } label: { Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("设置").accessibilityIdentifier("settingsMenu")
+        }
+        .padding(.horizontal, 20).padding(.vertical, 12)
+        .background(Theme.panel)
+        .overlay(alignment:.bottom) { Rectangle().fill(Theme.rim).frame(height:1) }
+    }
+    private var runningBar: some View {
+        HStack {
+            ProgressView().tint(Theme.cyan)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(agent.stage).font(.subheadline.weight(.semibold))
+                Text("第 \(agent.rounds) 轮 · 测图请求 \(agent.attempts) 次").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("停止", role: .destructive) { agent.stop() }.buttonStyle(.bordered)
+        }.padding(12).background(Theme.panel)
+    }
+    private var bottomBar: some View {
+        HStack(spacing: 0) {
+            tab("工坊", icon: "sparkles", value: 0)
+            tab("法典", icon: "globe.asia.australia", value: 1)
+            tab("配方", icon: "slider.horizontal.3", value: 2)
+            tab("画廊", icon: "photo.on.rectangle.angled", value: 3)
+        }.padding(.top, 10).padding(.bottom, 8).background(Theme.panel)
+            .overlay(alignment:.top) { Rectangle().fill(Theme.rim).frame(height:1) }
+    }
+    private func tab(_ name: String, icon: String, value: Int) -> some View {
+        Button { store.tab = value } label: {
+            VStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 21, weight: .medium))
+                Text(name).font(.caption.weight(store.tab == value ? .bold : .regular))
+            }.foregroundStyle(store.tab == value ? Theme.cyan : Color.secondary).frame(maxWidth: .infinity)
+        }.accessibilityLabel(name).accessibilityIdentifier("tab-\(value)")
+    }
+}
+
+struct Workbench: View {
+    @ObservedObject var store: StudioStore
+    @ObservedObject var agent: AgentEngine
+    @State private var selection: PhotosPickerItem?
+    @State private var loadingPhoto = false
+    @State private var picking = false
+    @State private var sceneDescription = ""
+    @State private var showDistiller = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(spacing: 16) {
+                    Image("PainterCover").resizable().aspectRatio(contentMode: .fit)
+                        .frame(width: 96, height: 96).clipShape(RoundedRectangle(cornerRadius: 18))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("画风工作台").font(.system(size: 28, weight: .bold, design: .rounded))
+                        Text("上传参考图，提取画师并组装配方。")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }.padding(14)
+                .background {
+                    ZStack {
+                        LinearGradient(colors:[Theme.panel,Theme.rim.opacity(0.5),Theme.paper],startPoint:.leading,endPoint:.trailing)
+                        Canvas { ctx,size in
+                            var grid = Path()
+                            for x in stride(from:0, through:size.width, by:20) { grid.move(to:.init(x:x,y:0));grid.addLine(to:.init(x:x,y:size.height)) }
+                            for y in stride(from:0, through:size.height, by:20) { grid.move(to:.init(x:0,y:y));grid.addLine(to:.init(x:size.width,y:y)) }
+                            ctx.stroke(grid,with:.color(Theme.cyan.opacity(0.07)),lineWidth:0.5)
+                        }
+                    }.clipShape(RoundedRectangle(cornerRadius:18))
+                }.overlay { RoundedRectangle(cornerRadius:18).stroke(Theme.rim,lineWidth:1).allowsHitTesting(false) }
+                Button { Diagnostics.shared.mark("选择参考图"); picking = true } label: {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 24).fill(Theme.panel)
+                        RoundedRectangle(cornerRadius: 24).strokeBorder(Theme.cyan.opacity(0.3), style: StrokeStyle(lineWidth: 1.5, dash: [6]))
+                        if let image = store.reference {
+                            Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 220)
+                                .padding(12).clipShape(RoundedRectangle(cornerRadius: 22))
+                        } else {
+                            VStack(spacing: 12) {
+                                Image(systemName: "photo.badge.plus").font(.system(size: 34, weight: .light))
+                                Text(loadingPhoto ? "正在读取图片…" : "上传参考图").font(.headline)
+                                Text("相册选择 · 原图内容交给当前模型分析").font(.caption).foregroundStyle(.secondary)
+                            }.foregroundStyle(Theme.cyan)
+                        }
+                    }.frame(height: 244)
+                }.disabled(store.busy || loadingPhoto)
+                .photosPicker(isPresented: $picking, selection: $selection, matching: .images)
+                if store.reference != nil {
+                    HStack {
+                        Label("参考图已就绪", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.violet)
+                        Spacer()
+                        Button("移除") { store.replaceReference(nil); selection = nil }.disabled(store.busy)
+                    }.font(.caption)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("这次，想调出什么画风？", systemImage: "pencil.tip").font(.headline)
+                    TextEditor(text: $store.goal).frame(minHeight: 100).scrollContentBackground(.hidden)
+                        .padding(10).background(Theme.panel, in: RoundedRectangle(cornerRadius: 18))
+                        .overlay(alignment: .topLeading) {
+                            if store.goal.isEmpty {
+                                Text("例如：参考这张图的细腻厚涂与冷暖光影，保留人物特征；在法典选画师，组装正负面串并测图。")
+                                    .font(.subheadline).foregroundStyle(.secondary).padding(18).allowsHitTesting(false)
+                            }
+                        }.disabled(store.busy)
+                }
+                Button { showDistiller = true } label: {
+                    Label("画风蒸馏器 · " + store.settings.naiLabel, systemImage: "paintpalette")
+                }.buttonStyle(.bordered).disabled(store.busy)
+                .sheet(isPresented: $showDistiller) { HuaPiBrowser(store: store, agent: agent) }
+                Button { agent.start() } label: {
+                    Label("独立反推新配方", systemImage: "sparkles")
+                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 17)
+                        .background(Theme.action, in: RoundedRectangle(cornerRadius: 15)).foregroundStyle(Theme.paper)
+                }.disabled(store.busy || loadingPhoto || (store.reference == nil && store.goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                if let current = store.recipe {
+                    Button { agent.start(optimizingCurrent:true) } label: {
+                        Label("继续优化 · " + current.name,systemImage:"slider.horizontal.3")
+                    }.buttonStyle(.bordered).disabled(store.busy || loadingPhoto)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("用当前配方画新场景").font(.headline)
+                        TextField("描述人物、动作和场景", text: $sceneDescription, axis: .vertical)
+                            .textFieldStyle(.roundedBorder).lineLimit(2...6)
+                        Button("描述转 TAG 并生一张图") { agent.manualTest(description: sceneDescription) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(sceneDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }.disabled(store.busy)
+                    Button { agent.manualTest() } label: {
+                        Label("用当前配方测一张图", systemImage: "photo.artframe")
+                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+                            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 18))
+                    }.disabled(store.busy)
+                }
+                Text("生图模型  " + (store.settings.naiModel == Settings.full5 ? "NAI V5 Full" : store.settings.naiModel)).font(.subheadline.weight(.medium))
+                Text("运行时请保持 App 在前台。模型需支持识图与工具调用，密钥在连接设置中填写。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let recipe = store.recipe {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("当前配方").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("查看") { store.tab = 2 }.font(.caption)
+                        }
+                        Text(recipe.name).font(.headline)
+                        Text(recipe.analysis.isEmpty ? "配方已保存，可以测图。" : recipe.analysis)
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }.padding(18).background(Theme.panel, in: RoundedRectangle(cornerRadius: 20))
+                }
+                HStack(spacing: 12) {
+                    stat("画师", store.state.artists.count)
+                    stat("配方", store.state.recipes.count)
+                    stat("测图", store.state.images.count)
+                }
+            }.padding(20).frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+        }
+        .task(id: selection) {
+            guard let item = selection else { return }
+            loadingPhoto = true
+            Diagnostics.shared.mark("读取参考图")
+            do {
+                defer { loadingPhoto = false }
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self),
+                          data.count <= 32 * 1024 * 1024,
+                          let image = await Task.detached(priority: .userInitiated, operation: {
+                              ImageLoader.load(data, limit: 1536)
+                          }).value else {
+                        throw StudioError("无法读取图片，或图片超过 32MB")
+                    }
+                    try Task.checkCancellation()
+                    sceneDescription = ""
+                    store.replaceReference(image)
+                } catch { if !Task.isCancelled { store.notice = error.localizedDescription } }
+            }
+        }
+    }
+    private func stat(_ title: String, _ value: Int) -> some View {
+        VStack(spacing: 5) {
+            Text("\(value)").font(.title2.monospacedDigit().weight(.semibold)).foregroundStyle(Theme.ink)
+            Text(title).font(.caption).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity).padding(15).background(Theme.panel, in: RoundedRectangle(cornerRadius: 18))
+    }
+}
+
+struct BrowserPane: View {
+    @ObservedObject var store: StudioStore
+    @ObservedObject var browser: BrowserEngine
+    @State private var address = ""
+    @State private var candidates: [String] = []
+    @State private var showExtract = false
+    @State private var positive = ""
+    @State private var negative = ""
+    @State private var title = ""
+    @State private var artistString = ""
+    @State private var siteMixes: [String] = []
+    @State private var sourceURL = ""
+    @State private var extractionError = ""
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
+                TextField(Settings.atlas, text: $address)
+                    .font(.subheadline).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .keyboardType(.URL).onSubmit { open() }
+                Button { open() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("打开或刷新")
+            }.padding(12).background(Theme.panel, in: RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 14).padding(.top, 10).disabled(store.busy)
+            HStack {
+                Button { browser.webView.goBack() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("网页后退")
+                Menu("来源") {
+                    let sites = store.settings.artistSources
+                    ForEach(ArtistSource.Fit.allCases, id: \.self) { fit in
+                        let group = sites.filter { $0.fit == fit }
+                        if !group.isEmpty {
+                            Section(fit.title) {
+                                ForEach(group) { site in
+                                    Button { address = site.url; open() } label: {
+                                        Text(site.name)
+                                        Text(site.purpose + " · " + site.coverage)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text(browser.title).font(.caption).lineLimit(1)
+                Spacer()
+                Button("提取本页") {
+                    Task {
+                        do {
+                            let page = try await browser.snapshot()
+                            sourceURL = page["url"] as? String ?? browser.url
+                            candidates = ((page["candidates"] as? [[String: Any]]) ?? []).compactMap { $0["tag"] as? String }
+                            positive = page["positive"] as? String ?? ""
+                            siteMixes = page["artistStrings"] as? [String] ?? []
+                            negative = page["negative"] as? String ?? ""
+                            title = page["heading"] as? String ?? ""
+                            let weights = page["weights"] as? [[String: Any]] ?? []
+                            artistString = weights.compactMap { pair -> String? in
+                                guard let tag = pair["tag"] as? String, let w = pair["weight"] as? NSNumber else { return nil }
+                                return String(format: "%.3g", locale: Locale(identifier: "en_US_POSIX"), w.doubleValue) + "::" + tag + "::"
+                            }.joined(separator: ", ")
+                            extractionError = ""
+                            showExtract = true
+                        } catch { store.notice = error.localizedDescription }
+                    }
+                }.font(.subheadline.weight(.semibold))
+            }.padding(14).disabled(store.busy)
+            if browser.loading { ProgressView().padding(8) }
+            if !browser.error.isEmpty {
+                Text(browser.error).font(.caption).foregroundStyle(.red).padding(8)
+            }
+            NativeBrowser(browser: browser)
+                .background(Theme.panel).clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
+            Text("模型与手动浏览共用此页面 · 登录或验证可在这里完成")
+                .font(.caption).foregroundStyle(.secondary).padding(8)
+        }
+        .onAppear {
+            if address.isEmpty { address = browser.hasPage ? browser.url : store.settings.codexURL }
+            if store.tab == 1, !browser.hasPage, !store.busy, !browser.loading { open() }
+        }
+        .onChange(of: store.settings.codexURL) { _, new in address = new }
+        .onChange(of: browser.url) { _, value in address = value }
+        .sheet(isPresented: $showExtract) {
+            NavigationStack {
+                List {
+                    if !extractionError.isEmpty { Text(extractionError).foregroundStyle(.red) }
+                    if !positive.isEmpty {
+                        Section(title.isEmpty ? "当前词条" : title) {
+                            if !artistString.isEmpty {
+                                Text(artistString).font(.subheadline.monospaced()).textSelection(.enabled)
+                                Button("复制画师串") { UIPasteboard.general.string = artistString }
+                            }
+                            Text(positive).textSelection(.enabled)
+                            Button("复制完整正向") { UIPasteboard.general.string = positive }
+                            if !negative.isEmpty {
+                                Text(negative).textSelection(.enabled)
+                                Button("复制负向") { UIPasteboard.general.string = negative }
+                            }
+                            Button("原样保存到配方") {
+                                do {
+                                    try store.addRecipe(Recipe(name: title.isEmpty ? "法典词条" : title,
+                                        artists: [], scene: positive, style: "", negative: negative,
+                                        analysis: "原始提示词", originalPage: sourceURL))
+                                    showExtract = false
+                                    store.tab = 2
+                                } catch { extractionError = error.localizedDescription }
+                            }
+                        }
+                    }
+                    if positive.isEmpty && !siteMixes.isEmpty {
+                        Section("本页画师串") {
+                            ForEach(Array(siteMixes.enumerated()), id: \.offset) { _, mix in
+                                VStack(alignment: .leading) {
+                                    Text(mix).font(.caption.monospaced()).textSelection(.enabled)
+                                    Button("另存为配方") {
+                                        do {
+                                            try store.addRecipe(Recipe(name: browser.title, artists: [], scene: mix, style: "", negative: "", analysis:"网页画师串", originalPage:sourceURL))
+                                            showExtract = false
+                                            store.tab = 2
+                                        } catch { extractionError = error.localizedDescription }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Text(candidates.isEmpty ? "打开法典词条详情后再提取画师。" : "点选下方画师加入画师库。")
+                    ForEach(candidates, id: \.self) { tag in
+                        Button {
+                            do {
+                                let proof = try browser.evidence(for: tag)
+                                _ = try store.addArtist(tag: tag, source: proof.0, evidence: proof.1, note: "手动确认网页候选")
+                            } catch { store.notice = error.localizedDescription }
+                        } label: {
+                            HStack {
+                                Text(tag).foregroundStyle(Theme.ink)
+                                Spacer()
+                                Image(systemName: store.state.artists.contains { $0.tag == tag } ? "checkmark.circle.fill" : "plus.circle")
+                            }
+                        }
+                    }
+                }.navigationTitle("网页标签候选")
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showExtract = false } } }
+            }
+        }
+    }
+    private func open() {
+        Task {
+            do { try await browser.navigate(address.isEmpty ? store.settings.codexURL : address) }
+            catch is CancellationError { return }
+            catch { browser.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct BatchSelection {
+    var active = false
+    var ids: Set<UUID> = []
+
+    mutating func toggle(_ id: UUID) {
+        if !ids.insert(id).inserted { ids.remove(id) }
+    }
+}
+
+private struct BatchControls: View {
+    let noun: String
+    let items: [UUID]
+    @Binding var selection: BatchSelection
+    let remove: (Set<UUID>) async throws -> Void
+    @State private var confirming = false
+    @State private var failure = ""
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                if selection.active {
+                    let allSelected = !items.isEmpty && selection.ids.count == items.count
+                    Button(allSelected ? "取消全选" : "全选") { selection.ids = allSelected ? [] : Set(items) }
+                    Spacer()
+                    Button("删除（\(selection.ids.count)）", role: .destructive) { confirming = true }
+                        .disabled(selection.ids.isEmpty)
+                }
+                Button(selection.active ? "取消" : "多选") {
+                    selection = BatchSelection(active: !selection.active)
+                    failure = ""
+                }
+            }.buttonStyle(.bordered)
+            if !failure.isEmpty { Text(failure).font(.caption).foregroundStyle(.red) }
+        }.confirmationDialog("删除选中的 \(selection.ids.count) \(noun)？", isPresented: $confirming, titleVisibility: .visible) {
+            Button("确认删除", role: .destructive) {
+                let ids = selection.ids
+                Task {
+                    do { try await remove(ids); selection = BatchSelection() }
+                    catch { failure = error.localizedDescription }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+}
+
+struct RecipePane: View {
+    @ObservedObject var store: StudioStore
+    @Binding var share: SharePayload?
+    let openSource: (String) -> Void
+    @State private var edit: Recipe?
+    @State private var showLibrary = false
+    @State private var batch = BatchSelection()
+    @State private var deleting: Recipe?
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    Text("画师配方").font(.title2.bold())
+                    Spacer()
+                    Button("画师库 · \(store.state.artists.count)") { showLibrary = true }.font(.subheadline)
+                }
+                if !store.state.recipes.isEmpty {
+                    BatchControls(noun: "份配方", items: store.state.recipes.map(\.id), selection: $batch) {
+                        try await store.deleteSelection(recipes: $0)
+                    }.disabled(store.busy)
+                }
+                if store.state.recipes.isEmpty {
+                    ContentUnavailableView("第一份画风，等你调配", systemImage: "paintpalette",
+                                           description: Text("上传参考图，描述需求，让模型从法典开始寻找。"))
+                }
+                ForEach(store.state.recipes) { recipe in
+                    if batch.active {
+                        Button {
+                            batch.toggle(recipe.id)
+                        } label: {
+                            HStack {
+                                Image(systemName: batch.ids.contains(recipe.id) ? "checkmark.circle.fill" : "circle")
+                                Text(recipe.name)
+                                Spacer()
+                            }.padding().background(Theme.panel, in: RoundedRectangle(cornerRadius: 14))
+                        }.disabled(store.busy)
+                    } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Button {
+                                store.currentRecipeID = recipe.id
+                                store.save()
+                            } label: {
+                                HStack {
+                                    Image(systemName: store.currentRecipeID == recipe.id ? "checkmark.circle.fill" : "circle")
+                                    Text(recipe.name).font(.headline)
+                                }
+                            }.disabled(store.busy)
+                            Spacer()
+                            Button(role: .destructive) { deleting = recipe } label: { Image(systemName: "trash") }
+                                .disabled(store.busy).accessibilityLabel("删除配方")
+                            Button { edit = recipe } label: { Image(systemName: "pencil") }
+                                .disabled(store.busy).accessibilityLabel("编辑配方")
+                        }
+                        if let target = recipe.targetImageModel { Text("组装时的生图模型 · " + target).font(.caption).foregroundStyle(.secondary) }
+                        if !recipe.artists.isEmpty || recipe.originalPage != nil {
+                            DisclosureGroup("画师来源") {
+                                VStack(alignment: .leading, spacing: 9) {
+                                    if let url = recipe.originalPage { sourceRow("原始配方", url) }
+                                    ForEach(recipe.artists) { artist in
+                                        if let record = store.state.artists.first(where: { $0.id == artist.id }) {
+                                            sourceRow(record.tag, artist.source ?? record.source)
+                                        }
+                                    }
+                                }.frame(maxWidth:.infinity,alignment:.leading).padding(.top, 6)
+                            }.font(.subheadline)
+                        }
+                        if let artists = try? PromptBuilder.artistString(recipe, library: store.state.artists), !artists.isEmpty {
+                            Text(artists).font(.subheadline.monospaced()).textSelection(.enabled)
+                            Button("复制画师串") { UIPasteboard.general.string = artists }.font(.caption)
+                        }
+                        if let parameters = recipe.parameters {
+                            Text(parameters.summary).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !recipe.analysis.isEmpty {
+                            Text(recipe.analysis).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        DisclosureGroup("完整正负面提示词") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text((try? PromptBuilder.build(recipe, library: store.state.artists)) ?? "")
+                                    .font(.subheadline.monospaced()).textSelection(.enabled)
+                                Divider()
+                                Text(recipe.negative).font(.subheadline.monospaced()).textSelection(.enabled)
+                            }.padding(.top, 12)
+                        }.font(.subheadline)
+                        HStack {
+                            Button("复制正面") {
+                                UIPasteboard.general.string = try? PromptBuilder.build(recipe, library: store.state.artists)
+                            }
+                            Button("复制负面") { UIPasteboard.general.string = recipe.negative }
+                            Spacer()
+                            Button {
+                                let positive = (try? PromptBuilder.build(recipe, library: store.state.artists)) ?? ""
+                                share = SharePayload(items: ["正面：\n\(positive)\n\n负面：\n\(recipe.negative)"])
+                            } label: { Image(systemName: "square.and.arrow.up") }.accessibilityLabel("分享提示词")
+                        }.font(.caption)
+                    }.padding(18).background(Theme.panel, in: RoundedRectangle(cornerRadius: 22))
+                    }
+                }
+            }.padding(20).frame(maxWidth: 900).frame(maxWidth: .infinity)
+        }
+        .alert("删除这份配方？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
+            Button("删除配方", role: .destructive) {
+                do { try store.deleteRecipe(item.id) } catch { store.notice = error.localizedDescription }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in Text("“\(item.name)”将从配方列表移除，已生成的图保留。") }
+        .sheet(item: $edit) { RecipeEditor(store: store, draft: $0) }
+        .sheet(isPresented: $showLibrary) { ArtistLibrary(store: store) }
+    }
+
+    @ViewBuilder private func sourceRow(_ name: String, _ value: String) -> some View {
+        let prefix = "导入资料："
+        let address = value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
+        if let url = URL(string:address), url.scheme == "https", let host = url.host {
+            Button { openSource(address) } label: {
+                VStack(alignment:.leading) {
+                    Text(name)
+                    Text(host).font(.caption).foregroundStyle(.secondary)
+                }
+            }.disabled(store.busy)
+        } else { Text(name + " · " + value).font(.caption) }
+    }
+}
+
+struct RecipeEditor: View {
+    @ObservedObject var store: StudioStore
+    @State var draft: Recipe
+    @Environment(\.dismiss) private var dismiss
+    @State private var error = ""
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("配方") { TextField("配方名", text: $draft.name) }
+                Section("画师权重") {
+                    ForEach($draft.artists) { $artist in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(store.state.artists.first { $0.id == artist.id }?.tag ?? "缺失画师")
+                            HStack {
+                                Slider(value: $artist.weight, in: 0.05...5, step: 0.05)
+                                Text(String(format: "%.2f", artist.weight)).monospaced().frame(width: 45)
+                            }
+                        }
+                    }.onDelete { draft.artists.remove(atOffsets: $0) }
+                    Menu("加入画师") {
+                        ForEach(store.state.artists.filter { record in !draft.artists.contains { $0.id == record.id } }) { item in
+                            Button(item.tag) { draft.artists.append(ArtistWeight(id: item.id, weight: 1, source:item.source)) }
+                        }
+                    }
+                }
+                Section("画面 TAG") { TextEditor(text: $draft.scene).frame(minHeight: 90) }
+                Section("风格与质量 TAG") { TextEditor(text: $draft.style).frame(minHeight: 70) }
+                Section("负面提示词") { TextEditor(text: $draft.negative).frame(minHeight: 90) }
+                Section("观察与选择依据") { TextEditor(text: $draft.analysis).frame(minHeight: 70) }
+                if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            }.navigationTitle("编辑配方")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存") {
+                            do { try store.updateRecipe(draft); dismiss() }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    }
+                }
+        }
+    }
+}
+
+struct ArtistLibrary: View {
+    @ObservedObject var store: StudioStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.state.artists.filter { search.isEmpty || ($0.tag + $0.note).localizedCaseInsensitiveContains(search) }) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(item.tag).font(.headline).textSelection(.enabled)
+                        if !item.note.isEmpty { Text(item.note).font(.subheadline).foregroundStyle(.secondary) }
+                        Text(item.evidence).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                        if let url = URL(string: item.source), url.scheme == "https" {
+                            Link("查看标签来源", destination: url).font(.caption)
+                        } else { Text(item.source).font(.caption).foregroundStyle(.secondary) }
+                    }.padding(.vertical, 5)
+                }
+                if store.state.artists.isEmpty { Text("从法典提取后，每条画师标签都会保留来源。") }
+            }.searchable(text: $search, prompt: "搜索标签或画风备注")
+                .navigationTitle("画师库")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+    }
+}
+
+private actor GalleryDecoder {
+    static let shared = GalleryDecoder()
+    func read(_ name: String, _ limit: Int) -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        return autoreleasepool { ImageLoader.load(Disk.imageURL(name), limit: limit) }
+    }
+}
+private struct GalleryImage: View {
+    let name: String
+    let limit: Int
+    @State private var image: UIImage?
+    var body: some View {
+        Group {
+            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            else { Color.secondary.opacity(0.08).aspectRatio(0.72, contentMode: .fit) }
+        }
+        .task(id: name) {
+            let decoded = await GalleryDecoder.shared.read(name, limit)
+            if !Task.isCancelled { image = decoded }
+        }
+        .onDisappear { image = nil }
+    }
+}
+struct GalleryPane: View {
+    @ObservedObject var store: StudioStore
+    @Binding var share: SharePayload?
+    @State private var batch = BatchSelection()
+    @State private var selected: TestImage?
+    @State private var confirmDelete = false
+    @State private var deleteError = ""
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("测图画廊").font(.title2.bold())
+                Text("相同 seed 对比配方，每张图保留完整参数。").font(.subheadline).foregroundStyle(.secondary)
+                if !store.state.images.isEmpty {
+                    BatchControls(noun: "张原图", items: store.state.images.map(\.id), selection: $batch) {
+                        try await store.deleteSelection(images: $0)
+                    }.disabled(store.busy)
+                }
+                if store.state.images.isEmpty {
+                    ContentUnavailableView("还没有测图", systemImage: "photo.artframe", description: Text("先制作一份配方，再点击单张测图。"))
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 14)], spacing: 14) {
+                    ForEach(store.state.images) { test in
+                        Button {
+                            if batch.active { batch.toggle(test.id) } else { selected = test }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                GalleryImage(name: test.file, limit: 420)
+                                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                                    .overlay(alignment: .topTrailing) {
+                                        if batch.active {
+                                            Image(systemName: batch.ids.contains(test.id) ? "checkmark.circle.fill" : "circle")
+                                                .font(.title2).foregroundStyle(Theme.cyan).background(Theme.panel, in: Circle()).padding(6)
+                                        }
+                                    }
+                                Text(test.recipe.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Text("Seed \(test.seed)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                            }.foregroundStyle(Theme.ink)
+                        }.disabled(batch.active && store.busy)
+                    }
+                }
+            }.padding(20).frame(maxWidth: 1100).frame(maxWidth: .infinity)
+        }.sheet(item: $selected) { test in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        GalleryImage(name: test.file, limit: 1536)
+                        Text(test.recipe.name).font(.title3.bold())
+                        Text("\(test.settings.width) × \(test.settings.height) · \(test.settings.steps) steps · CFG \(test.settings.scale, specifier: "%.1f")")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text("Seed \(test.seed) · \(test.settings.naiModel)").font(.caption).foregroundStyle(.secondary)
+                        if !test.review.isEmpty { Text(test.review).font(.subheadline) }
+                        Text("正面").font(.headline)
+                        Text(test.prompt).font(.subheadline.monospaced()).textSelection(.enabled)
+                        Text("负面").font(.headline)
+                        Text(test.negative).font(.subheadline.monospaced()).textSelection(.enabled)
+                        ShareLink(item: Disk.imageURL(test.file)) {
+                            Label("保存或分享原图", systemImage: "square.and.arrow.up")
+                        }
+                        Button("删除这张图片", role: .destructive) { confirmDelete = true }.disabled(store.busy)
+                        if !deleteError.isEmpty { Text(deleteError).foregroundStyle(.red) }
+                        Button("使用这张图的配方") {
+                            do {
+                                var copy = test.recipe
+                                copy.id = UUID()
+                                copy.name += " · 测图还原"
+                                try store.addRecipe(copy)
+                                store.tab = 2
+                                selected = nil
+                            } catch { store.notice = error.localizedDescription }
+                        }.disabled(store.busy)
+                    }.padding(20)
+                }.onAppear { deleteError = "" }
+                .alert("删除测图和本机原图？", isPresented: $confirmDelete) {
+                    Button("删除图片", role: .destructive) {
+                        do { try store.deleteImage(test.id); selected = nil }
+                        catch { deleteError = error.localizedDescription }
+                    }
+                    Button("取消", role: .cancel) {}
+                }.navigationTitle("测图详情").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { selected = nil } } }
+            }
+        }
+    }
+}
+
+struct LogsPane: View {
+    @ObservedObject var store: StudioStore
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List(store.state.logs.reversed()) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(item.kind).font(.caption.weight(.semibold)).foregroundStyle(Theme.cyan)
+                        Spacer()
+                        Text(item.time, style: .time).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(item.text).font(.subheadline).textSelection(.enabled)
+                }.padding(.vertical, 4)
+            }.navigationTitle("操作记录")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.accessibilityIdentifier("logsClose") } }
+        }
+    }
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}

@@ -1,0 +1,92 @@
+import XCTest
+
+final class LifecycleUITests: XCTestCase {
+    @MainActor func testExtensionCenterInstallsAndPresentsFiles() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        app.launch()
+        let settings = app.buttons["settingsMenu"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 20))
+        let rect = settings.frame
+        XCTAssertTrue(app.frame.contains(rect))
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: rect.midX, dy: rect.midY)).tap()
+        let center = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "反推扩展")).firstMatch
+        XCTAssertTrue(center.waitForExistence(timeout: 8), app.debugDescription)
+        center.tap()
+        let install = app.buttons["installStyleSkill"]
+        XCTAssertTrue(install.waitForExistence(timeout: 8))
+        install.tap()
+        let installed = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "已", "· 画风识别")).firstMatch
+        XCTAssertTrue(installed.waitForExistence(timeout: 12), app.debugDescription)
+        app.buttons["extensionImport"].tap()
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel", "关闭", "Close"])).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 15), app.debugDescription)
+        cancel.tap()
+        XCTAssertTrue(install.waitForExistence(timeout: 8))
+
+        app.buttons["installArtistMix"].tap()
+        let remove = app.buttons["删除NAI 画师串制作教程"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 8), app.debugDescription)
+        remove.tap()
+        let confirm = app.alerts["删除扩展？"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.buttons["取消"].tap()
+        XCTAssertTrue(remove.exists)
+        remove.tap()
+        confirm.buttons["删除"].tap()
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(app.buttons["删除画风识别"].exists)
+    }
+
+    @MainActor func testRelaunchNavigationAndBackground() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["tab-0"].waitForExistence(timeout: 20))
+        for round in 0..<3 {
+            for tab in [1,2,3,0] {
+                let button = app.buttons["tab-\(tab)"]
+                XCTAssertTrue(button.waitForExistence(timeout: 8))
+                button.tap()
+                XCTAssertEqual(app.state, .runningForeground)
+            }
+            app.buttons["history"].tap()
+            let close = app.buttons["logsClose"]
+            XCTAssertTrue(close.waitForExistence(timeout: 6))
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 6), String(app.debugDescription.prefix(4000)))
+            if round == 0 {
+                let settings = app.buttons["settingsMenu"]
+                XCTAssertTrue(settings.waitForExistence(timeout: 6))
+                let rect = settings.frame
+                XCTAssertTrue(app.frame.contains(rect))
+                app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: rect.midX, dy: rect.midY)).tap()
+                let open = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "连接与参数")).firstMatch
+                XCTAssertTrue(open.waitForExistence(timeout: 6), String(app.debugDescription.prefix(4000)))
+                open.tap()
+                let save = app.buttons["settingsSave"]
+                XCTAssertTrue(save.waitForExistence(timeout: 6))
+                save.tap()
+                XCTAssertTrue(save.waitForNonExistence(timeout: 6), String(app.debugDescription.prefix(4000)))
+            }
+            XCUIDevice.shared.press(.home)
+            let deadline = Date(timeIntervalSinceNow: 15)
+            var observed = app.state
+            while observed == .runningForeground && Date() < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+                observed = app.state
+            }
+            print("Home cycle \(round + 1) app state \(observed.rawValue)")
+            XCTAssertTrue(observed == .runningBackground || observed == .runningBackgroundSuspended, "Unexpected state after Home: \(observed.rawValue)")
+            app.activate()
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 12))
+            XCTAssertTrue(app.buttons["tab-0"].waitForExistence(timeout: 12))
+        }
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["tab-0"].waitForExistence(timeout: 15))
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+}
