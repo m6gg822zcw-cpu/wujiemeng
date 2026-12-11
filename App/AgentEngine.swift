@@ -184,19 +184,20 @@ import Combine
             let revision = store.referenceRevision
             var reports: [InferenceResult] = []
             for (i, image) in references.enumerated() {
-                if i == 0, let existing = store.inferenceReport, existing.target_nai_model == s.naiModel {
+                let primary = i == 0 && image === store.reference
+                if primary, cfg == store.settings.inference, let existing = store.inferenceReport, existing.target_nai_model == s.naiModel {
                     reports.append(existing)
                 } else if cfg.automatic {
                     stage = "私有服务器反推"
                     let result = try await InferenceClient.predict(image,model:s.naiModel,connection:cfg)
                     try Task.checkCancellation()
-                    guard revision == store.referenceRevision else { throw CancellationError() }
-                    if i == 0 { store.inferenceReport = result }
+                    guard revision == store.referenceRevision, cfg == store.settings.inference, s.naiModel == store.settings.naiModel else { throw CancellationError() }
+                    if primary { store.inferenceReport = result }
                     reports.append(result)
                 }
             }
             if !reports.isEmpty {
-                context["私有服务器按参考图返回的标签与风格候选"] = encodeString(reports)
+                context["私有服务器按参考图返回的标签与风格候选"] = encodeString(reports.map(\.evidence))
                 context["候选用法"] = "标签分数来自识图模型。画师为相似风格建议，请按当前 NAI 模型在法典核验，再决定画师与权重。"
             }
         }

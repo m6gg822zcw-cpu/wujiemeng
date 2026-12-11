@@ -956,6 +956,18 @@ final class PrivateInferenceTests: XCTestCase {
         XCTAssertNotEqual(cfg.credentialSlot,original)
     }
 
+    func testCachedAndFreshReportsGiveTheSameModelInput() throws {
+        let tag = InferenceResult.Tag(tag:"watercolor", category:"general", score:0.9)
+        func report(id:String, hit:Bool) -> InferenceResult {
+            InferenceResult(model:"wd", revision:"r", target_nai_model:"unit-nai", request_id:id, tags:[tag], artists:[], cache_hit:hit)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let fresh = try encoder.encode(report(id:"first",hit:false).evidence)
+        let cached = try encoder.encode(report(id:"next",hit:true).evidence)
+        XCTAssertEqual(fresh,cached)
+    }
+
     @MainActor func testPrivateSSHHealthPredictAndHostPin() async throws {
         let url = try XCTUnwrap(Bundle(for:Self.self).url(forResource:"InferenceCI",withExtension:"json"))
         let fixture = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:url))

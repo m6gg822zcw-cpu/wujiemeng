@@ -51,6 +51,15 @@ struct InferenceResult: Codable {
     let tags: [Tag]
     let artists: [Artist]
     let cache_hit: Bool
+
+    struct Evidence: Encodable {
+        let model, revision, target_nai_model: String
+        let tags: [Tag]
+        let artists: [Artist]
+    }
+    var evidence: Evidence {
+        Evidence(model:model, revision:revision, target_nai_model:target_nai_model, tags:tags, artists:artists)
+    }
 }
 
 private final class NoInferenceRedirect: NSObject, URLSessionTaskDelegate {
