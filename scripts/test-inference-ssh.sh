@@ -67,11 +67,14 @@ class Handler(BaseHTTPRequestHandler):
 HTTPServer(('127.0.0.1',8765), Handler).serve_forever()
 PY
 http_pid=$!
+# Wait for Python to bind the fixed target before testing a forwarded connection.
+curl -fsS --noproxy '*' --retry 8 --retry-all-errors --retry-delay 1 \
+    -H 'Authorization: Bearer session-test' http://127.0.0.1:8765/health >/dev/null
 # Check the runner SSH account before starting the simulator.
 ssh-keygen -y -f "$dir/host" | awk '{print "[127.0.0.1]:18222",$1,$2}' > "$dir/known_hosts"
 ssh -fN -M -S "$dir/control" -i "$dir/device" -p 18222 \
     -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/known_hosts" \
     -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 "$(id -un)@127.0.0.1"
-curl -fsS --retry 3 --retry-connrefused -H 'Authorization: Bearer session-test' http://127.0.0.1:18765/health >/dev/null
+curl -fsS --noproxy '*' --retry 3 --retry-all-errors --retry-delay 1 -H 'Authorization: Bearer session-test' http://127.0.0.1:18765/health >/dev/null || { sudo tail -30 "$dir/sshd.log"; exit 1; }
 ssh -O exit -S "$dir/control" -p 18222 "$(id -un)@127.0.0.1"
 bash scripts/test-ios.sh || { sudo tail -30 "$dir/sshd.log"; exit 1; }
