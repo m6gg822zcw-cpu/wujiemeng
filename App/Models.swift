@@ -23,6 +23,7 @@ struct Settings: Codable, Equatable {
         }
     }
     var reviewers: [ReviewProfile]?
+    var inference: InferenceConnection?
     var useModelCache: Bool?
     var parallelAnalysis: Bool?
     var automaticParameters: Bool?

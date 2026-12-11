@@ -940,3 +940,48 @@ final class ArtistSourceTests: XCTestCase {
         } catch { XCTAssertTrue(error.localizedDescription.contains("来源")) }
     }
 }
+
+final class PrivateInferenceTests: XCTestCase {
+    func testStrictHTTPSOriginAndCredentialIsolation() throws {
+        var cfg = InferenceConnection()
+        cfg.route = .https
+        for bad in ["http://tag.example", "https://secret@tag.example", "https://tag.example/path", "https://tag.example/?key=x"] {
+            cfg.origin = bad
+            XCTAssertThrowsError(try cfg.checkedURL("health"))
+        }
+        cfg.origin = "https://tag.example"
+        XCTAssertEqual(try cfg.checkedURL("health").absoluteString, "https://tag.example/health")
+        let original = cfg.credentialSlot
+        cfg.origin = "https://other.example"
+        XCTAssertNotEqual(cfg.credentialSlot,original)
+    }
+
+    @MainActor func testPrivateSSHHealthPredictAndHostPin() async throws {
+        let url = try XCTUnwrap(Bundle(for:Self.self).url(forResource:"InferenceCI",withExtension:"json"))
+        let fixture = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:url))
+        guard let seed = fixture["seed"] else { throw XCTSkip("需要运行 scripts/test-inference-ssh.sh") }
+        var cfg = InferenceConnection()
+        cfg.host = "127.0.0.1"; cfg.port = 18222
+        cfg.user = try XCTUnwrap(fixture["user"]); cfg.fingerprint = try XCTUnwrap(fixture["pin"])
+        let slot = cfg.credentialSlot
+        let oldKey = Keychain.read(InferenceSSH.keySlot), oldSecret = Keychain.read(slot)
+        defer {
+            try? Keychain.write(InferenceSSH.keySlot,value:oldKey)
+            try? Keychain.write(slot,value:oldSecret)
+        }
+        try Keychain.write(InferenceSSH.keySlot,value:seed)
+        let secrets = InferenceSecrets(token:"session-test")
+        try secrets.save(cfg)
+        let health = try await InferenceClient.health(cfg,secrets)
+        XCTAssertEqual(health.status,"ready")
+        let image = UIGraphicsImageRenderer(size:CGSize(width:32,height:32)).image { _ in }
+        let report = try await InferenceClient.predict(image,model:"unit-nai",connection:cfg)
+        XCTAssertEqual(report.tags.first?.tag,"watercolor")
+        let store = StudioStore()
+        store.inferenceReport = report
+        store.replaceReference(image)
+        XCTAssertNil(store.inferenceReport)
+        cfg.fingerprint = "SHA256:wrong"
+        do { _ = try await InferenceClient.health(cfg,secrets); XCTFail("错误主机指纹被接受") } catch {}
+    }
+}

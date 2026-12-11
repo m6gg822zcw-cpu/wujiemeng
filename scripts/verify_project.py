@@ -44,7 +44,7 @@ for script in ["build-unsigned.sh", "test-ios.sh"]:
     subprocess.run(["bash", "-n", str(ROOT / "scripts" / script)], check=True)
     checks.append("Shell syntax: " + script)
 workflow = (ROOT / ".github/workflows/ios-ipa.yml").read_text()
-check("Workflow runs tests before building IPA", workflow.index("scripts/test-ios.sh") < workflow.index("scripts/build-unsigned.sh"))
+check("Workflow runs tests before building IPA", workflow.index("scripts/test-inference-ssh.sh") < workflow.index("scripts/build-unsigned.sh"))
 check("Workflow uploads real IPA only", "if-no-files-found: error" in workflow)
 check("No distribution certificate packaged", not any(ROOT.rglob("*.p12")))
 check("No provisioning profile packaged", not any(ROOT.rglob("*.mobileprovision")))

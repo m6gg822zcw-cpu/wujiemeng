@@ -3,12 +3,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore: ["server/**", "README.md", ".github/workflows/inference-server.yml"]
 permissions:
   contents: read
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - name: Check project
@@ -16,7 +17,7 @@ jobs:
           xcodebuild -version
           python3 scripts/verify_project.py
       - name: Run iOS unit and API contract tests
-        run: bash scripts/test-ios.sh
+        run: bash scripts/test-inference-ssh.sh
       - name: Build unsigned IPA
         run: bash scripts/build-unsigned.sh
       - name: Upload IPA and checksum

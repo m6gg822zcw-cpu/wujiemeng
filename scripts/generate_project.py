@@ -58,6 +58,9 @@ for path in sorted((ROOT / "Tests").glob("*.zip")):
 json_ref = file("ArtStyleRecognition.json", "text.json")
 test_refs.append(json_ref)
 test_resources.append(build("test:ArtStyleRecognition.json", json_ref))
+ci_ref = file("InferenceCI.json", "text.json")
+test_refs.append(ci_ref)
+test_resources.append(build("test:InferenceCI.json", ci_ref))
 zlib_ref = file("usr/lib/libz.tbd", "sourcecode.text-based-dylib-definition", "SDKROOT")
 zlib_build = build("zlib", zlib_ref)
 
@@ -72,8 +75,20 @@ main_group = obj("group:main", f"isa = PBXGroup; children = {refs([app_group, te
 def phase(name, isa, builds):
     return obj("phase:" + name, f"isa = {isa}; buildActionMask = 2147483647; files = {refs(builds)}; runOnlyForDeploymentPostprocessing = 0;")
 
+def swift_package(name, version, products):
+    package = obj("package:" + name, f'isa = XCRemoteSwiftPackageReference; repositoryURL = {q("https://github.com/apple/" + name + ".git")}; requirement = {{ kind = exactVersion; version = {q(version)}; }};')
+    packages.append(package)
+    for product in products:
+        dep = obj("product:" + product, f"isa = XCSwiftPackageProductDependency; package = {package}; productName = {q(product)};")
+        dependencies.append(dep)
+        libraries.append(obj("link:" + product, f"isa = PBXBuildFile; productRef = {dep};"))
+
+packages, dependencies, libraries = [], [], []
+swift_package("swift-nio", "2.81.0", ["NIOCore", "NIOPosix", "NIOHTTP1"])
+swift_package("swift-nio-ssh", "0.10.0", ["NIOSSH"])
+
 app_phases = [phase("app.sources", "PBXSourcesBuildPhase", source_builds),
-              phase("app.frameworks", "PBXFrameworksBuildPhase", [zlib_build]),
+              phase("app.frameworks", "PBXFrameworksBuildPhase", [zlib_build] + libraries),
               phase("app.resources", "PBXResourcesBuildPhase", resource_builds)]
 test_phases = [phase("test.sources", "PBXSourcesBuildPhase", [build("test:swift", test_ref)]),
                phase("test.frameworks", "PBXFrameworksBuildPhase", []),
@@ -111,7 +126,7 @@ test_configs = configs("test", {
 app_id, test_id, project_id = uid("target:app"), uid("target:test"), uid("project")
 proxy = obj("proxy:app", f"isa = PBXContainerItemProxy; containerPortal = {project_id}; proxyType = 1; remoteGlobalIDString = {app_id}; remoteInfo = WujieAtelier;")
 dependency = obj("dependency:app", f"isa = PBXTargetDependency; target = {app_id}; targetProxy = {proxy};")
-obj("target:app", f'isa = PBXNativeTarget; buildConfigurationList = {app_configs}; buildPhases = {refs(app_phases)}; buildRules = (); dependencies = (); name = WujieAtelier; productName = WujieAtelier; productReference = {app_product}; productType = "com.apple.product-type.application";')
+obj("target:app", f'isa = PBXNativeTarget; buildConfigurationList = {app_configs}; buildPhases = {refs(app_phases)}; buildRules = (); dependencies = (); packageProductDependencies = {refs(dependencies)}; name = WujieAtelier; productName = WujieAtelier; productReference = {app_product}; productType = "com.apple.product-type.application";')
 obj("target:test", f'isa = PBXNativeTarget; buildConfigurationList = {test_configs}; buildPhases = {refs(test_phases)}; buildRules = (); dependencies = {refs([dependency])}; name = WujieAtelierTests; productName = WujieAtelierTests; productReference = {test_product}; productType = "com.apple.product-type.bundle.unit-test";')
 ui_id = uid("target:ui")
 ui_configs = configs("ui", {
@@ -125,7 +140,7 @@ ui_phases = [phase("ui.sources","PBXSourcesBuildPhase",[build("ui:swift",ui_ref)
 ui_proxy = obj("proxy:ui", f"isa = PBXContainerItemProxy; containerPortal = {project_id}; proxyType = 1; remoteGlobalIDString = {app_id}; remoteInfo = WujieAtelier;")
 ui_dep = obj("dependency:ui", f"isa = PBXTargetDependency; target = {app_id}; targetProxy = {ui_proxy};")
 obj("target:ui",f'isa = PBXNativeTarget; buildConfigurationList = {ui_configs}; buildPhases = {refs(ui_phases)}; buildRules = (); dependencies = {refs([ui_dep])}; name = WujieAtelierUI; productName = WujieAtelierUI; productReference = {ui_product}; productType = "com.apple.product-type.bundle.ui-testing";')
-obj("project", f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; TargetAttributes = {{ {ui_id} = {{ CreatedOnToolsVersion = 16.0; TestTargetID = {app_id}; }}; {app_id} = {{ CreatedOnToolsVersion = 16.0; }}; {test_id} = {{ CreatedOnToolsVersion = 16.0; TestTargetID = {app_id}; }}; }}; }}; buildConfigurationList = {project_configs}; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; hasScannedForEncodings = 0; knownRegions = ("zh-Hans", en, Base); mainGroup = {main_group}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = {refs([app_id, test_id, ui_id])};')
+obj("project", f'isa = PBXProject; attributes = {{ LastUpgradeCheck = 1600; TargetAttributes = {{ {ui_id} = {{ CreatedOnToolsVersion = 16.0; TestTargetID = {app_id}; }}; {app_id} = {{ CreatedOnToolsVersion = 16.0; }}; {test_id} = {{ CreatedOnToolsVersion = 16.0; TestTargetID = {app_id}; }}; }}; }}; buildConfigurationList = {project_configs}; compatibilityVersion = "Xcode 14.0"; developmentRegion = "zh-Hans"; hasScannedForEncodings = 0; knownRegions = ("zh-Hans", en, Base); packageReferences = {refs(packages)}; mainGroup = {main_group}; productRefGroup = {products}; projectDirPath = ""; projectRoot = ""; targets = {refs([app_id, test_id, ui_id])};')
 pbx = "// !$*UTF8*$!\n{\n archiveVersion = 1;\n classes = {};\n objectVersion = 56;\n objects = {\n"
 pbx += "\n".join(f"  {i} = {body}" for i, body in objects.items())
 pbx += f"\n }};\n rootObject = {project_id};\n}}\n"

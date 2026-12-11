@@ -177,6 +177,7 @@ struct Workbench: View {
     @State private var picking = false
     @State private var sceneDescription = ""
     @State private var showDistiller = false
+    @State private var showPrivateInference = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -236,6 +237,11 @@ struct Workbench: View {
                                     .font(.subheadline).foregroundStyle(.secondary).padding(18).allowsHitTesting(false)
                             }
                         }.disabled(store.busy)
+                }
+                if store.reference != nil {
+                    Button { showPrivateInference = true } label: { Label("服务器反推",systemImage:"server.rack") }
+                        .buttonStyle(.bordered).disabled(store.busy || loadingPhoto)
+                        .sheet(isPresented:$showPrivateInference) { InferenceResultView(store:store) }
                 }
                 Button { showDistiller = true } label: {
                     Label("画风蒸馏器 · " + store.settings.naiLabel, systemImage: "paintpalette")

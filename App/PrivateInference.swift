@@ -1,0 +1,128 @@
+import Foundation
+import CryptoKit
+import UIKit
+
+struct InferenceConnection: Codable, Equatable {
+    enum Route: String, Codable, CaseIterable { case ssh, https }
+    var route: Route = .ssh
+    var host = ""
+    var port = 22
+    var user = "wujie-tunnel"
+    var fingerprint = ""
+    var origin = ""
+    var automatic = false
+
+    func checkedURL(_ path: String) throws -> URL {
+        guard let c = URLComponents(string: origin.trimmingCharacters(in: .whitespacesAndNewlines)),
+              c.scheme == "https", let host = c.host, !host.isEmpty, c.user == nil, c.password == nil,
+              c.query == nil, c.fragment == nil, ["", "/"].contains(c.path), let url = c.url else {
+            throw StudioError("请输入 HTTPS 根地址，例如 https://tag.example.com")
+        }
+        return url.appendingPathComponent(path)
+    }
+
+    var credentialSlot: String {
+        let address = route == .ssh ? "\(user)@\(host):\(port)/\(fingerprint)" : origin
+        let hash = SHA256.hash(data: Data((route.rawValue + "|" + address).utf8))
+        return "private-inference." + Data(hash).base64EncodedString()
+    }
+}
+
+struct InferenceSecrets: Codable {
+    var token = ""
+    var clientID = ""
+    var clientSecret = ""
+    static func load(_ c: InferenceConnection) -> Self {
+        (try? JSONDecoder().decode(Self.self, from: Data(Keychain.read(c.credentialSlot).utf8))) ?? Self()
+    }
+    func save(_ c: InferenceConnection) throws {
+        try Keychain.write(c.credentialSlot, value: String(decoding: try JSONEncoder().encode(self), as: UTF8.self))
+    }
+}
+
+struct InferenceHealth: Decodable {
+    let service, status, model, mirror, detail: String
+    let api_version: Int
+}
+struct InferenceResult: Codable {
+    struct Tag: Codable { let tag, category: String; let score: Double }
+    struct Artist: Codable { let tag, evidence, source, model_fit: String }
+    let model, revision, target_nai_model, request_id: String
+    let tags: [Tag]
+    let artists: [Artist]
+    let cache_hit: Bool
+}
+
+private final class NoInferenceRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+enum InferenceClient {
+    static func health(_ c: InferenceConnection, _ auth: InferenceSecrets) async throws -> InferenceHealth {
+        let bytes = try await request(c, auth, path: "health", query: [], body: nil)
+        let result = try JSONDecoder().decode(InferenceHealth.self, from: bytes)
+        guard result.service == "wujiemeng", result.api_version == 1 else { throw StudioError("服务器协议不兼容") }
+        return result
+    }
+
+    static func predict(_ image: UIImage, model: String, connection: InferenceConnection,
+                        top: Int = 10, threshold: Double = 0.35) async throws -> InferenceResult {
+        guard let bytes = image.jpegData(compressionQuality: 0.9), bytes.count <= 8 * 1024 * 1024 else {
+            throw StudioError("参考图无法编码或超过 8 MB")
+        }
+        let query = [URLQueryItem(name:"top_k",value:String(top)), URLQueryItem(name:"threshold",value:String(threshold)),
+                     URLQueryItem(name:"target_nai_model",value:model)]
+        let data = try await request(connection, .load(connection), path: "api/predict", query: query, body: bytes)
+        let result = try JSONDecoder().decode(InferenceResult.self, from: data)
+        guard result.target_nai_model == model else { throw StudioError("服务器响应的目标模型与本次任务不一致") }
+        return result
+    }
+
+    private static func request(_ c: InferenceConnection, _ auth: InferenceSecrets, path: String,
+                                query: [URLQueryItem], body: Data?) async throws -> Data {
+        guard !auth.token.isEmpty, [auth.token, auth.clientID, auth.clientSecret].allSatisfy({
+            $0.utf8.allSatisfy { (32...126).contains($0) }
+        }) else { throw StudioError("请先保存有效的服务口令") }
+        let base = c.route == .https ? try c.checkedURL(path) : URL(string:"http://127.0.0.1:8765/")!.appendingPathComponent(path)
+        guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw StudioError("连接地址无效") }
+        parts.queryItems = query.isEmpty ? nil : query
+        guard let url = parts.url else { throw StudioError("反推参数无效") }
+        var req = URLRequest(url: url)
+        req.httpMethod = body == nil ? "GET" : "POST"
+        req.httpBody = body
+        req.setValue("Bearer " + auth.token, forHTTPHeaderField:"Authorization")
+        if body != nil { req.setValue("image/jpeg",forHTTPHeaderField:"Content-Type") }
+        let data: Data, status: Int
+        if c.route == .ssh {
+            (status, data) = try await InferenceSSH.request(c, req)
+        } else {
+            guard auth.clientID.isEmpty == auth.clientSecret.isEmpty else { throw StudioError("请同时填写两项 Access 设备凭据") }
+            if !auth.clientID.isEmpty {
+                req.setValue(auth.clientID, forHTTPHeaderField:"CF-Access-Client-Id")
+                req.setValue(auth.clientSecret, forHTTPHeaderField:"CF-Access-Client-Secret")
+            }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 90
+            cfg.httpShouldSetCookies = false
+            let session = URLSession(configuration:cfg, delegate:NoInferenceRedirect(), delegateQueue:nil)
+            defer { session.invalidateAndCancel() }
+            let (stream, resp) = try await session.bytes(for:req)
+            guard let http = resp as? HTTPURLResponse else { throw StudioError("服务没有返回 HTTP 响应") }
+            var bytes = Data()
+            for try await byte in stream {
+                guard bytes.count < 256 * 1024 else { throw StudioError("服务返回数据过大") }
+                bytes.append(byte)
+            }
+            (status, data) = (http.statusCode, bytes)
+        }
+        guard status == 200 else {
+            let obj = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any]
+            let message = (obj?["detail"] as? String).map { String($0.prefix(180)) } ?? "请检查服务地址和访问凭据"
+            throw StudioError("反推服务器 HTTP \(status) · \(message)")
+        }
+        return data
+    }
+}

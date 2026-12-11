@@ -74,6 +74,7 @@ enum Disk {
 @MainActor final class StudioStore: ObservableObject {
     @Published var settings: Settings {
         didSet {
+            if oldValue.inference != settings.inference || oldValue.naiModel != settings.naiModel { inferenceReport = nil }
             if let data = try? JSONEncoder().encode(settings) {
                 UserDefaults.standard.set(data, forKey: "studio.settings.v1")
             }
@@ -88,7 +89,11 @@ enum Disk {
     private lazy var writer = StateWriter { [weak self] message in
         DispatchQueue.main.async { self?.notice = "保存失败 · " + message }
     }
+    @Published private(set) var referenceRevision = UUID()
+    @Published var inferenceReport: InferenceResult?
     func replaceReference(_ image: UIImage?) {
+        referenceRevision = UUID()
+        inferenceReport = nil
         if image != nil {
             currentRecipeID = nil
             if goal == UserDefaults.standard.string(forKey:"studio.lastAnalysisGoal") { goal = "" }

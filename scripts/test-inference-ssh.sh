@@ -1,0 +1,70 @@
+#!/bin/bash
+# Run only on the ephemeral macOS CI runner. Private keys live in runner temp.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir="$(mktemp -d)"
+fixture=Tests/InferenceCI.json
+cleanup() {
+  test ! -f "$dir/sshd.pid" || sudo kill "$(cat "$dir/sshd.pid")" 2>/dev/null || true
+  test -z "${http_pid:-}" || kill "$http_pid" 2>/dev/null || true
+  echo '{}' > "$fixture"
+  rm -rf "$dir"
+}
+trap cleanup EXIT
+ssh-keygen -q -t ed25519 -N '' -f "$dir/device"
+ssh-keygen -q -t ed25519 -N '' -f "$dir/host"
+python3 - "$dir" "$fixture" <<'PY'
+import base64, hashlib, json, pathlib, struct, sys
+d=pathlib.Path(sys.argv[1])
+data=base64.b64decode(''.join((d/'device').read_text().splitlines()[1:-1]))
+assert data.startswith(b'openssh-key-v1\0')
+def field(data, off):
+    n,=struct.unpack_from('>I',data,off)
+    return data[off+4:off+4+n], off+4+n
+pos=15
+for _ in range(3): _,pos=field(data,pos)
+pos+=4
+_,pos=field(data,pos)
+payload,_=field(data,pos)
+kind,pos=field(payload,8)
+assert kind==b'ssh-ed25519'
+pub,pos=field(payload,pos)
+private,pos=field(payload,pos)
+assert len(private)==64 and pub==private[32:]
+fingerprint=base64.b64encode(hashlib.sha256(base64.b64decode((d/'host.pub').read_text().split()[1])).digest()).decode().rstrip('=')
+import getpass
+pathlib.Path(sys.argv[2]).write_text(json.dumps(dict(seed=base64.b64encode(private[:32]).decode(), user=getpass.getuser(), pin='SHA256:'+fingerprint)))
+PY
+cat > "$dir/sshd_config" <<EOF
+Port 18222
+ListenAddress 127.0.0.1
+HostKey $dir/host
+PidFile $dir/sshd.pid
+AuthorizedKeysFile $dir/device.pub
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+AllowUsers $(id -un)
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:8765
+MaxSessions 0
+EOF
+sudo /usr/sbin/sshd -f "$dir/sshd_config" -E "$dir/sshd.log"
+python3 -u - <<'PY' &
+from http.server import BaseHTTPRequestHandler,HTTPServer
+import json
+class Handler(BaseHTTPRequestHandler):
+    def send(self, code, obj):
+        b=json.dumps(obj).encode();self.send_response(code);self.send_header('Content-Length', str(len(b)));self.end_headers();self.wfile.write(b)
+    def do_GET(self):
+        ok=self.path=='/health' and self.headers.get('Authorization')=='Bearer session-test'
+        self.send(200,dict(service='wujiemeng',api_version=1,status='ready',model='simulator-fixture',mirror='local',detail='')) if ok else self.send(401,{})
+    def do_POST(self):
+        b=self.rfile.read(int(self.headers.get('Content-Length','0')))
+        ok=self.path.startswith('/api/predict?') and 'target_nai_model=unit-nai' in self.path and b.startswith(b'\xff\xd8') and self.headers.get('Authorization')=='Bearer session-test'
+        self.send(200,dict(model='fixture',revision='1',target_nai_model='unit-nai',request_id='ci',tags=[dict(tag='watercolor',category='general',score=.8)],artists=[],cache_hit=False)) if ok else self.send(400,{})
+HTTPServer(('127.0.0.1',8765), Handler).serve_forever()
+PY
+http_pid=$!
+bash scripts/test-ios.sh
