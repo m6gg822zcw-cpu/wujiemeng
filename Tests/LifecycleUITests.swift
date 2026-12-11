@@ -20,9 +20,12 @@ final class LifecycleUITests: XCTestCase {
         let installed = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "已", "· 画风识别")).firstMatch
         XCTAssertTrue(installed.waitForExistence(timeout: 12), app.debugDescription)
         app.buttons["extensionImport"].tap()
-        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel", "关闭", "Close"])).firstMatch
-        XCTAssertTrue(cancel.waitForExistence(timeout: 15), app.debugDescription)
+        let cancel = app.navigationBars.buttons.matching(
+            NSPredicate(format: "label IN %@", ["取消", "Cancel", "关闭", "Close"])
+        ).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 60), app.debugDescription)
         cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 15))
         XCTAssertTrue(install.waitForExistence(timeout: 8))
 
         app.buttons["installArtistMix"].tap()

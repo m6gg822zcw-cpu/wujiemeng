@@ -235,6 +235,17 @@ final class RevisionTests: XCTestCase {
 
 import WebKit
 
+@MainActor private func waitForFixture(_ browser: BrowserEngine, at address: String) async throws {
+    let deadline = ContinuousClock.now + .seconds(60)
+    while browser.url != address || browser.loading || browser.webView.isLoading {
+        if !browser.error.isEmpty { throw StudioError(browser.error) }
+        guard ContinuousClock.now < deadline else {
+            throw StudioError("等待本地测试网页完成导航超时")
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+}
+
 final class AtlasTests: XCTestCase {
     @MainActor func testQuickTagCloudSearchAndDetail() async throws {
         let browser = BrowserEngine()
@@ -250,10 +261,7 @@ final class AtlasTests: XCTestCase {
         <pre id="lightboxNegative">blurry</pre></div>
         """
         browser.webView.loadHTMLString(fixture, baseURL: URL(string: Settings.atlas))
-        for _ in 0..<100 {
-            try await Task.sleep(nanoseconds: 100_000_000)
-            if !browser.webView.isLoading, browser.webView.url != nil { break }
-        }
+        try await waitForFixture(browser, at: Settings.atlas)
         let page = try await browser.snapshot()
         XCTAssertTrue((page["books"] as? [String] ?? []).contains("v4.5"))
         try await browser.selectCodex("v4.5")
@@ -341,10 +349,7 @@ final class RecipeWorkflowTests: XCTestCase {
         <select id="codexSelect"><option>v5</option></select><div id="lightbox" class="is-open">
         <pre id="lightboxTags">1.27::artist:budget-artist::, watercolor</pre></div>
         """, baseURL: URL(string: Settings.atlas))
-        for _ in 0..<100 {
-            try await Task.sleep(nanoseconds: 50_000_000)
-            if !browser.webView.isLoading, browser.hasPage { break }
-        }
+        try await waitForFixture(browser, at: Settings.atlas)
         _ = try await browser.snapshot()
         let agent = AgentEngine(store: store, browser: browser, api: APIClient(session: sessionForRecipeTests()), readKey: { _ in "fixture" })
         var requests = 0
@@ -885,10 +890,7 @@ final class ArtistSourceTests: XCTestCase {
           <p>1.32::artist:source_artist::, 0.78::artist:other::</p>
           <p>Negative prompt: artist:negative_only</p></main>
           """,baseURL:URL(string:address))
-        for _ in 0..<100 {
-            try await Task.sleep(nanoseconds:50_000_000)
-            if browser.webView.url != nil && !browser.webView.isLoading { break }
-        }
+        try await waitForFixture(browser, at: address)
         let page = try await agent.execute("read_page",args:["query":"Watercolors","include_image":false],settings:s)
         XCTAssertNil(page.image)
         XCTAssertEqual(page.payload["matched"] as? Bool,true)
@@ -922,10 +924,7 @@ final class ArtistSourceTests: XCTestCase {
         var s = Settings()
         s.codexURL = "https://example.org/sources"
         browser.webView.loadHTMLString("<main>Watercolor<br>1.3::artist:alice::, 0.6::artist:bob::</main>",baseURL:URL(string:s.codexURL))
-        for _ in 0..<100 {
-            try await Task.sleep(nanoseconds:50_000_000)
-            if browser.url == s.codexURL && !browser.webView.isLoading { break }
-        }
+        try await waitForFixture(browser, at: s.codexURL)
         let result = try await engine.execute("open_source",args:["id":"custom","query":"watercolor"],settings:s)
         XCTAssertEqual(result.payload["selectedSource"] as? String,"自定义首选法典")
         XCTAssertEqual(result.payload["matched"] as? Bool,true)
