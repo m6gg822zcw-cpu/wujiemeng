@@ -6,4 +6,4 @@ destination_id="$(xcrun simctl list devices available --json | python3 -c 'impor
 xcodebuild test -project WujieAtelier.xcodeproj -scheme WujieAtelier \
   -parallel-testing-enabled NO -destination "platform=iOS Simulator,id=$destination_id" \
   -resultBundlePath build/StudioTests.xcresult \
-  CODE_SIGNING_ALLOWED=NO | tee build/tests.log
+  ONLY_ACTIVE_ARCH=YES ARCHS="$(uname -m)" CODE_SIGNING_ALLOWED=NO | tee build/tests.log
