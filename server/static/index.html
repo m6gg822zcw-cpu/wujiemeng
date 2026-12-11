@@ -1,23 +1,217 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>无间梦境 · 图片反推</title>
-<style>*{box-sizing:border-box}body{font:16px system-ui;margin:0;background:Canvas;color:CanvasText}main{max-width:800px;margin:auto;padding:clamp(16px,5vw,52px)}h1{font-weight:650}section{border:1px solid #938dab77;padding:20px;border-radius:16px;margin:16px 0;background:#9580b50b}label{display:block;margin:12px 0}input,button{font:inherit}input[type=password],input[type=text]{padding:9px;width:min(100%,360px)}button{padding:9px 13px;border:1px solid #9983b1;border-radius:9px;cursor:pointer}button:disabled{opacity:.5}#drop{border:2px dashed #9077b1;text-align:center;padding:30px;border-radius:12px}#drop.active{background:#9169b533}img{max-width:100%;max-height:220px}article{display:flex;gap:8px;align-items:center;margin:.55em 0;flex-wrap:wrap}article span{flex:1}progress{width:72px}output,p{overflow-wrap:anywhere}small{opacity:.8}</style>
-<main><h1>无间梦境 · 图片反推</h1><section><label>服务口令 <input id="token" type="password" autocomplete="off"></label><button id="test">测试连接</button> <small id="health"></small></section>
-<section><div id="drop"><label>拖入、粘贴或选择参考图<br><input id="file" type="file" accept="image/jpeg,image/png,image/webp"></label><img id="preview" alt="" hidden></div>
-<label>生图模型 <input id="model" type="text" value="nai-diffusion-5-full"></label><label>标签数量 <input id="top" type="range" min="3" max="15" value="10"> <output id="topv">10</output></label>
-<label>分数阈值 <input id="threshold" type="range" min="0" max="1" step=".05" value=".35"> <output id="tv">0.35</output></label><button id="run" disabled>反推图片</button> <small role="status" id="msg"></small></section>
-<section><h2>画面标签</h2><div id="tags"></div><button id="copy" disabled>复制标签串</button><h2>推荐画师</h2><div id="artists"></div><button id="ca" disabled>复制画师串</button></section></main>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>无间梦境 · 图片反推</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f3f8; --card: #fff; --text: #211d30; --muted: #635e70;
+      --accent: #654696; --tint: #f1edf9; --line: #d8d3e2;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #16141c; --card: #211e29; --text: #f5f1fb; --muted: #c0b8cc;
+        --accent: #cab2ff; --tint: #30283f; --line: #47414f;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 "Source Sans 3", system-ui, sans-serif; }
+    main { max-width: 1020px; margin: auto; padding: clamp(16px, 4vw, 48px); }
+    h1 { font-size: clamp(28px, 4vw, 42px); margin: .4em 0 .65em; }
+    h2 { font-size: 19px; margin: 0 0 .6em; }
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: clamp(16px, 3vw, 26px); box-shadow: 0 6px 18px #28203409; }
+    .grid { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; align-items: start; margin: 16px 0; }
+    .grid > section { min-width: 0; }
+    .settings { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+    label { display: grid; gap: 4px; margin: 0 0 12px; }
+    .settings label { margin: 0; flex: 1 1 200px; }
+    input, button { font: inherit; min-width: 0; max-width: 100%; accent-color: var(--accent); }
+    input[type=password], input[type=text] { width: 100%; padding: 8px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+    button { background: var(--tint); color: var(--accent); border: 1px solid var(--line); border-radius: 9px; padding: 8px 14px; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #drop { border: 2px dashed var(--line); background: var(--tint); padding: 20px; border-radius: 12px; text-align: center; margin-bottom: 16px; }
+    #drop.active { border-color: var(--accent); }
+    #drop input { justify-self: center; }
+    img { max-width: 100%; max-height: 220px; border-radius: 7px; }
+    article { padding: 9px 0; border-bottom: 1px solid var(--line); }
+    .tag-row { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+    .tag-row span { flex: 1; overflow-wrap: anywhere; }
+    .tag-row button { padding: 4px 12px; }
+    progress { accent-color: var(--accent); width: 64px; }
+    small, footer { color: var(--muted); overflow-wrap: anywhere; }
+    #msg { display: block; }
+    .copy { margin: 10px 0 20px; }
+    footer { padding: 6px 2px; }
+    @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } }
+    @media (prefers-reduced-motion: no-preference) { button, #drop { transition: border-color .15s, opacity .15s; } button:hover:enabled { border-color: var(--accent); } }
+  </style>
+</head>
+<body>
+<main>
+  <h1>无间梦境 · 图片反推</h1>
+  <section class="settings" aria-label="连接服务器">
+    <label>服务口令<input id="token" type="password" autocomplete="off"></label>
+    <button id="test">测试连接</button>
+  </section>
+  <div class="grid">
+    <section>
+      <h2>参考图</h2>
+      <div id="drop">
+        <label>拖入、粘贴或选择图片<input id="file" type="file" accept="image/jpeg,image/png,image/webp"></label>
+        <img id="preview" alt="参考图预览" hidden>
+      </div>
+      <label>目标 NAI 生图模型<input id="model" value="nai-diffusion-5-full" type="text"></label>
+      <label><span>标签数量 <output id="topv">10</output></span><input id="top" type="range" min="3" max="15" value="10"></label>
+      <label><span>置信度阈值 <output id="tv">35%</output></span><input id="threshold" type="range" min="0" max="1" step=".05" value=".35"></label>
+      <button id="run" disabled>反推图片</button>
+      <small role="status" id="msg"></small>
+    </section>
+    <section>
+      <h2>画面标签</h2>
+      <div id="tags"></div><button class="copy" id="copy" disabled>复制 NAI 标签串</button>
+      <h2>推荐画师</h2>
+      <div id="artists"></div><button class="copy" id="ca" disabled>复制画师串</button>
+    </section>
+  </div>
+  <footer aria-live="polite" id="health">模型状态待检测</footer>
+</main>
 <script>
-const el=id=>document.getElementById(id);let image,url,req,seq=0;
-function clear(){seq++;req?.abort();for(const id of ['tags','artists'])el(id).replaceChildren();el('copy').disabled=el('ca').disabled=true;el('run').disabled=!image;el('msg').textContent=''}
-function choose(f){if(!f)return;if(url)URL.revokeObjectURL(url);image=f;clear();url=URL.createObjectURL(f);el('preview').src=url;el('preview').hidden=false}
-el('file').onchange=e=>choose(e.target.files[0]);el('drop').ondragover=e=>{e.preventDefault();el('drop').classList.add('active')};el('drop').ondragleave=()=>el('drop').classList.remove('active');el('drop').ondrop=e=>{e.preventDefault();el('drop').classList.remove('active');choose(e.dataTransfer.files[0])};document.onpaste=e=>choose(e.clipboardData?.files[0]);
-for(const id of ['top','threshold','model','token'])el(id).oninput=()=>{clear();el('topv').value=el('top').value;el('tv').value=el('threshold').value;if(id==='token')el('health').textContent=''};
-async function call(path,options={}){const r=await fetch(path,{...options,redirect:'error',cache:'no-store',headers:{Authorization:'Bearer '+el('token').value,...options.headers}});const j=await r.json();if(!r.ok)throw Error(typeof j.detail==='string'?j.detail:'请求未成功 '+r.status);return j}
-el('test').onclick=async()=>{try{let j=await call('/health');el('health').textContent=[j.status,j.model,j.mirror,j.detail].filter(Boolean).join(' · ')}catch(e){el('health').textContent=e.message}};
-function rows(id,items,button){let weights=items.map(()=>0),fmt=(i)=>{let w=weights[i];return(w<0?'[':'{').repeat(Math.abs(w))+items[i].tag+(w<0?']':'}').repeat(Math.abs(w))};
-items.forEach((x,i)=>{let row=document.createElement('article'),s=document.createElement('span');s.textContent=x.tag;row.append(s);
-if(x.score!=null){let bar=document.createElement('progress');bar.max=1;bar.value=x.score;row.append(bar,document.createTextNode(Math.round(x.score*100)+'%'))}else{row.append(document.createTextNode(x.evidence+' · '+x.model_fit))}
-for(const [v,step] of [['−',-1],['+',1]]){let b=document.createElement('button');b.textContent=v;b.onclick=()=>{weights[i]=Math.max(-4,Math.min(4,weights[i]+step));s.textContent=fmt(i)};row.append(b)}el(id).append(row)});
-if(!items.length)el(id).textContent=id==='artists'?'当前风格证据不足，暂无推荐画师':'该阈值下没有标签';
-el(button).disabled=!items.length;el(button).onclick=async()=>{const t=items.map((_,i)=>fmt(i)).join(', ');try{await navigator.clipboard.writeText(t);el('msg').textContent='已复制'}catch{window.prompt('复制提示词',t)}}}
-el('run').onclick=async()=>{if(!image)return;clear();const id=seq;req=new AbortController();el('run').disabled=true;el('msg').textContent='反推中…';try{let q=new URLSearchParams({top_k:el('top').value,threshold:el('threshold').value,target_nai_model:el('model').value});let form=new FormData();form.append('file',image);let j=await call('/api/predict?'+q,{method:'POST',body:form,signal:req.signal});if(id!==seq)return;rows('tags',j.tags,'copy');rows('artists',j.artists,'ca');el('msg').textContent=(j.cache_hit?'命中本地缓存':'完成')+' · '+j.elapsed_ms+' ms'}catch(e){if(id===seq)el('msg').textContent=e.message}finally{if(id===seq)el('run').disabled=false}};
-</script></html>
+  const byId = id => document.getElementById(id);
+  let image, previewURL, request, sequence = 0;
+
+  function clearResults() {
+    sequence++;
+    request?.abort();
+    byId('tags').replaceChildren();
+    byId('artists').replaceChildren();
+    byId('copy').disabled = byId('ca').disabled = true;
+    byId('run').disabled = !image;
+    byId('msg').textContent = '';
+  }
+
+  function choose(file) {
+    if (!file) return;
+    if (previewURL) URL.revokeObjectURL(previewURL);
+    byId('preview').hidden = true;
+    image = file.size <= 8 * 1024 * 1024 ? file : null;
+    clearResults();
+    if (!image) { byId('msg').textContent = '请选择 8 MB 以内的图片'; return; }
+    previewURL = URL.createObjectURL(image);
+    byId('preview').src = previewURL;
+    byId('preview').hidden = false;
+  }
+  byId('file').onchange = event => choose(event.target.files[0]);
+  byId('drop').ondragover = event => { event.preventDefault(); byId('drop').classList.add('active'); };
+  byId('drop').ondragleave = () => byId('drop').classList.remove('active');
+  byId('drop').ondrop = event => {
+    event.preventDefault();
+    byId('drop').classList.remove('active');
+    choose(event.dataTransfer.files[0]);
+  };
+  document.onpaste = event => choose(event.clipboardData?.files[0]);
+  for (const id of ['top', 'threshold', 'model', 'token']) {
+    byId(id).oninput = () => {
+      clearResults();
+      byId('topv').value = byId('top').value;
+      byId('tv').value = Math.round(byId('threshold').value * 100) + '%';
+      if (id === 'token') byId('health').textContent = '模型状态待检测';
+    };
+  }
+
+  async function call(path, options = {}) {
+    const response = await fetch(path, {
+      ...options, redirect: 'error', cache: 'no-store',
+      headers: { Authorization: 'Bearer ' + byId('token').value }
+    });
+    const data = await response.json();
+    if (!response.ok) throw Error(typeof data.detail === 'string' ? data.detail : '请求未成功 ' + response.status);
+    return data;
+  }
+  byId('test').onclick = async () => {
+    const token = byId('token').value;
+    try {
+      const data = await call('/health');
+      if (token !== byId('token').value) return;
+      const state = { ready: '就绪', loading: '加载中', error: '加载失败' }[data.status] || data.status;
+      byId('health').textContent = [state, data.model, data.mirror, data.detail].filter(Boolean).join(' · ');
+    } catch (err) {
+      if (token === byId('token').value) byId('health').textContent = err.message;
+    }
+  };
+
+  function renderRows(id, items, copyButton) {
+    const weights = items.map(() => 0);
+    function weighted(i) {
+      const n = weights[i];
+      return (n < 0 ? '[' : '{').repeat(Math.abs(n)) + items[i].tag + (n < 0 ? ']' : '}').repeat(Math.abs(n));
+    }
+    items.forEach((item, i) => {
+      const row = document.createElement('article');
+      const line = document.createElement('div');
+      line.className = 'tag-row';
+      const label = document.createElement('span');
+      label.textContent = item.tag;
+      line.append(label);
+      if (item.score != null) {
+        const bar = document.createElement('progress');
+        bar.max = 1; bar.value = item.score;
+        line.append(bar, document.createTextNode(Math.round(item.score * 100) + '%'));
+      }
+      for (const [symbol, change] of [['−', -1], ['+', 1]]) {
+        const button = document.createElement('button');
+        button.textContent = symbol;
+        button.setAttribute('aria-label', item.tag + (change > 0 ? ' 增加权重' : ' 减少权重'));
+        button.onclick = () => {
+          weights[i] = Math.max(-4, Math.min(4, weights[i] + change));
+          label.textContent = weighted(i);
+        };
+        line.append(button);
+      }
+      row.append(line);
+      if (item.evidence) {
+        const note = document.createElement('small');
+        note.textContent = [item.evidence, item.source, item.model_fit].filter(Boolean).join(' · ');
+        row.append(note);
+      }
+      byId(id).append(row);
+    });
+    if (!items.length) byId(id).textContent = id === 'artists' ? '当前风格证据不足，暂无推荐画师' : '该阈值下没有标签';
+    byId(copyButton).disabled = !items.length;
+    byId(copyButton).onclick = async () => {
+      const text = items.map((_, i) => weighted(i)).join(', ');
+      try { await navigator.clipboard.writeText(text); byId('msg').textContent = '已复制'; }
+      catch { window.prompt('复制提示词', text); }
+    };
+  }
+
+  byId('run').onclick = async () => {
+    if (!image) return;
+    clearResults();
+    const id = sequence;
+    request = new AbortController();
+    byId('run').disabled = true;
+    byId('msg').textContent = '反推中…';
+    try {
+      const query = new URLSearchParams({
+        top_k: byId('top').value, threshold: byId('threshold').value, target_nai_model: byId('model').value
+      });
+      const form = new FormData();
+      form.append('file', image);
+      const data = await call('/api/predict?' + query, { method: 'POST', body: form, signal: request.signal });
+      if (id !== sequence) return;
+      renderRows('tags', data.tags, 'copy');
+      renderRows('artists', data.artists, 'ca');
+      byId('msg').textContent = (data.cache_hit ? '命中本地缓存' : '已完成') + ' · ' + data.elapsed_ms + ' ms';
+    } catch (err) {
+      if (id === sequence) byId('msg').textContent = err.message;
+    } finally {
+      if (id === sequence) byId('run').disabled = !image;
+    }
+  };
+</script>
+</body>
+</html>

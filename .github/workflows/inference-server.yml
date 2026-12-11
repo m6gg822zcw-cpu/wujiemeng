@@ -38,6 +38,11 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18765/health)" = 401
           sudo bash "$GITHUB_WORKSPACE/server/deploy/pair-device.sh" remove < device.pub
           if ssh -o BatchMode=yes -o UserKnownHostsFile="$PWD/known_hosts" -i device -W 127.0.0.1:8765 wujie-tunnel@127.0.0.1 </dev/null; then exit 1; fi
+      - name: Check the mobile web interface in Chrome
+        run: |
+          sudo /opt/wujiemeng-inference/venv/bin/pip -q install playwright
+          export WUJIE_TOKEN="$(sudo sed -n 's/^WUJIE_TOKEN=//p' /etc/wujiemeng-inference.env)"
+          /opt/wujiemeng-inference/venv/bin/python server/deploy/check-web.py App/Assets.xcassets/PainterCover.imageset/cover.jpg
       - name: Service diagnostics
         if: failure()
         run: sudo journalctl -u wujiemeng-inference.service -n 50 --no-pager
