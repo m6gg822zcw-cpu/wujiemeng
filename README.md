@@ -1,8 +1,8 @@
-# shenhtu
+# 无间梦境 · iOS 1.7.0
 
-# 无间梦境 · iOS 1.6.0
+原生 iOS 工程，界面为 SwiftUI，内置法典浏览器为 WKWebView。最低 iOS 17，支持 iPhone / iPad。画师检索与配方功能可独立使用；私有图片反推支持 App 内 SSH 和 HTTPS 反代。
 
-原生 iOS 工程，界面为 SwiftUI，内置法典浏览器为 WKWebView。最低 iOS 17，支持 iPhone / iPad。无需外置服务器，无第三方 Swift 包依赖。
+服务器安装、手机配对与测试见 [私有反推服务](server/README.md)。
 
 GitHub Actions 会先运行 iOS 模拟器测试，再归档并打包未签名 IPA。
 

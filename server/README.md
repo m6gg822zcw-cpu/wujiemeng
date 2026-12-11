@@ -1,0 +1,54 @@
+# 无间梦境 · 私有反推服务器
+
+版本 1.7，推荐 Ubuntu 24.04 LTS 或 Debian 12，2 核 CPU、8 GB 内存，预留至少 4 GB 磁盘。服务使用一个 CPU 推理会话，后台加载约 467 MB 的 WD SwinV2 v3 模型，一次推理一张图。无需 NovelAI Key、显卡或公网 Web 端口。
+
+## 首次安装
+
+在你自己的服务器终端运行：
+
+```bash
+git clone https://github.com/m6gg822zcw-cpu/wujiemeng.git
+cd wujiemeng
+sudo bash server/deploy/install.sh
+```
+
+安装器将服务放在 /opt/wujiemeng-inference，以独立低权限用户运行并随系统启动。重复执行会保留口令和模型缓存。配置文件是 /etc/wujiemeng-inference.env，权限为 600。首次启动从 https://hf-mirror.com 下载固定 revision 的模型和标签表；如需切换镜像，修改配置中的 HF_ENDPOINT 后运行 `sudo systemctl restart wujiemeng-inference`。下载失败时查看 `sudo journalctl -u wujiemeng-inference.service -n 50`。在服务器控制台用 `sudo cat /etc/wujiemeng-inference.env` 查看服务口令，只把它填入自己设备的 App。
+
+## iPhone 配对
+
+1. 在「连接与参数 → 私有反推服务器」选「App 内 SSH 隧道」，点「生成或复制本机 SSH 公钥」。
+2. 在服务器的工程目录运行以下命令，粘贴该公钥后按回车。配对脚本为专用账号启用固定目标转发，先检查 sshd 有效配置再重载。保持现有管理员会话打开。
+
+```bash
+sudo bash server/deploy/pair-device.sh add
+```
+
+3. 在 App 填入服务器 SSH 主机、现有 SSH 端口、用户 `wujie-tunnel`、控制台显示的主机指纹及服务口令。服务器配置了多把主机密钥时，使用客户端协商到的那一把（优先试 Ed25519；只使用控制台列出的指纹）。点「测试私有连接」，出现「模型已就绪」后点「保存连接」。配对密钥、口令及 Access 设备凭据按用途存放在本机 Keychain。
+4. 工坊选图后点「服务器反推」。可调 Top-K 和分数阈值、加减 NAI 权重、复制标签或画师串。完成一次手动反推后，同图的独立配方分析会读取该报告。打开自动调用后，独立反推和多图蒸馏会先向服务器取相应图片的标签，再由已有模型按当前 NAI 底模检索画师。单独使用服务器反推不会调用 NAI 生图。
+5. 撤销设备时运行 `sudo bash server/deploy/pair-device.sh remove` 并输入同一公钥。已建立的连接关闭后，撤销对新连接生效。若 SSH 另有 AllowUsers 或云安全组限制，须确认专用用户名和你的设备可访问既有 SSH 入口。
+
+## 已有 HTTPS 反代
+
+在反代机将已认证的 HTTPS 根域名转发至回环的 8765 端口，跨主机时请用私有网络或隧道。如果使用 Cloudflare Tunnel，在 Access 为整个应用创建策略，设备令牌使用 Service Auth，启用 Protect with Access 并核对应用的 audience，再将该 hostname 的服务设为 `http://127.0.0.1:8765`。App 中选「HTTPS 反代」，填写 HTTPS 根地址、服务口令，以及 Access 使用的 Client ID/Secret。更换地址需为新地址配置凭据。入口域名可被发现，未授权请求由 Access 拦截，源站的 8765 端口仅在本机监听。SSH 模式只借用既有 SSH 服务。
+
+桌面网页可通过你已配对的桌面 SSH 私钥访问，例如：
+```bash
+ssh -N -L 127.0.0.1:18765:127.0.0.1:8765 wujie-tunnel@你的主机
+```
+浏览器打开 http://127.0.0.1:18765 ，输入服务口令。网页支持拖拽、粘贴、阈值筛选、生成权重及复制。
+
+## 推理与复查
+
+WD 模型输出普通标签和角色；分级标签不进入提示词。相似画师来自本地带来源的资料匹配，适配性由原有 App 的法典检索复核，同一画师不能据此认定为原作者。没有充分画风特征时，画师列表为空。上传的 JPG/PNG/WebP 最大 8 MB、2000 万像素。缓存只保存与模型、标签表、预处理版本和图片哈希绑定的分数向量，最多 128 张，调阈值和数量复用同一次推理。
+
+在服务器的可信终端中：
+```bash
+export WUJIE_TOKEN="$(sudo sed -n 's/^WUJIE_TOKEN=//p' /etc/wujiemeng-inference.env)"
+curl -fsS -H "Authorization: Bearer $WUJIE_TOKEN" http://127.0.0.1:8765/health
+curl -fsS -H "Authorization: Bearer $WUJIE_TOKEN" -F "file=@App/Assets.xcassets/PainterCover.imageset/cover.jpg" 'http://127.0.0.1:8765/api/predict?top_k=10&threshold=0.35&target_nai_model=nai-diffusion-5-full'
+python3 server/deploy/check-live.py App/Assets.xcassets/PainterCover.imageset/cover.jpg
+ss -ltn | grep ':8765'
+unset WUJIE_TOKEN
+```
+
+开发模式在 server 目录新建 Python 虚拟环境，安装 requirements.txt，设置随机 WUJIE_TOKEN，再运行 `HF_ENDPOINT=https://hf-mirror.com python -m tagger` 测试镜像下载，`uvicorn app:app --host 127.0.0.1 --port 8765 --workers 1` 启动。请求支持 multipart 的 file 或原始图像体，top_k、threshold、target_nai_model 为 URL 查询参数。/health 的 status 可为 loading、ready 或 error；口令不符返回 401，图片或参数无效返回 422，队列满返回 429，模型尚未就绪返回 503。

@@ -1,0 +1,27 @@
+[Unit]
+Description=Wujiemeng private image inference
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wujie-infer
+Group=wujie-infer
+WorkingDirectory=/opt/wujiemeng-inference/server
+StateDirectory=wujiemeng-inference
+Environment=WUJIE_STATE=/var/lib/wujiemeng-inference
+Environment=HF_HUB_DISABLE_TELEMETRY=1
+Environment=HF_HUB_DISABLE_XET=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/wujiemeng-inference.env
+ExecStart=/opt/wujiemeng-inference/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8765 --workers 1 --no-access-log --limit-concurrency 12
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
