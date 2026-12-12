@@ -40,7 +40,33 @@ struct InferenceSecrets: Codable {
     }
 }
 
+struct ServerModel: Decodable, Identifiable {
+    let name, source, state: String
+    let revision: String?
+    let bytes: Int64?
+    var input_size: Int? = nil
+    var label_count: Int? = nil
+    var provider: String? = nil
+    var id: String { [source, name, revision ?? ""].joined(separator: "\u{1f}") }
+
+    var statusLabel: String {
+        switch state {
+        case "ready": return "反推使用中"
+        case "loading": return "加载中"
+        case "error": return "加载失败"
+        case "incomplete": return "缺少标签表"
+        default: return "已下载 · 未加载"
+        }
+    }
+}
+
 struct InferenceHealth: Decodable {
+    let revision: String?
+    let models: [ServerModel]?
+    let notices: [String]?
+    var inventory: [ServerModel] {
+        models ?? [ServerModel(name: model, source: "ONNX", state: status, revision: revision, bytes: nil)]
+    }
     let service, status, model, mirror, detail: String
     let api_version: Int
 }
@@ -70,8 +96,9 @@ private final class NoInferenceRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 enum InferenceClient {
-    static func health(_ c: InferenceConnection, _ auth: InferenceSecrets) async throws -> InferenceHealth {
-        let bytes = try await request(c, auth, path: "health", query: [], body: nil)
+    static func health(_ c: InferenceConnection, _ auth: InferenceSecrets, inventory: Bool = false) async throws -> InferenceHealth {
+        let query = inventory ? [URLQueryItem(name: "inventory", value: "true")] : []
+        let bytes = try await request(c, auth, path: "health", query: query, body: nil)
         let result = try JSONDecoder().decode(InferenceHealth.self, from: bytes)
         guard result.service == "wujiemeng", result.api_version == 1 else { throw StudioError("服务器协议不兼容") }
         return result

@@ -1037,6 +1037,12 @@ final class PrivateInferenceTests: XCTestCase {
         try secrets.save(cfg)
         let health = try await InferenceClient.health(cfg,secrets)
         XCTAssertEqual(health.status,"ready")
+        XCTAssertEqual(health.inventory.first?.name, "simulator-fixture")
+        XCTAssertNil(health.models)
+        let catalog = try await InferenceClient.health(cfg, secrets, inventory: true)
+        XCTAssertEqual(catalog.models?.count, 2)
+        XCTAssertEqual(catalog.inventory.first?.label_count, 100)
+        XCTAssertEqual(catalog.inventory.last?.state, "downloaded")
         let image = UIGraphicsImageRenderer(size:CGSize(width:32,height:32)).image { _ in }
         let report = try await InferenceClient.predict(image,model:"unit-nai",connection:cfg)
         XCTAssertEqual(report.tags.first?.tag,"watercolor")

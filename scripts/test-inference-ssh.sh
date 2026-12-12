@@ -58,6 +58,10 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, code, obj):
         b=json.dumps(obj).encode();self.send_response(code);self.send_header('Content-Length', str(len(b)));self.end_headers();self.wfile.write(b)
     def do_GET(self):
+        if self.path == '/health?inventory=true' and self.headers.get('Authorization') == 'Bearer session-test':
+            models = [dict(name='simulator-fixture',source='ONNX',state='ready',label_count=100,input_size=448),
+                      dict(name='sample.onnx',source='ONNX',state='downloaded',bytes=100)]
+            return self.send(200,dict(service='wujiemeng',api_version=1,status='ready',model='simulator-fixture',mirror='local',detail='',models=models))
         ok=self.path=='/health' and self.headers.get('Authorization')=='Bearer session-test'
         self.send(200,dict(service='wujiemeng',api_version=1,status='ready',model='simulator-fixture',mirror='local',detail='')) if ok else self.send(401,{})
     def do_POST(self):

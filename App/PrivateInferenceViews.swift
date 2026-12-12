@@ -1,11 +1,49 @@
 import SwiftUI
 
+private struct ONNXModelList: View {
+    let health: InferenceHealth
+
+    var body: some View {
+        ForEach(health.inventory) { item in
+            VStack(alignment: .leading, spacing: 6) {
+                Label(item.statusLabel, systemImage: item.state == "ready" ? "checkmark.circle.fill" : "cpu")
+                    .font(.caption.bold())
+                    .foregroundStyle(item.state == "ready" ? Color.teal : Color.secondary)
+                Text(item.name).font(.headline).textSelection(.enabled)
+                Text(details(item)).font(.caption).foregroundStyle(.secondary)
+                if let revision = item.revision, !revision.isEmpty {
+                    Text("版本 " + String(revision.prefix(12))).font(.caption.monospaced()).textSelection(.enabled)
+                }
+            }.padding(.vertical, 3)
+            .contextMenu {
+                Button("复制模型名称") { UIPasteboard.general.string = item.name }
+            }
+        }
+        if health.models == nil {
+            Text("旧版服务仅报告当前模型。更新服务器后可查看其他已下载的 ONNX 文件。").font(.footnote)
+        }
+        ForEach(health.notices ?? [], id: \.self) { note in
+            Text(note).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func details(_ item: ServerModel) -> String {
+        var values = [item.source]
+        if let size = item.bytes { values.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
+        if let width = item.input_size { values.append("\(width) × \(width)") }
+        if let count = item.label_count { values.append("\(count) 个标签") }
+        if let provider = item.provider { values.append(provider) }
+        return values.joined(separator: " · ")
+    }
+}
+
 struct InferenceSettingsView: View {
     @ObservedObject var store: StudioStore
     @State private var cfg: InferenceConnection
     @State private var auth: InferenceSecrets
     @State private var message = ""
     @State private var connecting = false
+    @State private var health: InferenceHealth?
     @Environment(\.dismiss) private var dismiss
     init(store: StudioStore) {
         self.store = store
@@ -40,20 +78,17 @@ struct InferenceSettingsView: View {
                     SecureField("Cloudflare Access Client Secret（可选）",text:$auth.clientSecret)
                 }
             }
+            Section("服务器 ONNX 模型") {
+                Button(health == nil ? "读取服务器模型" : "刷新服务器模型") {
+                    Task { await refreshModels() }
+                }
+                if connecting { ProgressView("正在读取模型…") }
+                if let health { ONNXModelList(health: health) }
+                if !message.isEmpty { Text(message).font(.footnote).textSelection(.enabled) }
+            }
             Section {
                 Toggle("独立反推配方时自动调用服务器",isOn:$cfg.automatic)
-                Button(connecting ? "正在检查…" : "测试私有连接") {
-                    connecting = true
-                    Task {
-                        defer { connecting = false }
-                        do {
-                            let h = try await InferenceClient.health(cfg,auth)
-                            let state = h.status == "ready" ? "模型已就绪" : h.status == "loading" ? "模型加载中" : h.detail
-                            message = "通道已连通 · " + state + "\n" + h.model + "\n" + h.mirror
-                        } catch { message = error.localizedDescription }
-                    }
-                }
-                if !message.isEmpty { Text(message).font(.footnote).textSelection(.enabled) }
+                Button("测试私有连接") { Task { await refreshModels() } }
                 Button("清除当前连接配置",role:.destructive) {
                     do { try Keychain.write(cfg.credentialSlot,value:""); store.settings.inference = nil; dismiss() }
                     catch { message = error.localizedDescription }
@@ -61,7 +96,13 @@ struct InferenceSettingsView: View {
             }
         }
         .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(connecting)
-        .onChange(of:cfg.credentialSlot) { _, _ in auth = .load(cfg); message = "" }
+        .onChange(of:cfg.credentialSlot) { _, _ in auth = .load(cfg); message = ""; health = nil }
+        .onChange(of: auth.token) { _, _ in health = nil; message = "" }
+        .onChange(of: auth.clientID) { _, _ in health = nil; message = "" }
+        .onChange(of: auth.clientSecret) { _, _ in health = nil; message = "" }
+        .task {
+            if !auth.token.isEmpty && cfg == store.settings.inference { await refreshModels() }
+        }
         .navigationTitle("私有反推服务器")
         .toolbar {
             ToolbarItem(placement:.confirmationAction) {
@@ -76,6 +117,22 @@ struct InferenceSettingsView: View {
                     } catch { message = error.localizedDescription }
                 }.disabled(connecting)
             }
+        }
+    }
+    @MainActor private func refreshModels() async {
+        guard !connecting else { return }
+        connecting = true
+        health = nil
+        message = ""
+        defer { connecting = false }
+        do {
+            let result = try await InferenceClient.health(cfg, auth, inventory: true)
+            try Task.checkCancellation()
+            health = result
+            let state = result.status == "ready" ? "模型已就绪" : result.status == "loading" ? "模型加载中" : result.detail
+            message = "通道已连通 · " + state + "\n" + result.mirror
+        } catch {
+            if !Task.isCancelled { message = error.localizedDescription }
         }
     }
 }
@@ -93,8 +150,8 @@ struct InferenceResultView: View {
         NavigationStack {
             Form {
                 Section {
-                    if store.settings.inference == nil {
-                        NavigationLink("配置私有服务器") { InferenceSettingsView(store:store) }
+                    NavigationLink(store.settings.inference == nil ? "配置私有服务器" : "查看服务器 ONNX 模型") {
+                        InferenceSettingsView(store:store)
                     }
                     Stepper("标签数量 \(top)",value:$top,in:3...15)
                     LabeledContent("分数阈值",value:threshold.formatted(.percent.precision(.fractionLength(0))))
