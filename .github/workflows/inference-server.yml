@@ -74,9 +74,9 @@ jobs:
           done
       - name: Inspect model compatibility from cached public assets on failure
         if: failure()
-        working-directory: server
+        working-directory: /opt/wujiemeng-inference/server
         run: |
-          sudo -u wujie-infer env WUJIE_STATE=/var/lib/wujiemeng-inference WUJIE_MODEL=camie-v2+kaloscope-v2+tipo HF_HUB_OFFLINE=1 /opt/wujiemeng-inference/venv/bin/python -u - <<'PY'
+          sudo -u wujie-infer env PYTHONPATH=/opt/wujiemeng-inference/server WUJIE_STATE=/var/lib/wujiemeng-inference WUJIE_MODEL=camie-v2+kaloscope-v2+tipo HF_HUB_OFFLINE=1 /opt/wujiemeng-inference/venv/bin/python -u - <<'PY'
           import csv, traceback
           import tagger as t
           for spec in t.ACTIVE:

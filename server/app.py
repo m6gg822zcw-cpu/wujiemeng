@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -37,6 +38,9 @@ async def lifespan(app):
         try:
             app.state.model = await asyncio.get_running_loop().run_in_executor(pool, Tagger)
         except Exception as exc:
+            # Show the failing local stage without logging environment values or signed download URLs.
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            print(f"Model startup: {type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}", flush=True)
             app.state.error = "模型加载失败：" + type(exc).__name__ + "。检查镜像与模型缓存后重启服务。"
     startup = asyncio.create_task(load())
     try:
