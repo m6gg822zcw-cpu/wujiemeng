@@ -86,8 +86,26 @@ struct InferenceSettingsView: View {
                 if let health { ONNXModelList(health: health) }
                 if !message.isEmpty { Text(message).font(.footnote).textSelection(.enabled) }
             }
-            Section {
+            Section("反推与测图") {
                 Toggle("独立反推配方时自动调用服务器",isOn:$cfg.automatic)
+                Picker("提示词整理", selection: Binding(get: { cfg.preferVLM ?? false }, set: { cfg.preferVLM = $0 })) {
+                    Text("服务器 TIPO-500M").tag(false)
+                    Text("App 主模型看图精修").tag(true)
+                }
+                Text("使用 Camie + Kaloscope 服务。选择主模型时，点工坊的反推配方完成精修。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("每次测图后与原图对比", isOn: Binding(get: { cfg.compares }, set: { cfg.compareTests = $0 }))
+                if cfg.compares {
+                    Text("保存后将当前参考图和测图发送到私有服务器，结果保存在画廊。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("单张测图后由主模型调整权重", isOn: Binding(get: { cfg.tunes }, set: { cfg.tuneWeights = $0 }))
+                    if cfg.tunes {
+                        Text("额外调用一次主模型并发送两张图。只另存调整后的配方，不自动生图。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section {
                 Button("测试私有连接") { Task { await refreshModels() } }
                 Button("清除当前连接配置",role:.destructive) {
                     do { try Keychain.write(cfg.credentialSlot,value:""); store.settings.inference = nil; dismiss() }
@@ -162,6 +180,22 @@ struct InferenceResultView: View {
                     if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
                 }
                 if let r = report {
+                    if let plan = r.pipeline {
+                        Section(plan.mode == "tipo" ? "TIPO-500M · NAI 提示词" : "主模型精修前 · 候选串") {
+                            Text(plan.prompt).font(.callout).textSelection(.enabled)
+                            Text(plan.note).font(.footnote).foregroundStyle(.secondary)
+                            Button("复制完整提示词") { UIPasteboard.general.string = plan.prompt; status = "已复制完整提示词" }
+                            Button("另存为可编辑配方") {
+                                do {
+                                    let artists = try store.pipelineArtists(r)
+                                    var draft = Recipe(name:"服务器反推", artists:artists, scene:plan.scene, style:"", negative:"", analysis:plan.note)
+                                    draft.targetImageModel = r.target_nai_model
+                                    try store.addRecipe(draft)
+                                    status = "已保存，可在配方中调权重或测图"
+                                } catch { status = error.localizedDescription }
+                            }.disabled(store.busy || task != nil)
+                        }
+                    }
                     Section("画面标签") {
                         ForEach(r.tags,id:\.tag) { t in
                             row(t.tag, detail:t.score.formatted(.percent.precision(.fractionLength(1))))
@@ -209,4 +243,22 @@ struct InferenceResultView: View {
         }
     }
     private func copy(_ tags:[String]) { UIPasteboard.general.string = tags.map(weighted).joined(separator:", "); status = "已复制" }
+}
+
+extension StudioStore {
+    func pipelineArtists(_ result: InferenceResult) throws -> [ArtistWeight] {
+        guard result.pipeline != nil, result.artists.count == 3 else { throw StudioError("缺少三位画师候选") }
+        var keys = Set<String>()
+        for artist in result.artists {
+            _ = try PromptBuilder.validTag(artist.tag)
+            guard !artist.source.isEmpty, keys.insert(PromptBuilder.artistKey(artist.tag)).inserted,
+                  let weight = artist.weight, weight.isFinite, (0.05...5).contains(weight) else {
+                throw StudioError("画师来源、标签或权重异常")
+            }
+        }
+        return try result.artists.map { artist in
+            let record = try addArtist(tag:artist.tag, source:artist.source, evidence:artist.evidence, note:artist.model_fit)
+            return ArtistWeight(id:record.id, weight:artist.weight ?? 1, source:artist.source)
+        }
+    }
 }

@@ -123,6 +123,7 @@ struct TestImage: Codable, Identifiable {
     var seed: UInt32
     var settings: Settings
     var review = ""
+    var serverReview: String? = nil
     var createdAt = Date()
 }
 

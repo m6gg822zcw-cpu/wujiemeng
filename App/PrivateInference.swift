@@ -11,6 +11,11 @@ struct InferenceConnection: Codable, Equatable {
     var fingerprint = ""
     var origin = ""
     var automatic = false
+    var preferVLM: Bool? = nil
+    var compareTests: Bool? = nil
+    var tuneWeights: Bool? = nil
+    var compares: Bool { compareTests ?? automatic }
+    var tunes: Bool { tuneWeights ?? automatic }
 
     func checkedURL(_ path: String) throws -> URL {
         guard let c = URLComponents(string: origin.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -72,7 +77,14 @@ struct InferenceHealth: Decodable {
 }
 struct InferenceResult: Codable {
     struct Tag: Codable { let tag, category: String; let score: Double }
-    struct Artist: Codable { let tag, evidence, source, model_fit: String }
+    struct Artist: Codable {
+        let tag, evidence, source, model_fit: String
+        var weight: Double? = nil
+    }
+    struct Pipeline: Codable {
+        let mode, scene, prompt, note: String
+    }
+    var pipeline: Pipeline? = nil
     let model, revision, target_nai_model, request_id: String
     let tags: [Tag]
     let artists: [Artist]
@@ -82,9 +94,10 @@ struct InferenceResult: Codable {
         let model, revision, target_nai_model: String
         let tags: [Tag]
         let artists: [Artist]
+        var pipeline: Pipeline? = nil
     }
     var evidence: Evidence {
-        Evidence(model:model, revision:revision, target_nai_model:target_nai_model, tags:tags, artists:artists)
+        Evidence(model:model, revision:revision, target_nai_model:target_nai_model, tags:tags, artists:artists, pipeline:pipeline)
     }
 }
 
@@ -110,15 +123,39 @@ enum InferenceClient {
             throw StudioError("参考图无法编码或超过 8 MB")
         }
         let query = [URLQueryItem(name:"top_k",value:String(top)), URLQueryItem(name:"threshold",value:String(threshold)),
-                     URLQueryItem(name:"target_nai_model",value:model)]
+                     URLQueryItem(name:"target_nai_model",value:model),
+                     URLQueryItem(name:"refiner",value:connection.preferVLM == true ? "vlm" : "tipo")]
         let data = try await request(connection, .load(connection), path: "api/predict", query: query, body: bytes)
         let result = try JSONDecoder().decode(InferenceResult.self, from: data)
         guard result.target_nai_model == model else { throw StudioError("服务器响应的目标模型与本次任务不一致") }
         return result
     }
 
+    struct Comparison: Decodable {
+        let summary: String
+    }
+
+    static func compare(reference: UIImage, generated: UIImage, connection: InferenceConnection) async throws -> String {
+        let boundary = "WJ-" + UUID().uuidString
+        var body = Data()
+        for (name, image) in [("reference", reference), ("generated", generated)] {
+            guard let bytes = image.jpegData(compressionQuality: 0.9), bytes.count <= 8 * 1024 * 1024 else {
+                throw StudioError("对比图片无法编码或超过 8 MB")
+            }
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"\(name).jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".utf8))
+            body.append(bytes)
+            body.append(Data("\r\n".utf8))
+        }
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        let data = try await request(connection, .load(connection), path:"api/compare", query:[], body:body,
+                                     contentType:"multipart/form-data; boundary=" + boundary)
+        let result = try JSONDecoder().decode(Comparison.self, from:data)
+        guard !result.summary.isEmpty else { throw StudioError("服务器没有返回对比结果") }
+        return String(result.summary.prefix(2400))
+    }
+
     private static func request(_ c: InferenceConnection, _ auth: InferenceSecrets, path: String,
-                                query: [URLQueryItem], body: Data?) async throws -> Data {
+                                query: [URLQueryItem], body: Data?, contentType: String = "image/jpeg") async throws -> Data {
         guard !auth.token.isEmpty, [auth.token, auth.clientID, auth.clientSecret].allSatisfy({
             $0.utf8.allSatisfy { (32...126).contains($0) }
         }) else { throw StudioError("请先保存有效的服务口令") }
@@ -130,7 +167,7 @@ enum InferenceClient {
         req.httpMethod = body == nil ? "GET" : "POST"
         req.httpBody = body
         req.setValue("Bearer " + auth.token, forHTTPHeaderField:"Authorization")
-        if body != nil { req.setValue("image/jpeg",forHTTPHeaderField:"Content-Type") }
+        if body != nil { req.setValue(contentType,forHTTPHeaderField:"Content-Type") }
         let data: Data, status: Int
         if c.route == .ssh {
             (status, data) = try await InferenceSSH.request(c, req)

@@ -786,6 +786,10 @@ struct GalleryPane: View {
                         Text("\(test.settings.width) × \(test.settings.height) · \(test.settings.steps) steps · CFG \(test.settings.scale, specifier: "%.1f")")
                             .font(.caption).foregroundStyle(.secondary)
                         Text("Seed \(test.seed) · \(test.settings.naiModel)").font(.caption).foregroundStyle(.secondary)
+                        if let report = test.serverReview {
+                            Text("服务器对比").font(.caption.bold()).foregroundStyle(.secondary)
+                            Text(report).font(.subheadline).textSelection(.enabled)
+                        }
                         if !test.review.isEmpty { Text(test.review).font(.subheadline) }
                         Text("正面").font(.headline)
                         Text(test.prompt).font(.subheadline.monospaced()).textSelection(.enabled)

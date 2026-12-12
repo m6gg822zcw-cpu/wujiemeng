@@ -66,6 +66,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200,dict(service='wujiemeng',api_version=1,status='ready',model='simulator-fixture',mirror='local',detail='')) if ok else self.send(401,{})
     def do_POST(self):
         b=self.rfile.read(int(self.headers.get('Content-Length','0')))
+        if self.path == '/api/compare':
+            ok = self.headers.get("Authorization") == "Bearer session-test" and b'name="reference"' in b and b'name="generated"' in b and b.count(b'\xff\xd8') >= 2
+            return self.send(200,dict(summary='paired-test')) if ok else self.send(400,{})
         ok=self.path.startswith('/api/predict?') and 'target_nai_model=unit-nai' in self.path and b.startswith(b'\xff\xd8') and self.headers.get('Authorization')=='Bearer session-test'
         self.send(200,dict(model='fixture',revision='1',target_nai_model='unit-nai',request_id='ci',tags=[dict(tag='watercolor',category='general',score=.8)],artists=[],cache_hit=False)) if ok else self.send(400,{})
 HTTPServer(('127.0.0.1',8765), Handler).serve_forever()

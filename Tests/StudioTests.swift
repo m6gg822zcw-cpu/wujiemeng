@@ -1019,6 +1019,17 @@ final class PrivateInferenceTests: XCTestCase {
         XCTAssertEqual(fresh,cached)
     }
 
+    func testBoundedWeightChanges() throws {
+        let original = Recipe(name:"原版", artists:[ArtistWeight(id:UUID(),weight:1)],scene:"blue dress", style:"", negative:"blur",analysis:"")
+        let next = try XCTUnwrap(AgentEngine.adjusted(original, weights:[2],note:"加强"))
+        XCTAssertNotEqual(next.id, original.id)
+        XCTAssertEqual(next.artists[0].weight, 1.30, accuracy:0.001)
+        XCTAssertEqual(next.scene, original.scene)
+        XCTAssertNil(try AgentEngine.adjusted(original, weights:[1],note:""))
+        XCTAssertThrowsError(try AgentEngine.adjusted(original, weights:[],note:""))
+        XCTAssertThrowsError(try AgentEngine.adjusted(original, weights:[.nan],note:""))
+    }
+
     @MainActor func testPrivateSSHHealthPredictAndHostPin() async throws {
         let url = try XCTUnwrap(Bundle(for:Self.self).url(forResource:"InferenceCI",withExtension:"json"))
         let fixture = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:url))
@@ -1046,6 +1057,8 @@ final class PrivateInferenceTests: XCTestCase {
         let image = UIGraphicsImageRenderer(size:CGSize(width:32,height:32)).image { _ in }
         let report = try await InferenceClient.predict(image,model:"unit-nai",connection:cfg)
         XCTAssertEqual(report.tags.first?.tag,"watercolor")
+        let summary = try await InferenceClient.compare(reference:image, generated:image, connection:cfg)
+        XCTAssertEqual(summary, "paired-test")
         let store = StudioStore()
         store.inferenceReport = report
         store.replaceReference(image)
