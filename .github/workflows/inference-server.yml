@@ -43,6 +43,10 @@ jobs:
           sudo /opt/wujiemeng-inference/venv/bin/pip -q install playwright
           export WUJIE_TOKEN="$(sudo sed -n 's/^WUJIE_TOKEN=//p' /etc/wujiemeng-inference.env)"
           /opt/wujiemeng-inference/venv/bin/python server/deploy/check-web.py App/Assets.xcassets/PainterCover.imageset/cover.jpg
+      - name: Verify WD14 V2 and Camie V2 on CPU, then switch back
+        run: |
+          sudo bash server/deploy/switch-model.sh wd14-v2+camie-v2
+          sudo bash server/deploy/switch-model.sh wd-v3
       - name: Service diagnostics
         if: failure()
         run: sudo journalctl -u wujiemeng-inference.service -n 50 --no-pager

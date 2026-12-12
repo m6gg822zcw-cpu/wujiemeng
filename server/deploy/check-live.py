@@ -33,7 +33,18 @@ active = models[0]
 assert active["state"] == "ready" and active["name"] == health["model"]
 assert active["revision"] == health["revision"] and active["bytes"] > 0
 assert active["input_size"] > 0 and active["label_count"] > 0
-assert len(models) == 1 and active["provider"] == "CPUExecutionProvider"
+assert active["provider"] == "CPUExecutionProvider"
+if "WUJIE_MODEL" in os.environ:
+    from tagger import ACTIVE
+    ready = [m for m in models if m["state"] == "ready"]
+    assert [(m["name"], m["revision"]) for m in ready] == [(s.repo, s.rev) for s in ACTIVE]
+    for row in ready:
+        assert row["provider"] == "CPUExecutionProvider"
+        if row["name"] == "Camais03/camie-tagger-v2":
+            assert row["artist_label_count"] > 0
+            print(json.dumps(row))
+        elif row["name"].startswith("SmilingWolf/wd-v1-4-"):
+            print("WD14 artist labels:", row["artist_label_count"])
 print(json.dumps(active))
 image = Path(sys.argv[1]).read_bytes()
 a = call("/api/predict?top_k=10&threshold=0.35&target_nai_model=nai-diffusion-5-full", image)
@@ -44,3 +55,13 @@ assert a["request_id"] != b["request_id"] and b["cache_hit"]
 assert b["target_nai_model"] == "nai-diffusion-4-5-full"
 print(json.dumps({"service":health["service"],"revision":a["revision"],"model":a["model"],"tag_count":len(a["tags"]),
                   "first_ms":a["elapsed_ms"],"cached_ms":b["elapsed_ms"],"cache_hit":b["cache_hit"]}))
+
+if any(m["name"] == "Camais03/camie-tagger-v2" and m["state"] == "ready" for m in models):
+    # Probe ranking independently of the production artist cutoff.
+    c = call("/api/predict?artist_threshold=0&artist_top_k=3", image)
+    assert c["cache_hit"] and c["artist_model"] == "Camais03/camie-tagger-v2"
+    assert len(c["artists"]) == 3
+    assert all(x["tag"].startswith("artist:") and x["source"] == c["artist_model"]
+               and 0 <= x["score"] <= 1 and x["evidence"] and x["model_fit"] for x in c["artists"])
+    assert all(t["category"] in ("general", "character") for t in c["tags"])
+    print("Top 3 artist scores at test cutoff 0:", [x["score"] for x in c["artists"]])

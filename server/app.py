@@ -92,7 +92,9 @@ async def health(request: Request, inventory: bool = False):
 
 @app.post("/api/predict")
 async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
-                    threshold: float = Query(.35, ge=0, le=1), target_nai_model: str = Query("", max_length=96)):
+                    threshold: float = Query(.35, ge=0, le=1),
+                    artist_threshold: float = Query(.10, ge=0, le=1),
+                    artist_top_k: int = Query(5, ge=1, le=15), target_nai_model: str = Query("", max_length=96)):
     authorize(request)
     if app.state.model is None:
         raise HTTPException(503, app.state.error or "模型正在首次加载")
@@ -117,7 +119,8 @@ async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
         if not raw:
             raise HTTPException(422, "图片为空")
         result = await asyncio.get_running_loop().run_in_executor(app.state.pool, predict, app.state.model, raw,
-                                                                 top_k, threshold, target_nai_model, app.state.artists)
+                                                                 top_k, threshold, target_nai_model, app.state.artists,
+                                                                 artist_threshold, artist_top_k)
         return JSONResponse(dict(result, request_id=str(uuid4()), elapsed_ms=round(1000 * (time.monotonic()-started))),
                             headers={"Cache-Control": "no-store"})
     except ValueError as exc:
