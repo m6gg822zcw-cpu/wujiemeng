@@ -1,4 +1,4 @@
-"""Run on a disposable deployment with real weights and the supplied illustration."""
+"""Exercise a deployed service with real weights and the supplied illustration."""
 import json
 import os
 import sys
@@ -58,7 +58,43 @@ assert b["target_nai_model"] == "nai-diffusion-4-5-full"
 print(json.dumps({"service":health["service"],"revision":a["revision"],"model":a["model"],"tag_count":len(a["tags"]),
                   "first_ms":a["elapsed_ms"],"cached_ms":b["elapsed_ms"],"cache_hit":b["cache_hit"]}))
 
-if any(m["name"] == "Camais03/camie-tagger-v2" and m["state"] == "ready" for m in models):
+if "pipeline" in a:
+    import io
+    from PIL import Image, ImageOps
+    assert a["artist_model"] == "DraconicDragon/Kaloscope-onnx"
+    assert len(a["artists"]) == 3 and len({x["tag"] for x in a["artists"]}) == 3
+    assert all(0.05 <= x["weight"] <= 5 and x["source"] == "Kaloscope 2.0" for x in a["artists"])
+    plan = a["pipeline"]
+    assert plan["prompt"] == a["prompt"] and a["prompt"].count("::artist:") == 3 and plan["scene"]
+    if os.environ.get("WUJIE_MODEL", "").endswith("+tipo"):
+        assert plan["mode"] == "tipo" and plan["completion_tokens"] > 0
+    c = call("/api/predict?refiner=vlm", image)
+    assert c["pipeline"]["mode"] == "vlm" and c["pipeline"]["completion_tokens"] == 0
+    print("Verified flow", plan["mode"], "TIPO tokens", plan["completion_tokens"],
+          "accepted", plan["accepted"], "artist scores", [x["score"] for x in a["artists"]])
+
+    def compare(other):
+        boundary = "WJ-live-test"
+        body = bytearray()
+        for key, data in (("reference", image), ("generated", other)):
+            body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"; filename="image.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode())
+            body.extend(data + b"\r\n")
+        body.extend(f"--{boundary}--\r\n".encode())
+        req = urllib.request.Request(base + "/api/compare", data=bytes(body),
+                headers={"Authorization":"Bearer "+token, "Content-Type":"multipart/form-data; boundary="+boundary})
+        with urllib.request.urlopen(req, timeout=120) as response:
+            return json.load(response)
+    same = compare(image)
+    assert all(x["reference"] == x["generated"] for x in same["artists"])
+    assert not any(same["visual_delta"].values()) and not same["missing"] and not same["added"]
+    buf = io.BytesIO()
+    with Image.open(io.BytesIO(image)) as src:
+        ImageOps.grayscale(src).convert("RGB").save(buf, "JPEG")
+    diff = compare(buf.getvalue())
+    assert diff["visual_delta"]["饱和度"] < 0 and len(diff["generated_top3"]) == 3
+    assert diff["summary"] and any(x["reference"] != x["generated"] for x in diff["artists"])
+    print("Verified paired visual feedback", diff["visual_delta"])
+elif any(m["name"] == "Camais03/camie-tagger-v2" and m["state"] == "ready" for m in models):
     # Probe ranking independently of the production artist cutoff.
     c = call("/api/predict?artist_threshold=0&artist_top_k=3", image)
     assert c["cache_hit"] and c["artist_model"] == "Camais03/camie-tagger-v2"

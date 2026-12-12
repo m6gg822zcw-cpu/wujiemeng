@@ -1,4 +1,7 @@
 import asyncio
+from typing import Literal
+import composer
+from tagger import PAIRED
 import hmac
 import json
 import os
@@ -54,12 +57,13 @@ class BodyLimit:
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         total = 0
+        limit = MAX_BYTES * (2 if scope["path"] == "/api/compare" else 1)
 
         async def bounded():
             nonlocal total
             event = await receive()
             total += len(event.get("body", b""))
-            if total > MAX_BYTES + 65536:
+            if total > limit + 65536:
                 raise HTTPException(413, "图片超过 8 MB")
             return event
         return await self.app(scope, bounded, send)
@@ -93,6 +97,7 @@ async def health(request: Request, inventory: bool = False):
 @app.post("/api/predict")
 async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
                     threshold: float = Query(.35, ge=0, le=1),
+                    refiner: Literal["tipo", "vlm"] = "tipo",
                     artist_threshold: float = Query(.10, ge=0, le=1),
                     artist_top_k: int = Query(5, ge=1, le=15), target_nai_model: str = Query("", max_length=96)):
     authorize(request)
@@ -120,9 +125,41 @@ async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
             raise HTTPException(422, "图片为空")
         result = await asyncio.get_running_loop().run_in_executor(app.state.pool, predict, app.state.model, raw,
                                                                  top_k, threshold, target_nai_model, app.state.artists,
-                                                                 artist_threshold, artist_top_k)
+                                                                 artist_threshold, artist_top_k, refiner)
         return JSONResponse(dict(result, request_id=str(uuid4()), elapsed_ms=round(1000 * (time.monotonic()-started))),
                             headers={"Cache-Control": "no-store"})
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    finally:
+        app.state.active -= 1
+
+@app.post("/api/compare")
+async def compare_images(request: Request):
+    authorize(request)
+    if not PAIRED:
+        raise HTTPException(409, "请在服务器启用 Camie v2 + Kaloscope 2.0")
+    if app.state.model is None:
+        raise HTTPException(503, app.state.error or "模型正在加载")
+    if app.state.active >= 2:
+        raise HTTPException(429, "服务忙，请稍后再试", headers={"Retry-After": "3"})
+    if not request.headers.get("content-type", "").startswith("multipart/form-data"):
+        raise HTTPException(415, "对比需要两张图片")
+    app.state.active += 1
+    try:
+        pair = []
+        async with request.form(max_files=2, max_fields=0) as form:
+            for name in ("reference", "generated"):
+                image = form.get(name)
+                if not isinstance(image, UploadFile):
+                    raise HTTPException(422, "缺少图片 " + name)
+                raw = await image.read(MAX_BYTES + 1)
+                if not raw:
+                    raise HTTPException(422, "图片为空")
+                if len(raw) > MAX_BYTES:
+                    raise HTTPException(413, "单张图片超过 8 MB")
+                pair.append(raw)
+        report = await asyncio.get_running_loop().run_in_executor(app.state.pool, composer.compare, app.state.model, *pair)
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:

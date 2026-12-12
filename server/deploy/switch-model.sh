@@ -25,6 +25,11 @@ finish() {
     if [[ $changed == 1 ]]; then
         echo "更新失败，正在恢复原服务配置与代码。" >&2
         cp -p "$backup/"{app.py,tagger.py} "$root/server/"
+        if [[ -e "$backup/composer.py" ]]; then
+            cp -p "$backup/composer.py" "$root/server/"
+        else
+            rm -f "$root/server/composer.py"
+        fi
         cp -p "$backup/config" "$conf"
         systemctl restart "$unit"
     fi
@@ -34,7 +39,7 @@ finish() {
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 chmod 755 "$stage"
-install -m 644 "$src/"{app.py,tagger.py} "$stage/"
+install -m 644 "$src/"{app.py,tagger.py,composer.py} "$stage/"
 install -m 644 "$src/deploy/check-live.py" "$stage/check-live.py"
 install -m 644 "$image" "$stage/check.jpg"
 echo "预下载并校验权重，现有服务继续运行。"
@@ -47,14 +52,20 @@ run_stage() {
         /usr/bin/env WUJIE_STATE="$state" WUJIE_MODEL="$profile" HF_HUB_DISABLE_XET=1 \
         HF_HUB_DISABLE_TELEMETRY=1 WUJIE_TEST_URL=http://127.0.0.1:8765 PYTHONDONTWRITEBYTECODE=1 "$py" "$@"
 }
+if [[ $profile == camie-v2+kaloscope-v2+tipo ]]; then
+    # Keep the language runtime optional for the vision-only and legacy profiles.
+    "$py" -m pip install --disable-pip-version-check --only-binary=llama-cpp-python \
+        --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu "llama-cpp-python==0.3.38"
+fi
 run_stage -m tagger
+if [[ -f "$root/server/composer.py" ]]; then cp -p "$root/server/composer.py" "$backup/"; fi
 cp -p "$root/server/"{app.py,tagger.py} "$backup/"
 cp -p "$conf" "$backup/config"
 sed '/^[[:space:]]*WUJIE_MODEL[[:space:]]*=/d' "$conf" > "$backup/new"
 printf '\nWUJIE_MODEL=%s\n' "$profile" >> "$backup/new"
 chmod 600 "$backup/new"
 changed=1
-install -m 644 "$stage/"{app.py,tagger.py} "$root/server/"
+install -m 644 "$stage/"{app.py,tagger.py,composer.py} "$root/server/"
 mv "$backup/new" "$conf"
 systemctl restart "$unit"
 run_stage check-live.py check.jpg

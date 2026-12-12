@@ -12,7 +12,7 @@ fi
 python3 -c 'import sys; assert sys.version_info >= (3,10), "需要 Python 3.10 或更新版本"'
 id wujie-infer >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/wujiemeng-inference --shell /usr/sbin/nologin wujie-infer
 install -d -m 755 "$dest/server/static" "$dest/Extensions/huapi-distiller"
-install -m 644 "$src/server/"{app.py,tagger.py,requirements.txt} "$dest/server/"
+install -m 644 "$src/server/"{app.py,tagger.py,composer.py,requirements.txt} "$dest/server/"
 install -m 644 "$src/server/static/index.html" "$dest/server/static/"
 install -m 644 "$src/Extensions/huapi-distiller/"{library.json,NOTICE.txt} "$dest/Extensions/huapi-distiller/"
 python3 -m venv "$dest/venv"

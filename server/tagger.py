@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from typing import NamedTuple
 
+import composer
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -20,6 +21,13 @@ class Spec(NamedTuple):
     metadata: str = "selected_tags.csv"
 
 
+KALOSCOPE = Spec("DraconicDragon/Kaloscope-onnx", "85212110cdf009f73916336ba1817c78badfff18",
+                 "b50ab39b8986a2da9c4070226fb7f1009a34896ddf3c316156a84c64b0433219",
+                 "v2.0/kaloscope_2-0.onnx", "v2.0/class_mapping.csv")
+TIPO = Spec("KBlueLeaf/TIPO-500M", "fc01db831acbc88b869058c7581cfe2d6734472c",
+            "9c711f55fa47e59523e073936b3a81876403d0f227b345f15cf7aabe31dd0614",
+            "TIPO-500M_epoch5-F16.gguf", "")
+DUAL = "camie-v2+kaloscope-v2"
 MODELS = {
     "wd-v3": Spec("SmilingWolf/wd-swinv2-tagger-v3", "c4fd4de4acc1e88e4ae46db77397d8883f608ab1"),
     "wd14-v2": Spec("SmilingWolf/wd-v1-4-swinv2-tagger-v2",
@@ -45,6 +53,8 @@ MODELS = {
 
 
 def profile(value):
+    if value in (DUAL, DUAL + "+tipo"):
+        return (MODELS["camie-v2"], KALOSCOPE)
     keys = value.strip().split("+")
     if len(keys) > 2 or keys[0] not in MODELS or (len(keys) == 2 and
             (keys[0] == "camie-v2" or keys[1] != "camie-v2")):
@@ -52,7 +62,10 @@ def profile(value):
     return tuple(MODELS[k] for k in keys)
 
 
-ACTIVE = profile(os.getenv("WUJIE_MODEL", "wd-v3"))
+PROFILE = os.getenv("WUJIE_MODEL", "wd-v3")
+ACTIVE = profile(PROFILE)
+PAIRED = KALOSCOPE in ACTIVE
+WITH_TIPO = PROFILE == DUAL + "+tipo"
 REPO, REV = ACTIVE[0].repo, ACTIVE[0].rev
 MIRROR = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
 STATE = Path(os.environ.get("WUJIE_STATE", Path(__file__).parent / ".state"))
@@ -73,7 +86,7 @@ def model_files(spec):
     from huggingface_hub import hf_hub_download
     options = dict(repo_id=spec.repo, revision=spec.rev, cache_dir=str(STATE / "models"), endpoint=MIRROR)
     paths = []
-    for name in (spec.weights, spec.metadata):
+    for name in filter(None, (spec.weights, spec.metadata)):
         try:
             path = hf_hub_download(filename=name, local_files_only=True, **options)
         except FileNotFoundError:
@@ -99,28 +112,39 @@ def camie_labels(path):
     return labels, int(data["model_info"]["img_size"])
 
 
+def kaloscope_labels(path):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = {int(row["class_id"]): row["class_name"].strip().strip("'") for row in csv.DictReader(stream)}
+    if len(rows) != 39260 or any(not rows.get(i) for i in range(39260)):
+        raise ValueError("Kaloscope 2.0 画师类别不完整")
+    return [(rows[i], 1) for i in range(len(rows))]
+
+
 class Tagger:
     def __init__(self, spec=None):
         import onnxruntime as ort
         self.spec = spec or ACTIVE[0]
         self.camie = self.spec == MODELS["camie-v2"]
+        self.kalo = self.spec == KALOSCOPE
         model, labels = model_files(self.spec)
         self.model_bytes = model.stat().st_size
-        if self.camie:
+        if self.kalo:
+            self.labels, self.size = kaloscope_labels(labels), 448
+        elif self.camie:
             self.labels, self.size = camie_labels(labels)
         else:
             with labels.open(encoding="utf-8-sig", newline="") as stream:
                 self.labels = [(r["name"], int(r["category"])) for r in csv.DictReader(stream)]
         self.artist_indices = np.array([i for i, (_, cat) in enumerate(self.labels) if cat == 1], dtype=np.int32)
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        opts.intra_op_num_threads = 1 if PAIRED else 2
         opts.inter_op_num_threads = 1
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.session = ort.InferenceSession(str(model), sess_options=opts, providers=["CPUExecutionProvider"])
         inp = self.session.get_inputs()[0]
-        if not self.camie:
+        if not self.camie and not self.kalo:
             self.size = int(inp.shape[1])
-        expected = [3, self.size, self.size] if self.camie else [self.size, self.size, 3]
+        expected = [3, self.size, self.size] if self.camie or self.kalo else [self.size, self.size, 3]
         if len(inp.shape) != 4 or any(isinstance(a, int) and a != b for a, b in zip(inp.shape[1:], expected)):
             raise ValueError("模型输入与预处理不匹配")
         self.input_name = inp.name
@@ -129,13 +153,15 @@ class Tagger:
         self.output_name = out.name
         if isinstance(out.shape[-1], int) and out.shape[-1] != len(self.labels):
             raise ValueError("模型与标签表的维度不匹配")
-        method = "camie-rgb-v1" if self.camie else "bgr-white-v1"
+        method = "kaloscope-v2-bicubic-v1" if self.kalo else "camie-rgb-v1" if self.camie else "bgr-white-v1"
         self.prefix = f"{self.spec.rev}:{digest(labels)}:{method}:"
         self.db = STATE / "scores.sqlite3"
         with sqlite3.connect(self.db) as con:
             con.execute("CREATE TABLE IF NOT EXISTS scores (key TEXT PRIMARY KEY, value BLOB NOT NULL, used INTEGER NOT NULL)")
-        # The existing one-worker queue runs both sessions serially, only if explicitly paired.
+        self.tipo = None
         self.aux = Tagger(ACTIVE[1]) if spec is None and len(ACTIVE) == 2 else None
+        if spec is None and WITH_TIPO:
+            self.tipo = composer.Tipo(model_files(TIPO)[0])
 
     def scores(self, raw):
         key = self.prefix + hashlib.sha256(raw).hexdigest()
@@ -144,11 +170,14 @@ class Tagger:
             if row and len(row[0]) == len(self.labels) * 4:
                 con.execute("UPDATE scores SET used=strftime('%s','now') WHERE key=?", (key,))
                 return np.frombuffer(row[0], dtype="<f4"), True
-        tensor = prepare_image(raw, self.size, self.camie)
+        tensor = prepare_image(raw, self.size, self.camie, self.kalo)
         scores = np.asarray(self.session.run([self.output_name], {self.input_name: tensor})[0][0], dtype="<f4")
         if scores.shape != (len(self.labels),) or not np.isfinite(scores).all():
             raise RuntimeError("模型返回了无效分数")
-        if self.camie:
+        if self.kalo:
+            scores = np.exp(scores - scores.max())
+            scores /= scores.sum()
+        elif self.camie:
             scores = 1.0 / (1.0 + np.exp(-np.clip(scores, -80, 80)))
         with sqlite3.connect(self.db) as con:
             con.execute("INSERT OR REPLACE INTO scores VALUES(?,?,strftime('%s','now'))", (key, scores.tobytes()))
@@ -170,6 +199,13 @@ def inventory(model, status):
         items.append(row)
     active_paths = {(spec.repo, spec.rev, spec.weights): row for spec, row in zip(ACTIVE, items)}
     notices = []
+    if PAIRED:
+        items[0]["source"] = "Camie v2 · 主体、角色、服饰"
+        items[1]["source"] = "Kaloscope 2.0 · 39,260 个画师类别 · Top 3"
+        if WITH_TIPO:
+            notices.append("TIPO-500M · 本地整理提示词" + (" · 已就绪" if model is not None else " · " + status))
+        else:
+            notices.append("提示词由 App 主模型结合原图精修。")
     cache = STATE / "models"
     roots = [(cache, "ONNX · 服务缓存")]
     extra = os.getenv("WUJIE_ONNX_DIR", "").strip()
@@ -212,8 +248,8 @@ def inventory(model, status):
                 if len(parts) >= 3 and parts[0].startswith("models--") and parts[1] == "snapshots":
                     repo = parts[0][8:].replace("--", "/")
                     revision = parts[2]
-                    active = active_paths.get((repo, revision, filename))
-                    if len(parts) == 3 and active is not None:
+                    active = active_paths.get((repo, revision, "/".join([*parts[3:], filename])))
+                    if active is not None:
                         active.setdefault("bytes", size)
                         seen.add(real)
                         continue
@@ -221,6 +257,8 @@ def inventory(model, status):
                 seen.add(real)
                 label_names = ("camie-tagger-v2-metadata.json",) if filename == "camie-tagger-v2.onnx" else (
                     "selected_tags.csv", "labels.csv", "labels.json")
+                if filename == "kaloscope_2-0.onnx":
+                    label_names = ("class_mapping.csv",)
                 labels = any((directory / label).is_file() for label in label_names)
                 items.append(dict(name=name, source=source, revision=revision, bytes=size,
                                   state="downloaded" if labels else "incomplete"))
@@ -230,7 +268,7 @@ def inventory(model, status):
     return items, sorted(set(notices))
 
 
-def prepare_image(raw, size, camie=False):
+def prepare_image(raw, size, camie=False, kalo=False):
     try:
         with Image.open(io.BytesIO(raw)) as src:
             if src.format not in {"PNG", "JPEG", "WEBP"} or src.width * src.height > MAX_PIXELS:
@@ -239,10 +277,14 @@ def prepare_image(raw, size, camie=False):
             base = Image.new("RGB", im.size, "white")
             base.paste(im, mask=im.getchannel("A"))
         side = max(base.size)
-        if camie:
-            scaled = tuple(max(1, int(x * size / side)) for x in base.size)
-            canvas = Image.new("RGB", (size, size), (124, 116, 104))
-            canvas.paste(base.resize(scaled, Image.Resampling.LANCZOS), tuple((size-x)//2 for x in scaled))
+        if camie or kalo:
+            if kalo:
+                # Crop first so even a very wide panorama stays bounded in memory.
+                canvas = ImageOps.fit(base, (size, size), method=Image.Resampling.BICUBIC)
+            else:
+                scaled = tuple(max(1, int(x * size / side)) for x in base.size)
+                canvas = Image.new("RGB", (size, size), (124, 116, 104))
+                canvas.paste(base.resize(scaled, Image.Resampling.LANCZOS), tuple((size-x)//2 for x in scaled))
             rgb = np.asarray(canvas, dtype=np.float32) / 255.0
             rgb -= np.array([0.485, 0.456, 0.406], dtype=np.float32)
             rgb /= np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -282,7 +324,9 @@ def artist_candidates(model, scores, cutoff, limit):
     return candidates
 
 
-def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10, artist_top_k=5):
+def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10, artist_top_k=5, refiner="tipo"):
+    if getattr(getattr(model, "aux", None), "spec", None) == KALOSCOPE:
+        return composer.compose(model, raw, top_k, threshold, target, refiner)
     scores, hit = model.scores(raw)
     tags = []
     hints = {}
@@ -323,3 +367,6 @@ def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10,
 if __name__ == "__main__":
     for spec in ACTIVE:
         print(*model_files(spec), sep="\n")
+    if WITH_TIPO:
+        from llama_cpp import Llama
+        print(*model_files(TIPO), sep="\n")
