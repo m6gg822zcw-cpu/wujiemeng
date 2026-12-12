@@ -230,7 +230,12 @@ enum APIURL {
             throw StudioError("API 地址须为 HTTPS，且不含查询参数或账号密码")
         }
         let clean = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        u.path = "/" + [clean, path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))]
+        var suffix = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if suffix == "ai/generate-image" {
+            if clean == suffix || clean.hasSuffix("/" + suffix) { suffix = "" }
+            else if clean == "ai" || clean.hasSuffix("/ai") { suffix = "generate-image" }
+        }
+        u.path = "/" + [clean, suffix]
             .filter { !$0.isEmpty }.joined(separator: "/")
         guard let result = u.url else { throw StudioError("API 地址无效") }
         return result

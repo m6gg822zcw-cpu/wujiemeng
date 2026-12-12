@@ -63,6 +63,9 @@ final class StudioTests: XCTestCase {
         let encoded = image.base64EncodedString()
         let payloads: [Any] = [
             ["data": [["b64_json": encoded]]],
+            ["images": [["image": encoded, "index": 0, "seed": 42]], "error": ""],
+            ["error": [:] as [String: String], "data": [["id": 9], ["imageBase64": encoded]]],
+            ["image": "", "result": ["artifacts": [["base64": encoded]]]],
             ["images": ["data:image/png;base64," + encoded]],
             ["result": ["image": encoded]]
         ]
@@ -83,6 +86,26 @@ final class StudioTests: XCTestCase {
         }
     }
 
+    func testNAIEndpointNormalization() throws {
+        for suffix in ["", "/ai", "/ai/generate-image/"] {
+            let url = try APIURL.endpoint("https://example.org/proxy" + suffix, path: "ai/generate-image")
+            XCTAssertEqual(url.path, "/proxy/ai/generate-image")
+        }
+    }
+    func testGatewayFailureClassification() throws {
+        for (body, expected) in [
+            (#"{"error":{"message":"invalid model secret"}}"#, "底模"),
+            (#"{"error":"secret", "statusCode":"401"}"#, "鉴权"),
+            (#"{"status":"pending", "task_id":"secret"}"#, "异步任务"),
+            (#"{"error":{"code":429,"detail":"secret"}}"#, "受限"),
+            (#"{"choices":[],"secret":"secret"}"#, "choices")
+        ] {
+            XCTAssertThrowsError(try ZipImage.extract(Data(body.utf8))) { error in
+                XCTAssertTrue(error.localizedDescription.contains(expected))
+                XCTAssertFalse(error.localizedDescription.contains("secret"))
+            }
+        }
+    }
     func testCorruptedZIPFails() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "corrupt", withExtension: "zip"))
         XCTAssertThrowsError(try ZipImage.extract(Data(contentsOf: url)))
@@ -188,6 +211,7 @@ final class APITests: XCTestCase {
         let fixture = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: "deflated", withExtension: "zip")))
         MockProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/ai/generate-image")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/zip")
             return (201, fixture)
         }
         let data = try await client().generate(prompt: "solo", negative: "", settings: Settings(), key: "test")

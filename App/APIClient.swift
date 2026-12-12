@@ -12,6 +12,8 @@ final class APIClient {
 
     private func request(url: URL, key: String, body: [String: Any]?) async throws -> Data {
         var req = URLRequest(url: url)
+        let generation = url.path.hasSuffix("/generate-image")
+        if generation { req.setValue("application/zip", forHTTPHeaderField: "Accept") }
         req.timeoutInterval = 180
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard key.rangeOfCharacter(from: .controlCharacters) == nil else { throw StudioError("密钥中有换行或控制符，请重新粘贴") }
@@ -26,10 +28,19 @@ final class APIClient {
         defer { try? FileManager.default.removeItem(at: file) }
         guard let http = response as? HTTPURLResponse else { throw StudioError("没有收到 HTTP 响应") }
         guard (200...299).contains(http.statusCode) else {
+            if generation {
+                var fields: [String: Any] = [:]
+                if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 65536,
+                   let body = try? Data(contentsOf: file),
+                   let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    fields = object
+                }
+                throw StudioError("HTTP \(http.statusCode) · " + ZipImage.failure(fields, httpStatus: http.statusCode).message)
+            }
             // Do not expose provider response bodies, which can echo keys or the full request.
             throw StudioError("API 返回 HTTP \(http.statusCode)。检查地址、密钥、模型、额度与参数。")
         }
-        let limit = url.path.hasSuffix("/generate-image") ? 48 : 8
+        let limit = generation ? 48 : 8
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size <= limit * 1024 * 1024 else { throw StudioError("API 响应过大，请减小输出后重试") }
         return try Data(contentsOf: file, options: .mappedIfSafe)

@@ -32,34 +32,85 @@ enum ZipImage {
     private static func unpack(_ object: Any, depth: Int) throws -> Data {
         guard depth <= 6 else { throw StudioError("生图 JSON 嵌套过深") }
         if let text = object as? String { return try decodeText(text) }
-        if let items = object as? [Any], let first = items.first {
-            return try unpack(first, depth: depth + 1)
+        if let items = object as? [Any] {
+            var issue: Error?
+            for item in items.prefix(8) {
+                do { return try unpack(item, depth: depth + 1) }
+                catch { if issue == nil { issue = error } }
+            }
+            if let issue { throw issue }
+            throw StudioError("生图接口返回了空图片列表")
         }
-        if let fields = object as? [String: Any] {
-            // Only report known categories. Provider messages can echo prompts or credentials.
-            if let error = fields["error"], !(error is NSNull), (error as? Bool) != false {
-                throw failure(fields)
+        guard let fields = object as? [String: Any] else { throw StudioError("图片字段为空或格式有误") }
+        let error = fields["error"]
+        let hasError = error != nil && !(error is NSNull) && (error as? Bool) != false
+            && (error as? String)?.isEmpty != true && (error as? [String: Any])?.isEmpty != true
+        var firstIssue: Error?
+        for key in ["b64_json", "base64", "image_base64", "imageBase64", "b64", "image", "images",
+                    "data", "output", "result", "results", "artifacts", "files", "image_url", "url"] {
+            guard let value = fields[key], !(value is NSNull) else { continue }
+            do {
+                return try unpack(value, depth: depth + 1)
+            } catch {
+                if firstIssue == nil { firstIssue = error }
             }
-            for key in ["b64_json", "base64", "image_base64", "image", "images", "data", "output", "result", "url"] {
-                if let value = fields[key], !(value is NSNull) {
-                    return try unpack(value, depth: depth + 1)
-                }
-            }
+        }
+        if hasError || fields["message"] != nil || fields["status"] != nil || fields["code"] != nil ||
+            fields["task_id"] != nil || fields["job_id"] != nil || fields["statusCode"] != nil {
             throw failure(fields)
         }
-        throw StudioError("生图接口返回 JSON，但图片列表为空或字段格式不受支持")
+        if let firstIssue { throw firstIssue }
+        throw failure(fields)
     }
 
-    private static func failure(_ fields: [String: Any]) -> StudioError {
-        let detail = fields["error"] as? [String: Any] ?? fields
-        let code = (detail["statusCode"] ?? detail["status"] ?? detail["code"]) as? Int
-        switch code {
-        case 401, 403: return StudioError("生图接口拒绝鉴权，请检查 NAI 令牌和模型权限")
-        case 402: return StudioError("生图接口提示付款或额度问题，请检查账户")
-        case 429: return StudioError("生图接口限制请求频率或额度，请检查账户和调用频率")
-        case 400, 422: return StudioError("生图接口拒绝请求参数，请检查底模、尺寸与采样设置")
-        default: return StudioError("生图接口返回 JSON，未取得图片。请检查底模与网关的图片输出设置")
+    static func failure(_ fields: [String: Any], httpStatus: Int? = nil) -> StudioError {
+        let detail = fields["error"] as? [String: Any] ?? [:]
+        let keys = ["statusCode", "status", "code", "type", "message", "error", "detail", "msg", "reason"]
+        var parts: [String] = []
+        var code: Int?
+        for object in [detail, fields] {
+            for key in keys {
+                if let text = object[key] as? String {
+                    let value = String(text.prefix(512)).lowercased()
+                    parts.append(value)
+                    if key == "statusCode" || key == "status" || key == "code" {
+                        code = code ?? Int(value)
+                    }
+                } else if let number = object[key] as? Int, (400...599).contains(number) {
+                    code = code ?? number
+                }
+            }
         }
+        let message = parts.joined(separator: " ")
+        func matches(_ terms: [String]) -> Bool { terms.contains { message.contains($0) } }
+        let status = code ?? httpStatus ?? 0
+        let suffix = (400...599).contains(status) ? "（\(status)）" : ""
+        // Never put raw response bodies, arbitrary field names or signed links into the log.
+        let reason: String
+        if matches(["invalid model", "unsupported model", "unknown model", "model not found", "model_not_found", "模型不存在", "不支持该模型"]) {
+            reason = "接口不支持所选底模，请核对网关模型列表"
+        } else if status == 402 || matches(["insufficient", "anlas", "quota exceeded", "余额不足", "额度不足"]) {
+            reason = "生图接口提示额度或余额不足"
+        } else if status == 401 || matches(["unauthorized", "invalid token", "invalid api key", "invalid_api_key", "令牌无效"]) {
+            reason = "生图鉴权失败，请核对 NAI 令牌和接口地址"
+        } else if status == 403 || matches(["forbidden", "subscription required"]) {
+            reason = "生图访问被拒绝，请检查订阅和模型权限"
+        } else if status == 429 || matches(["rate limit", "too many requests"]) {
+            reason = "生图请求受限，请稍后再试"
+        } else if status == 404 || status == 405 || matches(["cannot post", "route not found"]) {
+            reason = "未找到生图接口，请检查基础地址与 /ai/generate-image 路径"
+        } else if status == 400 || status == 422 || matches(["validation error", "invalid parameter"]) {
+            reason = "生图参数被拒绝，请核对尺寸、采样器与底模"
+        } else if (500...599).contains(status) {
+            reason = "生图服务或上游网关异常"
+        } else if fields["task_id"] != nil || fields["job_id"] != nil || matches(["pending", "queued", "processing", "in_progress"]) {
+            reason = "接口返回异步任务，请先在网关查看任务结果，避免重复扣费"
+        } else {
+            let known = (keys + ["id", "success", "data", "choices", "images", "result", "output", "url", "taskId", "request_id", "errors", "tags", "models", "version", "balance", "info", "response", "payload"]).filter { fields[$0] != nil }
+            let shape = known.isEmpty ? "未知结构" : known.joined(separator: ", ")
+            reason = "未识别到图片 · JSON 字段 \(shape)（共 \(fields.count) 项）"
+        }
+        return StudioError(reason + suffix)
     }
 
     private static func decodeText(_ text: String) throws -> Data {
