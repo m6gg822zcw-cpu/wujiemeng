@@ -12,6 +12,9 @@ on:
     paths-ignore: ["server/**", "README.md", ".github/workflows/inference-server.yml"]
 permissions:
   contents: read
+concurrency:
+  group: ios-ipa-${{ github.ref }}-${{ github.event_name }}-${{ inputs.runner || 'macos-15-intel' }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
@@ -22,6 +25,13 @@ jobs:
         run: |
           xcodebuild -version
           python3 scripts/verify_project.py
+      - name: Cache Swift package downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm/repositories
+            ~/Library/Developer/Xcode/DerivedData/*/SourcePackages/repositories
+          key: swift-repos-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('WujieAtelier.xcodeproj/project.pbxproj', '**/Package.resolved') }}
       - name: Run iOS unit and API contract tests
         run: bash scripts/test-inference-ssh.sh
       - name: Build unsigned IPA
@@ -30,15 +40,28 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: WujieAtelier-unsigned-IPA
+          compression-level: 0
           path: |
             build/WujieAtelier-unsigned.ipa
             build/WujieAtelier-unsigned.ipa.sha256
           if-no-files-found: error
-      - name: Upload diagnostics
+      - name: Summarize tests and archive
         if: always()
+        run: |
+          {
+            echo '### 无间梦境 · iOS'
+            xcodebuild -version
+            echo '~~~'
+            grep -Eh 'Executed [0-9]+ tests|error: |TEST (SUCCEEDED|FAILED)|ARCHIVE (SUCCEEDED|FAILED)' build/*.log 2>/dev/null | tail -20 || true
+            if test -f build/WujieAtelier-unsigned.ipa.sha256; then cat build/WujieAtelier-unsigned.ipa.sha256; fi
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload diagnostics
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: iOS-build-diagnostics
+          name: iOS-build-diagnostics-${{ github.run_attempt }}
+          retention-days: 7
           path: |
             build/*.log
             build/*.xcresult
