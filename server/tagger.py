@@ -36,6 +36,7 @@ class Tagger:
     def __init__(self):
         import onnxruntime as ort
         model, labels = model_files()
+        self.model_bytes = model.stat().st_size
         with labels.open(encoding="utf-8-sig", newline="") as stream:
             self.labels = [(r["name"], int(r["category"])) for r in csv.DictReader(stream)]
         opts = ort.SessionOptions()
@@ -69,6 +70,71 @@ class Tagger:
             con.execute("INSERT OR REPLACE INTO scores VALUES(?,?,strftime('%s','now'))", (key, scores.tobytes()))
             con.execute("DELETE FROM scores WHERE key IN (SELECT key FROM scores ORDER BY used DESC,rowid DESC LIMIT -1 OFFSET 128)")
         return scores, False
+
+
+def inventory(model, status):
+    """List the active session plus installed weights, without opening other ONNX sessions."""
+    active = dict(name=REPO, source="ONNX", revision=REV, state=status)
+    if model is not None:
+        active.update(input_size=model.size, label_count=len(model.labels),
+                      bytes=model.model_bytes, provider=model.session.get_providers()[0])
+    items = [active]
+    notices = []
+    cache = STATE / "models"
+    roots = [(cache, "ONNX · 服务缓存")]
+    extra = os.getenv("WUJIE_ONNX_DIR", "").strip()
+    if extra:
+        local = Path(extra)
+        if not local.is_absolute() or local == Path("/") or not local.is_dir():
+            notices.append("自定义 ONNX 目录不存在或不可访问，请检查 WUJIE_ONNX_DIR。")
+        elif local.resolve() != cache.resolve():
+            roots.append((local, "ONNX · 自定义目录"))
+    seen = set()
+    for root, source in roots:
+        if not root.is_dir():
+            continue
+        base = root.resolve()
+        def unreadable(_):
+            notices.append(source + " 中有目录无法读取。")
+
+        for folder, dirs, files in os.walk(root, onerror=unreadable, followlinks=False):
+            directory = Path(folder)
+            parts = directory.relative_to(root).parts
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "blobs")
+            if len(parts) >= 8:
+                dirs.clear()
+            for filename in sorted(files):
+                if not filename.lower().endswith(".onnx") or filename.startswith("."):
+                    continue
+                path = directory / filename
+                try:
+                    real = path.resolve(strict=True)
+                    if not real.is_relative_to(base) or not real.is_file() or real in seen:
+                        continue
+                    size = real.stat().st_size
+                except (RuntimeError, OSError):
+                    unreadable(None)
+                    continue
+                if size == 0:
+                    continue
+                name = path.relative_to(root).as_posix()
+                revision = None
+                if len(parts) >= 3 and parts[0].startswith("models--") and parts[1] == "snapshots":
+                    repo = parts[0][8:].replace("--", "/")
+                    revision = parts[2]
+                    if repo == REPO and revision == REV and len(parts) == 3 and filename == "model.onnx":
+                        active.setdefault("bytes", size)
+                        seen.add(real)
+                        continue
+                    name = repo if len(parts) == 3 and filename == "model.onnx" else "/".join([repo, *parts[3:], filename])
+                seen.add(real)
+                labels = any((directory / label).is_file() for label in ("selected_tags.csv", "labels.csv", "labels.json"))
+                items.append(dict(name=name, source=source, revision=revision, bytes=size,
+                                  state="downloaded" if labels else "incomplete"))
+                if len(items) >= 100:
+                    notices.append("最多显示 100 项。")
+                    return items, sorted(set(notices))
+    return items, sorted(set(notices))
 
 
 def prepare_image(raw, size):

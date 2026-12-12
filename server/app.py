@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import UploadFile
-from tagger import MAX_BYTES, MIRROR, REPO, REV, Tagger, predict
+from tagger import MAX_BYTES, MIRROR, REPO, REV, Tagger, predict, inventory as list_models
 
 HERE = Path(__file__).resolve().parent
 
@@ -80,11 +80,14 @@ def index():
 
 
 @app.get("/health")
-async def health(request: Request):
+async def health(request: Request, inventory: bool = False):
     authorize(request)
     state = "error" if app.state.error else "ready" if app.state.model else "loading"
-    return JSONResponse(dict(service="wujiemeng", api_version=1, status=state, model=REPO, revision=REV,
-                             mirror=MIRROR, detail=app.state.error), headers={"Cache-Control": "no-store"})
+    response = dict(service="wujiemeng", api_version=1, status=state, model=REPO, revision=REV,
+                    mirror=MIRROR, detail=app.state.error)
+    if inventory:
+        response["models"], response["notices"] = await asyncio.to_thread(list_models, app.state.model, state)
+    return JSONResponse(response, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/predict")

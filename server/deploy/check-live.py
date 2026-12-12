@@ -28,6 +28,13 @@ while time.monotonic() < deadline:
     time.sleep(3)
 else:
     raise RuntimeError("等待模型就绪超时")
+models = call("/health?inventory=true")["models"]
+active = models[0]
+assert active["state"] == "ready" and active["name"] == health["model"]
+assert active["revision"] == health["revision"] and active["bytes"] > 0
+assert active["input_size"] > 0 and active["label_count"] > 0
+assert len(models) == 1 and active["provider"] == "CPUExecutionProvider"
+print(json.dumps(active))
 image = Path(sys.argv[1]).read_bytes()
 a = call("/api/predict?top_k=10&threshold=0.35&target_nai_model=nai-diffusion-5-full", image)
 b = call("/api/predict?top_k=3&threshold=0.40&target_nai_model=nai-diffusion-4-5-full", image)

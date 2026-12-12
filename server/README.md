@@ -1,6 +1,6 @@
 # 无间梦境 · 私有反推服务器
 
-版本 1.7，推荐 Ubuntu 24.04 LTS 或 Debian 12，2 核 CPU、8 GB 内存，预留至少 4 GB 磁盘。服务使用一个 CPU 推理会话，后台加载约 467 MB 的 WD SwinV2 v3 模型，一次推理一张图。无需 NovelAI Key、显卡或公网 Web 端口。
+版本 1.8，推荐 Ubuntu 24.04 LTS 或 Debian 12，2 核 CPU、8 GB 内存，预留至少 4 GB 磁盘。服务使用一个 CPU 推理会话，后台加载约 467 MB 的 WD SwinV2 v3 模型，一次推理一张图。无需 NovelAI Key、显卡或公网 Web 端口。
 
 ## 首次安装
 
@@ -13,6 +13,20 @@ sudo bash server/deploy/install.sh
 ```
 
 安装器将服务放在 /opt/wujiemeng-inference，以独立低权限用户运行并随系统启动。重复执行会保留口令和模型缓存。配置文件是 /etc/wujiemeng-inference.env，权限为 600。首次启动从 https://hf-mirror.com 下载固定 revision 的模型和标签表；如需切换镜像，修改配置中的 HF_ENDPOINT 后运行 `sudo systemctl restart wujiemeng-inference`。下载失败时查看 `sudo journalctl -u wujiemeng-inference.service -n 50`。在服务器控制台用 `sudo cat /etc/wujiemeng-inference.env` 查看服务口令，只把它填入自己设备的 App。
+
+## 在手机读取 ONNX 模型
+
+已安装过 1.7 服务的主机在原仓库目录执行以下命令。更新时会短暂重启反推服务，保留现有设备配对、服务口令和缓存。
+
+```bash
+cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/install.sh
+```
+
+打开「连接与参数 → 私有反推服务器」。已保存连接会自动读取，也可点「读取服务器模型」或「刷新服务器模型」。工坊中的「服务器反推」也有入口。旧服务仅报告当前配置的模型。
+
+App 通过原有认证通道请求 `GET /health?inventory=true`。第一项来自当前反推服务，只有显示「反推使用中」时才表示模型已加载。输入尺寸、标签数和运行后端来自实际会话。其他项目仅表示服务器磁盘中的权重文件，识别同目录的 selected_tags.csv、labels.csv 或 labels.json。清单不做模型切换或兼容性验证。
+
+默认读取 /var/lib/wujiemeng-inference/models 下的 ONNX 文件。若已有其他模型，可在 /etc/wujiemeng-inference.env 中单独添加一行 `WUJIE_ONNX_DIR=/srv/onnx`，将路径换为服务账号 wujie-infer 可读取的模型目录，执行 `sudo systemctl restart wujiemeng-inference` 后在手机刷新。服务受 ProtectHome 限制，建议将模型放在 /srv 下的专用目录。最多遍历 8 层，显示 100 项，忽略空文件和指向目录外的链接。刷新只读取清单，无需上传图片。
 
 ## iPhone 配对
 
