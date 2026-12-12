@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 import NIOCore
 import NIOPosix
 import NIOSSH
@@ -26,13 +27,14 @@ enum InferenceSSH {
         return NIOSSHPrivateKey(ed25519Key: key)
     }
 
-    static func request(_ c: InferenceConnection, _ req: URLRequest) async throws -> (Int, Data) {
+    static func request(_ c: InferenceConnection, _ req: URLRequest, limit: Int = 256 * 1024) async throws -> (Int, Data) {
         guard !c.host.isEmpty, !c.user.isEmpty, (1...65535).contains(c.port), c.fingerprint.hasPrefix("SHA256:") else {
             throw StudioError("请填写 SSH 主机、用户、端口及服务器的 SHA256 指纹")
         }
         let identity = try deviceKey(create: false)
         let loop = group.next()
         let reply = TunnelReply(loop)
+        let started = ProcessInfo.processInfo.systemUptime
         return try await withTaskCancellationHandler(operation: {
             loop.execute {
                 guard !reply.finished else { return }
@@ -60,12 +62,18 @@ enum InferenceSSH {
                             ssh.createChannel(open, channelType:.directTCPIP(target)) { child, _ in
                                 child.pipeline.addHandler(TunnelBytes()).flatMap {
                                     child.pipeline.addHTTPClientHandlers()
-                                }.flatMap { child.pipeline.addHandler(TunnelHTTP(reply)) }
+                                }.flatMap { child.pipeline.addHandler(TunnelHTTP(reply,limit:limit)) }
                             }
                             open.futureResult.whenComplete { opened in
                                 switch opened {
                                 case .failure(let error): reply.fail(error)
                                 case .success(let child):
+                                    guard !reply.finished else { child.close(promise:nil); return }
+                                    reply.connected = ProcessInfo.processInfo.systemUptime
+                                    if limit == 65536 {
+                                        let ms = Int((reply.connected-started)*1000)
+                                        Logger().info("学习 SSH 建连耗时 \(ms) ms")
+                                    }
                                     child.closeFuture.whenComplete { _ in reply.fail(StudioError("反推服务提前关闭连接")) }
                                     var headers = HTTPHeaders()
                                     for (k,v) in req.allHTTPHeaderFields ?? [:] { headers.add(name:k,value:v) }
@@ -120,6 +128,7 @@ private final class TunnelReply: @unchecked Sendable {
     var parent: Channel?
     var timeout: Scheduled<Void>?
     var finished = false
+    var connected: TimeInterval = 0
     init(_ loop: EventLoop) { promise = loop.makePromise() }
     func finish(_ result: Result<(Int,Data), Error>) {
         guard !finished else { return }
@@ -162,14 +171,20 @@ private final class TunnelHTTP: ChannelInboundHandler {
     let reply: TunnelReply
     var status = 0
     var bytes = Data()
-    init(_ reply: TunnelReply) { self.reply = reply }
+    let limit: Int
+    init(_ reply: TunnelReply, limit:Int) { self.reply = reply; self.limit = limit }
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         switch unwrapInboundIn(data) {
         case .head(let head): status = Int(head.status.code)
         case .body(let buf):
-            guard bytes.count + buf.readableBytes <= 256 * 1024 else { reply.fail(StudioError("服务返回数据过大")); return }
+            guard bytes.count + buf.readableBytes <= limit else { reply.fail(StudioError("服务返回数据过大")); return }
             bytes.append(contentsOf:buf.readableBytesView)
-        case .end: reply.finish(.success((status,bytes)))
+        case .end:
+            if limit == 65536 {
+                let ms = Int((ProcessInfo.processInfo.systemUptime - reply.connected)*1000)
+                Logger().info("学习 SSH 请求往返耗时 \(ms) ms")
+            }
+            reply.finish(.success((status,bytes)))
         }
     }
     func errorCaught(context: ChannelHandlerContext, error: Error) { reply.fail(error) }

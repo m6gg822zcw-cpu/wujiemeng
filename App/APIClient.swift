@@ -3,6 +3,7 @@ import UIKit
 import ImageIO
 
 final class APIClient {
+    let usage = UsageMeter()
     private let session: URLSession
     private let cache: ModelCache
     init(session: URLSession = .shared, cache: ModelCache = .shared) {
@@ -10,7 +11,7 @@ final class APIClient {
         self.cache = cache
     }
 
-    private func request(url: URL, key: String, body: [String: Any]?) async throws -> Data {
+    private func request(url: URL, key: String, body: [String: Any]?, estimate:Int = 0, auxiliary:Bool = false) async throws -> Data {
         var req = URLRequest(url: url)
         let generation = url.path.hasSuffix("/generate-image")
         if generation { req.setValue("application/zip", forHTTPHeaderField: "Accept") }
@@ -24,6 +25,8 @@ final class APIClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         }
+        try Task.checkCancellation()
+        if body != nil { usage.submit(image:generation, auxiliary:auxiliary, estimate:estimate) }
         let (file, response) = try await session.download(for: req)
         defer { try? FileManager.default.removeItem(at: file) }
         guard let http = response as? HTTPURLResponse else { throw StudioError("没有收到 HTTP 响应") }
@@ -53,10 +56,10 @@ final class APIClient {
         return Set(list.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }).sorted()
     }
     func completion(messages: [[String: Any]], tools: [[String: Any]], settings: Settings, key: String,
-                    reuse: ModelCacheUse? = nil, referenceScope: String = "") async throws -> [String: Any] {
+                    reuse: ModelCacheUse? = nil, referenceScope: String = "", learningHint:LearningHint? = nil, auxiliary:Bool = false) async throws -> [String: Any] {
         guard !settings.model.isEmpty else { throw StudioError("请填写支持识图与工具调用的模型 ID") }
         var body: [String: Any] = [
-            "model": settings.model, "messages": messages, "stream": false
+            "model": settings.model, "messages": learningHint?.injecting(messages) ?? messages, "stream": false
         ]
         body[settings.tokenField == "max_completion_tokens" ? "max_completion_tokens" : "max_tokens"] = settings.maxTokens
         if !tools.isEmpty {
@@ -69,23 +72,25 @@ final class APIClient {
         if let reuse, settings.useModelCache ?? true {
             let scope: [String: Any] = ["version": 1, "targetImageModel": settings.naiModel, "purpose": reuse.rawValue, "url": url.absoluteString,
                 "account": ModelCache.digest(Data(key.trimmingCharacters(in: .whitespacesAndNewlines).utf8)),
-                "request": body, "reference": referenceScope, "instructions": settings.systemAddition]
+                "request": body, "reference": referenceScope + (learningHint?.scope ?? ""), "instructions": settings.systemAddition]
             let cacheKey = ModelCache.digest(try JSONSerialization.data(withJSONObject: scope, options: [.sortedKeys]))
             let lookup = await cache.lookup(cacheKey)
             if let bytes = lookup.data, let object = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
                let result = reuse.reusablePart(of: object) {
                 try Task.checkCancellation()
+                usage.hit()
                 return result
             }
             ticket = (cacheKey, lookup.generation)
         }
         try Task.checkCancellation()
-        let data = try await request(url: url, key: key, body: body)
+        let data = try await request(url: url, key: key, body: body, estimate:learningHint?.estimate ?? 0, auxiliary:auxiliary)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = object["choices"] as? [[String: Any]], let first = choices.first,
               let message = first["message"] as? [String: Any] else {
             throw StudioError("模型返回格式不兼容：需要 Chat Completions 的 message")
         }
+        if !auxiliary { usage.record(object["usage"] as? [String:Any]) }
         if first["finish_reason"] as? String == "length" {
             throw StudioError("模型输出被截断，请在设置中提高最大输出 token 后重试")
         }
@@ -152,5 +157,39 @@ enum ImageLoader {
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
+    }
+}
+
+/// Aggregate actual transport submissions, not logical rounds or maximums.
+final class UsageMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var primary=0, other=0, images=0, hits=0, estimate=0
+    private var input=0, output=0, inputs=0, outputs=0
+    func submit(image:Bool,auxiliary:Bool,estimate:Int) {
+        lock.lock(); defer { lock.unlock() }
+        if image { images+=1 } else if auxiliary { other+=1 } else { primary+=1; self.estimate+=estimate }
+    }
+    func record(_ usage:[String:Any]?) {
+        lock.lock(); defer { lock.unlock() }
+        if let n=(usage?["prompt_tokens"] ?? usage?["input_tokens"]) as? Int, (0...1000000000).contains(n) { inputs+=1; input+=n }
+        if let n=(usage?["completion_tokens"] ?? usage?["output_tokens"]) as? Int, (0...1000000000).contains(n) { outputs+=1; output+=n }
+    }
+    func hit() { lock.lock(); hits+=1; lock.unlock() }
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        primary=0; other=0; images=0; hits=0; estimate=0
+        input=0; output=0; inputs=0; outputs=0
+    }
+    var totals: [Int] {
+        lock.lock(); defer { lock.unlock() }
+        return [primary, images, hits, estimate]
+    }
+    var summary:String {
+        lock.lock(); defer { lock.unlock() }
+        func show(_ n:Int,_ count:Int) -> String {
+            if count==0 { return "未返回" }
+            return String(n) + (count<primary ? "（部分请求未返回）" : "")
+        }
+        return "主模型 \(primary) 次 · 协作 \(other) 次 · NAI 提交 \(images) 次 · 本地命中 \(hits) 次\n主模型输入 \(show(input,inputs)) · 输出 \(show(output,outputs)) · 学习文本约 \(estimate) token"
     }
 }

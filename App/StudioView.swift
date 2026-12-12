@@ -53,8 +53,11 @@ struct StudioView: View {
                     }
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
                 } else if store.tab == 3 {
-                    GalleryPane(store: store, share: $share)
+                    GalleryPane(store: store, agent:agent, share: $share)
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
+                } else if store.tab == 4 {
+                    LearningCenter(store:store,learning:store.learning,share:$share)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity).background(Theme.paper)
                 }
             }
             if agent.running { runningBar }
@@ -90,13 +93,15 @@ struct StudioView: View {
             case 1: Diagnostics.shared.mark("法典页")
             case 2: Diagnostics.shared.mark("配方页")
             case 3: Diagnostics.shared.mark("画廊页")
+            case 4: Diagnostics.shared.mark("学习页")
             default: Diagnostics.shared.mark("工坊页")
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Diagnostics.shared.mark("恢复前台") }
+            if phase == .active { Diagnostics.shared.mark("恢复前台"); store.learning.refresh() }
             if phase == .background {
                 Diagnostics.shared.mark("进入后台")
+                store.learning.pause()
                 if store.tab != 1 && !agent.running { browser.releasePage() }
                 Task { await store.flush() }
             }
@@ -156,6 +161,7 @@ struct StudioView: View {
             tab("法典", icon: "globe.asia.australia", value: 1)
             tab("配方", icon: "slider.horizontal.3", value: 2)
             tab("画廊", icon: "photo.on.rectangle.angled", value: 3)
+            tab("学习", icon:"brain",value:4)
         }.padding(.top, 10).padding(.bottom, 8).background(Theme.panel)
             .overlay(alignment:.top) { Rectangle().fill(Theme.rim).frame(height:1) }
     }
@@ -242,6 +248,12 @@ struct Workbench: View {
                     Button { showPrivateInference = true } label: { Label("服务器反推",systemImage:"server.rack") }
                         .buttonStyle(.bordered).disabled(store.busy || loadingPhoto)
                         .sheet(isPresented:$showPrivateInference) { InferenceResultView(store:store) }
+                }
+                if store.settings.inference?.preferences.enabled == true {
+                    LearningStrip(store:store,learning:store.learning)
+                } else {
+                    Button { store.tab=4 } label: { Label("持续学习 · 未开启",systemImage:"brain") }
+                        .foregroundStyle(.secondary).font(.subheadline)
                 }
                 Button { showDistiller = true } label: {
                     Label("画风蒸馏器 · " + store.settings.naiLabel, systemImage: "paintpalette")
@@ -486,6 +498,7 @@ private struct BatchControls: View {
     let noun: String
     let items: [UUID]
     @Binding var selection: BatchSelection
+    var withdraw: ((Set<UUID>) throws -> Void)? = nil
     let remove: (Set<UUID>) async throws -> Void
     @State private var confirming = false
     @State private var failure = ""
@@ -507,7 +520,16 @@ private struct BatchControls: View {
             }.buttonStyle(.bordered)
             if !failure.isEmpty { Text(failure).font(.caption).foregroundStyle(.red) }
         }.confirmationDialog("删除选中的 \(selection.ids.count) \(noun)？", isPresented: $confirming, titleVisibility: .visible) {
-            Button("确认删除", role: .destructive) {
+            if let withdraw {
+                Button("删除并撤回关联评价",role:.destructive) {
+                    let ids=selection.ids
+                    Task {
+                        do { try withdraw(ids); try await remove(ids); selection=BatchSelection() }
+                        catch { failure=error.localizedDescription }
+                    }
+                }
+            }
+            Button(withdraw == nil ? "确认删除" : "仅删除图片", role: .destructive) {
                 let ids = selection.ids
                 Task {
                     do { try await remove(ids); selection = BatchSelection() }
@@ -657,8 +679,9 @@ struct RecipeEditor: View {
                     ForEach($draft.artists) { $artist in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(store.state.artists.first { $0.id == artist.id }?.tag ?? "缺失画师")
+                            Toggle("锁定权重",isOn:Binding(get:{artist.locked == true},set:{artist.locked=$0})).font(.caption)
                             HStack {
-                                Slider(value: $artist.weight, in: 0.05...5, step: 0.05)
+                                Slider(value: $artist.weight, in: 0.05...5, step: 0.05).disabled(artist.locked==true)
                                 Text(String(format: "%.2f", artist.weight)).monospaced().frame(width: 45)
                             }
                         }
@@ -720,24 +743,27 @@ private actor GalleryDecoder {
         return autoreleasepool { ImageLoader.load(Disk.imageURL(name), limit: limit) }
     }
 }
-private struct GalleryImage: View {
+struct GalleryImage: View {
     let name: String
     let limit: Int
     @State private var image: UIImage?
+    @State private var missing=false
     var body: some View {
         Group {
             if let image { Image(uiImage: image).resizable().scaledToFit() }
+            else if missing { Text("本机图片缺失").font(.caption).foregroundStyle(.secondary) }
             else { Color.secondary.opacity(0.08).aspectRatio(0.72, contentMode: .fit) }
         }
         .task(id: name) {
             let decoded = await GalleryDecoder.shared.read(name, limit)
-            if !Task.isCancelled { image = decoded }
+            if !Task.isCancelled { image = decoded; missing = decoded == nil }
         }
         .onDisappear { image = nil }
     }
 }
 struct GalleryPane: View {
     @ObservedObject var store: StudioStore
+    @ObservedObject var agent: AgentEngine
     @Binding var share: SharePayload?
     @State private var batch = BatchSelection()
     @State private var selected: TestImage?
@@ -749,7 +775,7 @@ struct GalleryPane: View {
                 Text("测图画廊").font(.title2.bold())
                 Text("相同 seed 对比配方，每张图保留完整参数。").font(.subheadline).foregroundStyle(.secondary)
                 if !store.state.images.isEmpty {
-                    BatchControls(noun: "张原图", items: store.state.images.map(\.id), selection: $batch) {
+                    BatchControls(noun: "张原图", items: store.state.images.map(\.id), selection: $batch, withdraw: { try store.learning.revokeImages($0) }) {
                         try await store.deleteSelection(images: $0)
                     }.disabled(store.busy)
                 }
@@ -791,6 +817,7 @@ struct GalleryPane: View {
                             Text(report).font(.subheadline).textSelection(.enabled)
                         }
                         if !test.review.isEmpty { Text(test.review).font(.subheadline) }
+                        GalleryLearning(store:store,learning:store.learning,agent:agent,test:test) { selected=nil }
                         Text("正面").font(.headline)
                         Text(test.prompt).font(.subheadline.monospaced()).textSelection(.enabled)
                         Text("负面").font(.headline)
@@ -813,7 +840,11 @@ struct GalleryPane: View {
                     }.padding(20)
                 }.onAppear { deleteError = "" }
                 .alert("删除测图和本机原图？", isPresented: $confirmDelete) {
-                    Button("删除图片", role: .destructive) {
+                    Button("同时撤回评价",role:.destructive) {
+                        do { try store.learning.revokeImages([test.id]); try store.deleteImage(test.id); selected=nil }
+                        catch { deleteError=error.localizedDescription }
+                    }
+                    Button("仅删除图片", role: .destructive) {
                         do { try store.deleteImage(test.id); selected = nil }
                         catch { deleteError = error.localizedDescription }
                     }

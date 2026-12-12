@@ -51,21 +51,40 @@ PermitOpen 127.0.0.1:8765
 MaxSessions 0
 EOF
 sudo /usr/sbin/sshd -f "$dir/sshd_config" -E "$dir/sshd.log"
-python3 -u - <<'PY' &
+python3 -u - "$dir" <<'PY' &
 from http.server import BaseHTTPRequestHandler,HTTPServer
-import json
+import json,sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+sys.path.insert(0,str(Path('server').resolve()))
+from learning import Memory, Problem
+mem=Memory(Path(sys.argv[1]))
 class Handler(BaseHTTPRequestHandler):
     def send(self, code, obj):
         b=json.dumps(obj).encode();self.send_response(code);self.send_header('Content-Length', str(len(b)));self.end_headers();self.wfile.write(b)
     def do_GET(self):
+        if self.path.startswith('/api/learning/'):
+            if self.headers.get('Authorization') != 'Bearer session-test':return self.send(401,{})
+            if self.path.startswith('/api/learning/stats?'):
+                return self.send(200,mem.stats(parse_qs(urlsplit(self.path).query)['target_nai_model'][0]))
+            return self.send(200,mem.evidence(self.path.split('/')[-1]))
         if self.path == '/health?inventory=true' and self.headers.get('Authorization') == 'Bearer session-test':
             models = [dict(name='simulator-fixture',source='ONNX',state='ready',label_count=100,input_size=448),
                       dict(name='sample.onnx',source='ONNX',state='downloaded',bytes=100)]
-            return self.send(200,dict(service='wujiemeng',api_version=1,status='ready',model='simulator-fixture',mirror='local',detail='',models=models))
+            return self.send(200,dict(service='wujiemeng',api_version=1,status='ready',model='simulator-fixture',mirror='local',detail='',models=models,learning=mem.health()))
         ok=self.path=='/health' and self.headers.get('Authorization')=='Bearer session-test'
         self.send(200,dict(service='wujiemeng',api_version=1,status='ready',model='simulator-fixture',mirror='local',detail='')) if ok else self.send(401,{})
     def do_POST(self):
         b=self.rfile.read(int(self.headers.get('Content-Length','0')))
+        if self.path.startswith('/api/learning/'):
+            if self.headers.get('Authorization')!='Bearer session-test': return self.send(401,{})
+            if self.headers.get('Content-Type')!='application/json':return self.send(415,{})
+            op=self.path.split('/')[-1]
+            try:
+                data=json.loads(b)
+                return self.send(200,mem.retrieve(data) if op=='retrieve' else mem.write(op,data))
+            except Problem as exc:
+                return self.send(exc.status,{})
         if self.path == '/api/compare':
             ok = self.headers.get("Authorization") == "Bearer session-test" and b'name="reference"' in b and b'name="generated"' in b and b.count(b'\xff\xd8') >= 2
             return self.send(200,dict(summary='paired-test')) if ok else self.send(400,{})

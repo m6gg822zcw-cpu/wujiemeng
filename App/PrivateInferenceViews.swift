@@ -86,6 +86,9 @@ struct InferenceSettingsView: View {
                 if let health { ONNXModelList(health: health) }
                 if !message.isEmpty { Text(message).font(.footnote).textSelection(.enabled) }
             }
+            Section {
+                NavigationLink("持续学习") { LearningSettings(connection:$cfg,health:health?.learning) }
+            }
             Section("反推与测图") {
                 Toggle("独立反推配方时自动调用服务器",isOn:$cfg.automatic)
                 Picker("提示词整理", selection: Binding(get: { cfg.preferVLM ?? false }, set: { cfg.preferVLM = $0 })) {
@@ -179,6 +182,9 @@ struct InferenceResultView: View {
                     if task != nil { Button("取消请求") { task?.cancel() } }
                     if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
                 }
+                if store.settings.inference?.preferences.enabled == true {
+                    Section("本机学习") { LearningStrip(store:store,learning:store.learning) }
+                }
                 if let r = report {
                     if let plan = r.pipeline {
                         Section(plan.mode == "tipo" ? "TIPO-500M · NAI 提示词" : "主模型精修前 · 候选串") {
@@ -227,6 +233,15 @@ struct InferenceResultView: View {
                 try Task.checkCancellation()
                 guard revision == store.referenceRevision, cfg == store.settings.inference, model == store.settings.naiModel else { return }
                 store.inferenceReport = result
+                if cfg.preferences.enabled {
+                    try await store.learning.prepare([image],settings:store.settings,fresh:true)
+                    let candidates = result.artists.compactMap { artist -> LearnedArtist? in
+                        let key = PromptBuilder.artistKey(artist.tag).replacingOccurrences(of:" ",with:"_")
+                        guard let w=artist.weight, (0.05...5).contains(w), key.range(of:#"^[\w.()~!+'@&\-]{1,113}$"#,options:.regularExpression) != nil else { return nil }
+                        return LearnedArtist(tag:"artist:"+key,weight:(w*100).rounded()/100)
+                    }
+                    _ = await store.learning.retrieve(stage:"compose",artists:candidates,explicit:result.tags.map(\.tag),continuing:false)
+                }
             } catch { if !Task.isCancelled { status = error.localizedDescription } }
         }
     }

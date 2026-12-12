@@ -1050,6 +1050,7 @@ final class PrivateInferenceTests: XCTestCase {
         XCTAssertEqual(health.status,"ready")
         XCTAssertEqual(health.inventory.first?.name, "simulator-fixture")
         XCTAssertNil(health.models)
+        XCTAssertNil(health.learning)
         let catalog = try await InferenceClient.health(cfg, secrets, inventory: true)
         XCTAssertEqual(catalog.models?.count, 2)
         XCTAssertEqual(catalog.inventory.first?.label_count, 100)
@@ -1063,7 +1064,186 @@ final class PrivateInferenceTests: XCTestCase {
         store.inferenceReport = report
         store.replaceReference(image)
         XCTAssertNil(store.inferenceReport)
+        let service=LearningClient(connection:cfg)
+        let key=try XCTUnwrap(catalog.learning?.store_id)
+        let records=(1...3).map { learningFixture(key,$0) }
+        for row in records {
+            let first=try await service.send(row)
+            let second=try await service.send(row)
+            XCTAssertEqual(first.memory_version,second.memory_version)
+        }
+        let stats=try await service.stats(Settings.full5)
+        XCTAssertEqual(stats.active_events,3)
+        let query=learningQuery(key)
+        let hits=try await service.retrieve(query)
+        let item=try XCTUnwrap(LearningRules.filter(hits,query:query).first)
+        XCTAssertEqual(item.delta,-0.15)
+        let evidence=try await service.evidence(item.id)
+        XCTAssertEqual(evidence.test_ids.count,6)
+        let personal=try await service.retrieve(learningQuery(key,mode:"taste"))
+        XCTAssertNil(personal.items.first?.delta)
+        var changed=records[0]
+        changed.feedback.match_vote="a"
+        changed.feedback.revision=2
+        _ = try await service.send(changed)
+        let afterEdit=try await service.retrieve(query)
+        XCTAssertNil(afterEdit.items.first?.delta)
+        changed.revoked=true
+        changed.feedback.revision=3
+        _ = try await service.send(changed)
+        let afterRevoke=try await service.stats(Settings.full5)
+        XCTAssertEqual(afterRevoke.active_events,2)
+        let cancelled=Task { try await service.stats(Settings.full5) }
+        cancelled.cancel()
+        do { _ = try await cancelled.value; XCTFail("ignored cancellation") } catch {}
         cfg.fingerprint = "SHA256:wrong"
         do { _ = try await InferenceClient.health(cfg,secrets); XCTFail("错误主机指纹被接受") } catch {}
+    }
+}
+
+private func learningFixture(_ key:UUID,_ i:Int) -> LearningRow {
+    let group=String(repeating:String(i),count:64)
+    func sample(_ value:Double) -> LearningShot {
+        LearningShot(test_id:UUID(),recipe_id:UUID(),reference_group:group,target_nai_model:Settings.full5,
+                     controls_hash:String(repeating:"b",count:64),artists:[LearnedArtist(tag:"artist:sample",weight:value)])
+    }
+    let entry=LearningFeedback(store_id:key,event_id:UUID(),task_id:UUID(),revision:1,
+        reference_group:group,target_nai_model:Settings.full5,group_size:1,style_tags:["soft_light","painterly"],
+        issue:"hard_edges",match_vote:"b",taste_vote:"a",single_rating:"skip",is_evaluation:false,a:sample(1.2),b:sample(1.05))
+    return LearningRow(service:"synthetic",feedback:entry)
+}
+
+private func learningQuery(_ key:UUID,mode:String="match") -> LearningQuery {
+    LearningQuery(store_id:key,target_nai_model:Settings.full5,reference_group:String(repeating:"f",count:64),
+                  group_size:1,stage:"tune",mode:mode,style_tags:["painterly","soft_light"],issue:"hard_edges",
+                  artists:[LearnedArtist(tag:"artist:sample",weight:1.2)],limit:4,budget_tokens:200)
+}
+
+final class LearningTests:XCTestCase {
+    func testJournalRestoresBindingAndPrioritizesWithdrawal() throws {
+        let key=UUID()
+        var journal=LearningJournal()
+        var row=learningFixture(key,1)
+        journal.enqueue(row)
+        journal.enqueue(learningFixture(key,2))
+        row.revoked=true
+        row.feedback.revision+=1
+        journal.enqueue(row)
+        let bytes=try JSONEncoder().encode(journal)
+        let next=try JSONDecoder().decode(LearningJournal.self,from:bytes)
+        XCTAssertEqual(next.next(service:"synthetic",store:key)?.id,row.id)
+        XCTAssertTrue(next.paused(service:"synthetic",store:key))
+        XCTAssertNil(next.next(service:"changed",store:key))
+        XCTAssertNil(next.next(service:"synthetic",store:UUID()))
+        let encoded=String(decoding:try JSONEncoder().encode(row.feedback),as:UTF8.self)
+        for term in ["prompt","secret","http","scene","data:image","password","session-test"] { XCTAssertFalse(encoded.contains(term)) }
+        XCTAssertThrowsError(try journal.accept(LearningReceipt(event_id:row.id,revision:2,state:"revoked",eligibility:"none",
+                                                                 memory_version:2,store_id:UUID()),for:row))
+    }
+
+    func testControlsTrackActualSeedAndAllNonArtistInputs() throws {
+        let a=ArtistRecord(tag:"artist:sample",source:"local",evidence:"",note:"")
+        let origin=LearningOrigin(task:UUID(),group:String(repeating:"a",count:64),files:["ref.jpg"],model:Settings.full5)
+        func snap(_ weight:Double, seed:UInt32=42, scene:String="sky", negative:String="blur") throws -> LearningShot {
+            var s=Settings()
+            s.seed=seed
+            let r=Recipe(name:"test",artists:[ArtistWeight(id:a.id,weight:weight)],scene:scene,style:"soft light",negative:negative,analysis:"")
+            let sample=TestImage(file:"test.jpg",recipe:r,prompt:try PromptBuilder.build(r,library:[a]),negative:negative,seed:s.seed,settings:s)
+            return LearningShot.snapshot(sample,origin:origin,library:[a])
+        }
+        let base=try snap(1.2)
+        XCTAssertTrue(try base.comparable(snap(1.05)))
+        XCTAssertFalse(try base.comparable(snap(1.05,seed:49)))
+        XCTAssertFalse(try base.comparable(snap(1.05,negative:"red")))
+        XCTAssertFalse(try base.comparable(snap(1.05,scene:"ocean")))
+        XCTAssertNil(try snap(1.05,scene:"artist:other, sky").controls_hash)
+    }
+
+    func testLegacyComparisonAndSettings() throws {
+        let old=try JSONDecoder().decode(InferenceClient.Comparison.self,from:Data(#"{"summary":"legacy"}"#.utf8))
+        XCTAssertNil(old.visual_delta)
+        let oldTest=TestImage(file:"one.jpg",recipe:Recipe(name:"x",artists:[],scene:"blue",style:"",negative:"",analysis:""),
+                              prompt:"blue",negative:"",seed:1,settings:Settings())
+        let decoded=try JSONDecoder().decode(TestImage.self,from:JSONEncoder().encode(oldTest))
+        XCTAssertNil(decoded.snapshot)
+        XCTAssertNil(decoded.origin)
+        XCTAssertFalse(InferenceConnection().preferences.enabled)
+        let h=try JSONDecoder().decode(InferenceHealth.self, from:Data(#"{"service":"wujiemeng","api_version":1,"status":"ready","model":"m","mirror":"","detail":"","learning":{"unexpected":1}}"#.utf8))
+        XCTAssertNil(h.learning)
+        XCTAssertEqual(h.status,"ready")
+    }
+
+    func testOnlySingleBoundedUnlockedChanges() throws {
+        let base=Recipe(name:"a",artists:[ArtistWeight(id:UUID(),weight:1),ArtistWeight(id:UUID(),weight:1)],scene:"x",style:"",negative:"",analysis:"")
+        var copy=base
+        copy.artists[0].weight=1.15
+        XCTAssertNoThrow(try AgentEngine.verifyStep(base,artists:copy.artists))
+        copy.artists[1].weight=0.95
+        XCTAssertThrowsError(try AgentEngine.verifyStep(base,artists:copy.artists))
+        copy.artists[0].weight=1.0
+        var locked=base
+        locked.artists[1].locked=true
+        XCTAssertThrowsError(try AgentEngine.verifyStep(locked,artists:copy.artists))
+        copy.artists[1].weight=0.8
+        XCTAssertThrowsError(try AgentEngine.verifyStep(base,artists:copy.artists))
+    }
+
+    func testHTTPSLearningHeadersSizeAndAuthFailures() async throws {
+        var c=InferenceConnection()
+        c.route = .https
+        c.origin="https://fixture.invalid"
+        defer { MockProtocol.handler=nil }
+        let auth=InferenceSecrets(token:"session-test")
+        let value=Data("{}".utf8)
+        func send() async throws -> Data {
+            try await InferenceClient.request(c,auth,path:"api/learning/feedback",query:[],body:value,contentType:"application/json",protocols:[MockProtocol.self])
+        }
+        MockProtocol.handler = { req in
+            XCTAssertEqual(req.httpMethod,"POST")
+            XCTAssertEqual(req.url?.path,"/api/learning/feedback")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Content-Type"),"application/json")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Authorization"),"Bearer session-test")
+            return (200,value)
+        }
+        let received=try await send()
+        XCTAssertEqual(received,value)
+        MockProtocol.handler={_ in (401,value)}
+        do { _ = try await send(); XCTFail("401") } catch { XCTAssertEqual((error as? LearningHTTP)?.status,401) }
+        MockProtocol.handler={_ in (200,Data(repeating:65,count:65537))}
+        do { _ = try await send(); XCTFail("oversized") } catch {}
+    }
+
+    func testEvidenceBudgetAndNoAddedSubmissions() async throws {
+        let key=UUID(), query=learningQuery(key)
+        var item=LearningItem(id:UUID(),kind:"support",style_tags:query.style_tags,issue:query.issue,artist_tag:"artist:sample",
+                              delta:-0.15,support_groups:3,oppose_groups:1,strength:"verified")
+        func safe(_ row:LearningItem) -> [LearningItem] {
+            LearningRules.filter(LearningResult(store_id:key,memory_version:1,reason:"hit",items:[row]),query:query)
+        }
+        func hint(_ items:[LearningItem]) -> LearningHint? {
+            LearningHint(items:items,query:query,task:UUID(),version:1,generation:UUID(),continuing:false)
+        }
+        let active=try XCTUnwrap(hint(safe(item)))
+        XCTAssertLessThanOrEqual(active.estimate,200)
+        XCTAssertNil(hint([]))
+        item.delta=0.45
+        XCTAssertNil(safe(item).first?.delta)
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let api=APIClient(session:URLSession(configuration:config))
+        var settings=Settings()
+        settings.model="synthetic"
+        let messages:[[String:Any]]=[["role":"user","content":"test"]]
+        MockProtocol.requests=0
+        MockProtocol.handler={ _ in (200,Data(#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":15,"completion_tokens":3}}"#.utf8)) }
+        defer { MockProtocol.handler=nil }
+        for mode in [nil,active] as [LearningHint?] {
+            api.usage.reset()
+            _ = try await api.completion(messages:messages,tools:[],settings:settings,key:"fixture",learningHint:mode)
+            XCTAssertEqual(api.usage.totals,[1,0,0,mode?.estimate ?? 0])
+            XCTAssertTrue(api.usage.summary.contains("输入 15"))
+            XCTAssertEqual(messages.count,1)
+        }
+        XCTAssertEqual(MockProtocol.requests,2)
     }
 }

@@ -11,6 +11,8 @@ struct InferenceConnection: Codable, Equatable {
     var fingerprint = ""
     var origin = ""
     var automatic = false
+    var learning: LearningOptions?
+    var preferences: LearningOptions { learning ?? LearningOptions() }
     var preferVLM: Bool? = nil
     var compareTests: Bool? = nil
     var tuneWeights: Bool? = nil
@@ -66,6 +68,17 @@ struct ServerModel: Decodable, Identifiable {
 }
 
 struct InferenceHealth: Decodable {
+    // Treat a malformed optional capability as unavailable without breaking legacy health.
+    private struct OptionalCapability: Decodable {
+        let value: LearningCapability?
+        init(from decoder: Decoder) throws { value = try? LearningCapability(from: decoder) }
+    }
+    private let capability: OptionalCapability?
+    var learning: LearningCapability? { capability?.value }
+    enum CodingKeys: String, CodingKey {
+        case revision, models, notices, service, status, model, mirror, detail, api_version
+        case capability = "learning"
+    }
     let revision: String?
     let models: [ServerModel]?
     let notices: [String]?
@@ -131,11 +144,21 @@ enum InferenceClient {
         return result
     }
 
-    struct Comparison: Decodable {
-        let summary: String
+    struct Comparison: Codable {
+        struct Score: Codable { let tag: String; let reference, generated: Double }
+        struct Candidate: Codable { let tag: String; let score: Double? }
+        var summary: String
+        let artists: [Score]?
+        let generated_top3: [Candidate]?
+        let missing, added: [String]?
+        let visual_delta: [String:Double]?
     }
 
     static func compare(reference: UIImage, generated: UIImage, connection: InferenceConnection) async throws -> String {
+        try await compareDetails(reference:reference,generated:generated,connection:connection).summary
+    }
+
+    static func compareDetails(reference: UIImage, generated: UIImage, connection: InferenceConnection) async throws -> Comparison {
         let boundary = "WJ-" + UUID().uuidString
         var body = Data()
         for (name, image) in [("reference", reference), ("generated", generated)] {
@@ -149,13 +172,19 @@ enum InferenceClient {
         body.append(Data("--\(boundary)--\r\n".utf8))
         let data = try await request(connection, .load(connection), path:"api/compare", query:[], body:body,
                                      contentType:"multipart/form-data; boundary=" + boundary)
-        let result = try JSONDecoder().decode(Comparison.self, from:data)
+        var result = try JSONDecoder().decode(Comparison.self, from:data)
         guard !result.summary.isEmpty else { throw StudioError("服务器没有返回对比结果") }
-        return String(result.summary.prefix(2400))
+        result.summary = String(result.summary.prefix(2400))
+        return result
     }
 
-    private static func request(_ c: InferenceConnection, _ auth: InferenceSecrets, path: String,
-                                query: [URLQueryItem], body: Data?, contentType: String = "image/jpeg") async throws -> Data {
+    static func request(_ c: InferenceConnection, _ auth: InferenceSecrets, path: String,
+                                query: [URLQueryItem], body: Data?, contentType: String = "image/jpeg",
+                                protocols: [AnyClass]? = nil) async throws -> Data {
+        let learning = path.hasPrefix("api/learning/")
+        let limit = learning ? 65536 : 256 * 1024
+        if learning && (body?.count ?? 0) > limit { throw StudioError("学习数据过大") }
+        try Task.checkCancellation()
         guard !auth.token.isEmpty, [auth.token, auth.clientID, auth.clientSecret].allSatisfy({
             $0.utf8.allSatisfy { (32...126).contains($0) }
         }) else { throw StudioError("请先保存有效的服务口令") }
@@ -163,14 +192,14 @@ enum InferenceClient {
         guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw StudioError("连接地址无效") }
         parts.queryItems = query.isEmpty ? nil : query
         guard let url = parts.url else { throw StudioError("反推参数无效") }
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, cachePolicy:.reloadIgnoringLocalCacheData)
         req.httpMethod = body == nil ? "GET" : "POST"
         req.httpBody = body
         req.setValue("Bearer " + auth.token, forHTTPHeaderField:"Authorization")
         if body != nil { req.setValue(contentType,forHTTPHeaderField:"Content-Type") }
         let data: Data, status: Int
         if c.route == .ssh {
-            (status, data) = try await InferenceSSH.request(c, req)
+            (status, data) = try await InferenceSSH.request(c, req, limit:limit)
         } else {
             guard auth.clientID.isEmpty == auth.clientSecret.isEmpty else { throw StudioError("请同时填写两项 Access 设备凭据") }
             if !auth.clientID.isEmpty {
@@ -178,7 +207,8 @@ enum InferenceClient {
                 req.setValue(auth.clientSecret, forHTTPHeaderField:"CF-Access-Client-Secret")
             }
             let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 90
+            if let protocols { cfg.protocolClasses = protocols }
+            cfg.timeoutIntervalForRequest = learning ? 12 : 90
             cfg.httpShouldSetCookies = false
             let session = URLSession(configuration:cfg, delegate:NoInferenceRedirect(), delegateQueue:nil)
             defer { session.invalidateAndCancel() }
@@ -186,11 +216,13 @@ enum InferenceClient {
             guard let http = resp as? HTTPURLResponse else { throw StudioError("服务没有返回 HTTP 响应") }
             var bytes = Data()
             for try await byte in stream {
-                guard bytes.count < 256 * 1024 else { throw StudioError("服务返回数据过大") }
+                guard bytes.count < limit else { throw StudioError("服务返回数据过大") }
                 bytes.append(byte)
             }
             (status, data) = (http.statusCode, bytes)
         }
+        try Task.checkCancellation()
+        if status != 200 && (learning || path == "health") { throw LearningHTTP(status:status) }
         guard status == 200 else {
             let obj = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any]
             let message = (obj?["detail"] as? String).map { String($0.prefix(180)) } ?? "请检查服务地址和访问凭据"

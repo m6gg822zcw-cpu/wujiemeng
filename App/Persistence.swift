@@ -72,9 +72,17 @@ enum Disk {
 }
 
 @MainActor final class StudioStore: ObservableObject {
+    let learning = LearningStore()
     @Published var settings: Settings {
         didSet {
-            if oldValue.inference != settings.inference || oldValue.naiModel != settings.naiModel { inferenceReport = nil }
+            let changed = oldValue.naiModel != settings.naiModel || oldValue.model != settings.model ||
+                oldValue.inference?.credentialSlot != settings.inference?.credentialSlot
+            if changed || oldValue.inference != settings.inference {
+                inferenceReport = nil
+                referenceRevision = UUID()
+                if changed { currentRecipeID = nil; learning.reset() }
+                if ready { learning.configure(settings) }
+            }
             if let data = try? JSONEncoder().encode(settings) {
                 UserDefaults.standard.set(data, forKey: "studio.settings.v1")
             }
@@ -93,6 +101,7 @@ enum Disk {
     @Published var inferenceReport: InferenceResult?
     func replaceReference(_ image: UIImage?) {
         referenceRevision = UUID()
+        learning.reset()
         inferenceReport = nil
         if image != nil {
             currentRecipeID = nil
@@ -157,6 +166,7 @@ enum Disk {
                 }.value
             } catch { notice = "扩展库读取失败 · " + error.localizedDescription }
         }
+        await learning.restore(settings)
         ready = true
         restoring = false
         Diagnostics.shared.mark("工坊就绪")

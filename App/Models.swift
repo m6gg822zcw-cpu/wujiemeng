@@ -64,6 +64,7 @@ struct ArtistWeight: Codable, Identifiable {
     var id: UUID
     var weight: Double
     var source: String? = nil
+    var locked: Bool? = nil
 }
 
 struct Recipe: Codable, Identifiable {
@@ -77,6 +78,7 @@ struct Recipe: Codable, Identifiable {
     var parameters: GenerationParameters?
     var targetImageModel: String?
     var originalPage: String? = nil
+    var parentID: UUID? = nil
     var createdAt = Date()
 }
 
@@ -124,6 +126,11 @@ struct TestImage: Codable, Identifiable {
     var settings: Settings
     var review = ""
     var serverReview: String? = nil
+    var comparison: InferenceClient.Comparison?
+    var origin: LearningOrigin?
+    var snapshot: LearningShot?
+    var styleTags: [String]?
+    var learningIssue: String?
     var createdAt = Date()
 }
 
