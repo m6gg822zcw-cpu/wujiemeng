@@ -26,7 +26,7 @@ enum ModelCacheUse: String {
             case .searchPlan:
                 switch name {
                 case "open_url": guard let target = object["url"] as? String, !target.isEmpty else { return nil }
-                case "read_page", "find_artists": break
+                case "read_page", "find_artists", "search_nai_catalog": break
                 default: return nil
                 }
             case .opinion: return nil

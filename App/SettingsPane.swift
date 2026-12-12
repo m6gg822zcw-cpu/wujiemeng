@@ -45,6 +45,19 @@ struct SettingsPane: View {
                     if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
                 } header: { Text("主模型 · 检索与组装") }
 
+                Section("检索与学习") {
+                    NavigationLink { NAICatalogView(store:store) } label: {
+                        Label("NAI 本地资料库",systemImage:"books.vertical")
+                    }
+                    NavigationLink { VisualSettings(store:store,primaryKey:modelKey) } label: {
+                        Label("测图自动复盘",systemImage:"photo.on.rectangle.angled")
+                        Spacer()
+                        if let mode=store.settings.visualChoice {
+                            Text(mode.valid(store.settings) ? (mode.secondary ? "副 API" : "自评") : "已暂停")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Section("本地模型缓存") {
                     Toggle("复用已完成的模型分析", isOn: Binding(
                         get: { store.settings.useModelCache ?? true },

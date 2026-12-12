@@ -55,7 +55,8 @@ struct ReviewerSettings: View {
     }
 }
 
-private struct ReviewerEditor: View {
+struct ReviewerEditor: View {
+    let visualOnly: Bool
     @ObservedObject var store: StudioStore
     let primaryKey: String
     let original: ReviewProfile
@@ -67,7 +68,8 @@ private struct ReviewerEditor: View {
     @State private var loadedKey: String?
     @Environment(\.dismiss) private var dismiss
 
-    init(store: StudioStore, original: ReviewProfile, primaryKey: String) {
+    init(store: StudioStore, original: ReviewProfile, primaryKey: String, visualOnly: Bool = false) {
+        self.visualOnly=visualOnly
         self.primaryKey = primaryKey
         self.store = store
         self.original = original
@@ -104,10 +106,12 @@ private struct ReviewerEditor: View {
                     }
                     TextField("手动输入模型 ID", text: $draft.model)
                 }
-                Toggle("发送参考图", isOn: $draft.sendImage)
+                if visualOnly {
+                    Text("启用副 API 复盘后，会发送参考图和测图的缩略图。请使用可信的双图视觉模型。保存后返回上页点选副 API 生效。").font(.footnote).foregroundStyle(.secondary)
+                } else { Toggle("发送参考图", isOn: $draft.sendImage) }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
             }.textInputAutocapitalization(.never).autocorrectionDisabled()
-            .navigationTitle("协作模型")
+            .navigationTitle(visualOnly ? "复盘副 API" : "协作模型")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { save() }.disabled(loading) }
@@ -134,10 +138,15 @@ private struct ReviewerEditor: View {
             _ = try p.connection(primary: store.settings, primaryKey: primaryKey, override: key)
             p.credentialBase = p.base.isEmpty && !key.isEmpty ? store.settings.apiBase : nil
             try Keychain.write(p.account, value: key)
-            var profiles = store.settings.reviewers ?? []
-            if let i = profiles.firstIndex(where: { $0.id == p.id }) { profiles[i] = p }
-            else { profiles.append(p) }
-            store.settings.reviewers = profiles
+            if visualOnly {
+                p.sendImage=true
+                store.settings.visualAPI=p
+            } else {
+                var profiles = store.settings.reviewers ?? []
+                if let i = profiles.firstIndex(where: { $0.id == p.id }) { profiles[i] = p }
+                else { profiles.append(p) }
+                store.settings.reviewers = profiles
+            }
             if original.account != p.account { try? Keychain.write(original.account, value: "") }
             dismiss()
         } catch { self.error = error.localizedDescription }

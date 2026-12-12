@@ -1268,3 +1268,159 @@ final class LearningTests:XCTestCase {
         XCTAssertEqual(MockProtocol.requests,2)
     }
 }
+
+final class VisualCatalogTests:XCTestCase {
+    func testOfflineIndexAndVersionSeparation() throws {
+        let db=NAICatalog.shared
+        XCTAssertGreaterThan(db.counts["artist"] ?? 0,1000)
+        XCTAssertGreaterThan(db.counts["tag"] ?? 0,3000)
+        XCTAssertEqual(db.counts["recipe"],32)
+        let eyes = try XCTUnwrap(db.find("blue_eyes",model:Settings.full5,type:"tag").first)
+        XCTAssertEqual(eyes.tag,"blue eyes")
+        XCTAssertEqual(db.find("蓝眼",model:Settings.full5,type:"tag").first?.tag,"blue eyes")
+        XCTAssertEqual(eyes.hits("nai-diffusion-4-full"),0)
+        let item=NAIEntry("artist","artist:test",v45:12,v5:2)
+        XCTAssertEqual(item.hits(Settings.full5),2)
+        XCTAssertEqual(item.hits("nai-diffusion-4-5-full"),12)
+        XCTAssertEqual(db.find("a",model:Settings.full5,limit:200).count,60)
+        XCTAssertNotNil(Bundle.main.url(forResource:"CatalogNotices",withExtension:"txt"))
+    }
+    @MainActor func testLocalArtistRequiresCurrentLookup() async throws {
+        let store=StudioStore()
+        let engine=AgentEngine(store:store,browser:BrowserEngine())
+        let s=Settings()
+        let tag=try XCTUnwrap(NAICatalog.shared.find("a",model:s.naiModel,type:"artist").first?.tag)
+        do {
+            _ = try await engine.execute("save_artist",args:["source":"catalog","tag":tag],settings:s)
+            XCTFail("Unseen proof")
+        } catch {}
+        _ = try await engine.execute("search_nai_catalog",args:["query":tag],settings:s)
+        _ = try await engine.execute("save_artist",args:["source":"catalog","tag":tag],settings:s)
+        XCTAssertEqual(store.state.artists.first?.tag,tag)
+        _ = try await engine.execute("search_nai_catalog",args:["query":"blue eyes"],settings:s)
+        do {
+            _ = try await engine.execute("save_artist",args:["source":"catalog","tag":"blue eyes"],settings:s)
+            XCTFail("Non-artist admitted")
+        } catch {}
+    }
+
+    func testLessonIsBoundedAndScoped() throws {
+        var s=Settings()
+        XCTAssertNil(s.visualChoice)
+        s.model="vision"
+        s.visualChoice=VisualChoice(s,secondary:false)
+        let mode=try XCTUnwrap(s.visualChoice)
+        let key=try mode.resolve(s,read:{ $0 })
+        XCTAssertEqual(key.1,"model")
+        let lesson=VisualLesson(strengths:"颜色自然",weaknesses:"边缘发硬",next:"软化明暗交界",issue:"hard_edges")
+        XCTAssertEqual(try VisualLesson.parse(lesson.summary),lesson)
+        XCTAssertThrowsError(try VisualLesson.parse("{}"))
+        XCTAssertThrowsError(try VisualLesson.parse(lesson.summary.replacingOccurrences(of:"hard_edges",with:"invented")))
+        XCTAssertThrowsError(try VisualLesson.parse(lesson.summary.replacingOccurrences(of:"颜色自然",with:"https://invalid.example")))
+        let artist=UUID()
+        let recipe=Recipe(name:"test",artists:[ArtistWeight(id:artist,weight:1)],scene:"",style:"",negative:"",analysis:"")
+        var test=TestImage(file:"sample",recipe:recipe,prompt:"",negative:"",seed:14,settings:s)
+        test.styleTags=["soft_light","fine_line"]
+        test.visualLesson=lesson
+        let decoded=try JSONDecoder().decode(TestImage.self,from:JSONEncoder().encode(test))
+        func selected(_ baseline:Recipe?, _ tags:[String], _ skip:Bool=false) -> Int {
+            VisualLesson.relevant([decoded],settings:s,baseline:baseline,artists:[artist],styles:tags,skip:skip).count
+        }
+        XCTAssertEqual(selected(nil,["soft_light"]),0)
+        XCTAssertEqual(selected(nil,["soft_light","fine_line"]),1)
+        XCTAssertEqual(selected(recipe,[]),1)
+        XCTAssertEqual(selected(recipe,[],true),0)
+        s.naiModel="nai-diffusion-4-5-full"
+        XCTAssertEqual(selected(recipe,[]),0)
+        s.apiBase="https://changed.example/v1"
+        XCTAssertThrowsError(try mode.resolve(s,read:{_ in "fixture"}))
+    }
+
+    @MainActor func testSecondaryReviewAndTextOnlyTuningWithoutPrivateServer() async throws {
+        let store=StudioStore()
+        await store.restore()
+        let originalSettings=store.settings, originalSelection=store.currentRecipeID, originalRef=store.reference
+        let originalState=store.state
+        defer {
+            MockProtocol.handler=nil
+            store.settings=originalSettings
+            store.replaceReference(originalRef)
+            store.state=originalState
+            store.currentRecipeID=originalSelection
+            store.save()
+        }
+        var s=Settings()
+        s.model="text-only"
+        s.apiBase="https://primary.example/v1"
+        let profile=ReviewProfile(model:"vision",base:"https://visual.example/v1")
+        s.visualAPI=profile
+        s.visualChoice=VisualChoice(s,secondary:true)
+        XCTAssertTrue(s.reviewTextOnly)
+        XCTAssertThrowsError(try s.visualChoice?.resolve(s,read:{ $0=="model" ? "primary" : "" }))
+        store.settings=s
+        store.replaceReference(UIGraphicsImageRenderer(size:CGSize(width:20,height:30)).image { _ in })
+        let artist=try store.addArtist(tag:"review-test",source:"https://example.org",evidence:"review-test",note:"")
+        let recipe=Recipe(name:"review",artists:[ArtistWeight(id:artist.id,weight:1.0)],scene:"sky",style:"watercolor",negative:"",analysis:"")
+        try store.addRecipe(recipe)
+        let archive=try Data(contentsOf:XCTUnwrap(Bundle(for:Self.self).url(forResource:"deflated",withExtension:"zip")))
+        let lesson=VisualLesson(strengths:"通透",weaknesses:"偏暗",next:"减轻阴影",issue:"heavy_light")
+        let conf=URLSessionConfiguration.ephemeral
+        conf.protocolClasses=[MockProtocol.self]
+        let engine=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:conf)),
+                               readKey:{ $0==profile.account ? "visual" : "main" })
+        var paths=[String]()
+        MockProtocol.handler={ request in
+            let host=try XCTUnwrap(request.url?.host)
+            paths.append(host)
+            if host=="image.novelai.net" { return (200,archive) }
+            var data=request.httpBody
+            if data==nil, let stream=request.httpBodyStream {
+                stream.open(); defer { stream.close() }
+                var bytes=[UInt8](repeating:0,count:8192), result=Data()
+                while true { let n=stream.read(&bytes,maxLength:bytes.count); if n<=0 {break}; result.append(contentsOf:bytes.prefix(n)) }
+                data=result
+            }
+            let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(data)) as? [String:Any])
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            if host=="visual.example" {
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Authorization"),"Bearer visual")
+                let parts=try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
+                XCTAssertEqual(parts.filter { $0["type"] as? String=="image_url" }.count,2)
+                XCTAssertNil(body["tools"])
+                return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":lesson.summary]]]]))
+            }
+            XCTAssertEqual(host,"primary.example")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Authorization"),"Bearer main")
+            let input=try XCTUnwrap(messages.last?["content"] as? String)
+            XCTAssertTrue(input.contains("通透") && input.contains("偏暗") && input.contains("减轻阴影"))
+            XCTAssertFalse(input.contains("image_url"))
+            let args=try JSONSerialization.data(withJSONObject:["weights":[1.1],"note":"调低明暗反差"] as [String:Any])
+            let call=["name":"adjust_weights","arguments":String(decoding:args,as:UTF8.self)]
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["tool_calls":[["function":call]]]]]]))
+        }
+        engine.manualTest()
+        for _ in 0..<160 where engine.running { try await Task.sleep(nanoseconds:50_000_000) }
+        XCTAssertFalse(engine.running)
+        XCTAssertEqual(paths,["image.novelai.net","visual.example","primary.example"])
+        let test=try XCTUnwrap(store.state.images.first)
+        XCTAssertEqual(test.visualLesson,lesson)
+        XCTAssertNil(test.origin)
+        XCTAssertEqual(store.recipe?.parentID,recipe.id)
+        XCTAssertEqual(store.recipe?.artists.first?.weight,1.1)
+        XCTAssertEqual(test.recipe.artists.first?.weight,1)
+        try store.deleteImage(test.id)
+        paths=[]
+        MockProtocol.handler={ req in
+            paths.append(req.url?.host ?? "")
+            if req.url?.host=="image.novelai.net" { return (200,archive) }
+            return (503,Data())
+        }
+        engine.manualTest()
+        for _ in 0..<160 where engine.running { try await Task.sleep(nanoseconds:50_000_000) }
+        XCTAssertEqual(paths,["image.novelai.net","visual.example"])
+        let preserved=try XCTUnwrap(store.state.images.first)
+        XCTAssertNil(preserved.visualLesson)
+        XCTAssertTrue(preserved.visualStatus?.contains("测图已保存")==true)
+        try store.deleteImage(preserved.id)
+    }
+}

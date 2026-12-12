@@ -7,6 +7,7 @@ if ! command -v xcodebuild >/dev/null; then
   exit 1
 fi
 mkdir -p build
+if [[ ! -s App/NAICatalog.tsv ]]; then python3 scripts/build_nai_catalog.py; fi
 xcodebuild archive \
   -project WujieAtelier.xcodeproj \
   -scheme WujieAtelier \

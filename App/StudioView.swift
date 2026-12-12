@@ -816,6 +816,7 @@ struct GalleryPane: View {
                             Text("服务器对比").font(.caption.bold()).foregroundStyle(.secondary)
                             Text(report).font(.subheadline).textSelection(.enabled)
                         }
+                        LessonDetail(store:store,id:test.id)
                         if !test.review.isEmpty { Text(test.review).font(.subheadline) }
                         GalleryLearning(store:store,learning:store.learning,agent:agent,test:test) { selected=nil }
                         Text("正面").font(.headline)

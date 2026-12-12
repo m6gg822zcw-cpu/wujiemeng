@@ -182,9 +182,18 @@ struct LearningCenter:View {
                     Spacer()
                     Button("设置",systemImage:"gearshape") { settings=true }.disabled(store.busy)
                 }
+                DisclosureGroup("自动复盘 · 本机 \(store.state.images.filter { $0.visualLesson != nil }.count) 条") {
+                    Text("在「连接与参数 → 测图自动复盘」选择识图模型。图库里可查看和删除单条总结。复盘不会增加人工票数。").font(.footnote).foregroundStyle(.secondary)
+                    ForEach(store.state.images.filter { $0.visualLesson != nil }.prefix(10)) { entry in
+                        DisclosureGroup(entry.recipe.name+" · "+entry.settings.naiLabel) {
+                            LessonDetail(store:store,id:entry.id)
+                        }
+                    }
+                }
+                Text("人工评价").font(.headline)
                 Text(store.settings.naiLabel+" · "+(learning.enabled ? (learning.mode=="taste" ? "个人审美":"忠于原图"):"学习已关闭"))
                     .font(.headline).foregroundStyle(Theme.cyan)
-                Text(learning.enabled ? learning.status : "只有你明确保存的实测评价才会用于学习。可在私有反推服务器设置中开启。").font(.subheadline)
+                Text(learning.enabled ? learning.status : "服务器只学习你明确保存的实测评价。可在私有反推服务器设置中开启。").font(.subheadline)
                 HStack {
                     metric("本机有效",learning.active.count)
                     metric("服务端经验",learning.stats?.verified_count)

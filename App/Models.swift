@@ -26,6 +26,8 @@ struct Settings: Codable, Equatable {
     var inference: InferenceConnection?
     var useModelCache: Bool?
     var parallelAnalysis: Bool?
+    var visualAPI: ReviewProfile?
+    var visualChoice: VisualChoice?
     var automaticParameters: Bool?
     var naiModel = Settings.full5
     var codexURL = Settings.atlas
@@ -126,6 +128,8 @@ struct TestImage: Codable, Identifiable {
     var settings: Settings
     var review = ""
     var serverReview: String? = nil
+    var visualLesson: VisualLesson?
+    var visualStatus: String?
     var comparison: InferenceClient.Comparison?
     var origin: LearningOrigin?
     var snapshot: LearningShot?

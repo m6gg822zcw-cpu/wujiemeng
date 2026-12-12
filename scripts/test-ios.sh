@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
+if [[ ! -s App/NAICatalog.tsv ]]; then python3 scripts/build_nai_catalog.py; fi
 # Prefer the runtime shipped with this Xcode. A runner may also have newer Xcodes installed.
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
 destination=$(python3 - "$sdk" <<'PY'

@@ -24,6 +24,7 @@ jobs:
       - name: Check project
         run: |
           xcodebuild -version
+          python3 scripts/build_nai_catalog.py
           python3 scripts/verify_project.py
       - name: Cache Swift package downloads
         uses: actions/cache@v4
