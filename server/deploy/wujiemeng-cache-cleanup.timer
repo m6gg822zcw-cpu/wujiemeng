@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Wujiemeng score cleanup at 04:00 China time
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 Asia/Shanghai
+Persistent=true
+AccuracySec=1min
+Unit=wujiemeng-cache-cleanup.service
+
+[Install]
+WantedBy=timers.target

@@ -21,7 +21,7 @@ jobs:
         run: |
           cd server
           sudo /opt/wujiemeng-inference/venv/bin/pip -q install httpx
-          /opt/wujiemeng-inference/venv/bin/python -m unittest test_service
+          /opt/wujiemeng-inference/venv/bin/python -m unittest test_service test_cleanup
       - name: Pair temporary device and run real inference through restricted SSH
         shell: bash
         run: |
@@ -38,6 +38,23 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18765/health)" = 401
           sudo bash "$GITHUB_WORKSPACE/server/deploy/pair-device.sh" remove < device.pub
           if ssh -o BatchMode=yes -o UserKnownHostsFile="$PWD/known_hosts" -i device -W 127.0.0.1:8765 wujie-tunnel@127.0.0.1 </dev/null; then exit 1; fi
+      - name: Exercise daily score cleanup without restarting inference
+        run: |
+          previous=$(systemctl show wujiemeng-inference.service -p MainPID --value)
+          sudo -u wujie-infer python3 - <<'PY'
+          import sqlite3
+          with sqlite3.connect('/var/lib/wujiemeng-inference/scores.sqlite3') as db:
+              db.execute("INSERT INTO scores VALUES ('ci-stale',X'01',1)")
+              db.execute("INSERT INTO scores VALUES ('ci-fresh',X'01',strftime('%s','now'))")
+          PY
+          sudo bash server/deploy/install-cache-cleanup.sh
+          sudo systemctl is-enabled wujiemeng-cache-cleanup.timer
+          test "$previous" = "$(systemctl show wujiemeng-inference.service -p MainPID --value)"
+          sudo -u wujie-infer python3 - <<'PY'
+          import sqlite3
+          with sqlite3.connect('/var/lib/wujiemeng-inference/scores.sqlite3') as db:
+              assert db.execute("SELECT key FROM scores WHERE key LIKE 'ci-%'").fetchall() == [('ci-fresh',)]
+          PY
       - name: Check the mobile web interface in Chrome
         run: |
           sudo /opt/wujiemeng-inference/venv/bin/pip -q install playwright

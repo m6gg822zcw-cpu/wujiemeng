@@ -1,0 +1,18 @@
+[Unit]
+Description=Expire unused Wujiemeng inference scores
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=wujie-infer
+Group=wujie-infer
+ExecStart=/usr/bin/python3 -I -B /opt/wujiemeng-inference/server/clean-scores.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wujiemeng-inference
+InaccessiblePaths=-/var/lib/wujiemeng-inference/models -/etc/wujiemeng-inference.env
+PrivateNetwork=true
+UMask=0077
+TimeoutStartSec=45s

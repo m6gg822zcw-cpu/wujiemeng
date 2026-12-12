@@ -42,6 +42,12 @@ cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/switch-model.sh 
 - `POST /api/compare` 使用原来的 Bearer 认证与通道，multipart 字段为 `reference` 和 `generated`。单张最多 8 MB、2,000 万像素。HTTPS 反代须允许整个表单大小（建议 17 MB）。服务不持久化原图和测图，分数缓存按模型和输入哈希分开。
 - 新版保留原有 127.0.0.1:8765 监听和 SSH 配对。切换会短暂重启服务。若主机不支持本地 TIPO 的预编译依赖，选择仅视觉模型的命令仍可使用主模型精修与测图对比。
 
+## 定期清理反推缓存
+
+在已部署的仓库根目录执行 `sudo bash server/deploy/install-cache-cleanup.sh`。安装时先清理一次，此后每天北京时间 04:00 执行，关机错过的任务会在下次开机后补跑。使用 `systemctl list-timers wujiemeng-cache-cleanup.timer` 查看下次时间，使用 `sudo journalctl -u wujiemeng-cache-cleanup.service -n 10` 查看删除数与保留数。
+
+清理任务以 wujie-infer 身份从标准路径 scores.sqlite3 中删除上次使用超过 48 小时的分数记录。保留 128 条的写入上限，SQLite 可复用释放的页，数据库文件大小可能不变。模型、标签表、配方和凭据不受影响。TIPO 内存缓存最多 32 项，由进程自动淘汰。任务无须重启反推服务。需要停用时执行 `sudo systemctl disable --now wujiemeng-cache-cleanup.timer`。
+
 ## 旧版组合 · WD14 V2 和画师识别
 
 在标准安装的服务器运行以下命令。使用现有的 SSH 配对与服务口令，iOS 1.8.0 可直接使用。
