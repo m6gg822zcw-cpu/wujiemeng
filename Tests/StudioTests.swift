@@ -1093,6 +1093,9 @@ final class PrivateInferenceTests: XCTestCase {
         _ = try await service.send(changed)
         let afterRevoke=try await service.stats(Settings.full5)
         XCTAssertEqual(afterRevoke.active_events,2)
+        let single=singleFixture(key)
+        let savedSingle=try await service.send(single)
+        XCTAssertEqual(savedSingle.eligibility,"case")
         let cancelled=Task { try await service.stats(Settings.full5) }
         cancelled.cancel()
         do { _ = try await cancelled.value; XCTFail("ignored cancellation") } catch {}
@@ -1113,6 +1116,16 @@ private func learningFixture(_ key:UUID,_ i:Int) -> LearningRow {
     return LearningRow(service:"synthetic",feedback:entry)
 }
 
+private func singleFixture(_ key:UUID) -> LearningRow {
+    let seed=learningFixture(key,5).feedback
+    var shot=seed.a
+    shot.controls_hash=nil
+    let single=LearningFeedback(store_id:key,event_id:seed.event_id,task_id:seed.task_id,revision:1,
+        reference_group:seed.reference_group,target_nai_model:Settings.full5,group_size:1,style_tags:seed.style_tags,
+        issue:"none",match_vote:"skip",taste_vote:"skip",single_rating:"close",is_evaluation:false,a:shot,b:nil)
+    return LearningRow(service:"synthetic",feedback:single)
+}
+
 private func learningQuery(_ key:UUID,mode:String="match") -> LearningQuery {
     LearningQuery(store_id:key,target_nai_model:Settings.full5,reference_group:String(repeating:"f",count:64),
                   group_size:1,stage:"tune",mode:mode,style_tags:["painterly","soft_light"],issue:"hard_edges",
@@ -1120,6 +1133,14 @@ private func learningQuery(_ key:UUID,mode:String="match") -> LearningQuery {
 }
 
 final class LearningTests:XCTestCase {
+    func testExplicitNullsForSingleAndUncontrolledTests() throws {
+        let data=try JSONEncoder().encode(singleFixture(UUID()).feedback)
+        let body=try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any])
+        XCTAssertTrue(body["b"] is NSNull)
+        let shot=try XCTUnwrap(body["a"] as? [String:Any])
+        XCTAssertTrue(shot["controls_hash"] is NSNull)
+    }
+
     func testJournalRestoresBindingAndPrioritizesWithdrawal() throws {
         let key=UUID()
         var journal=LearningJournal()

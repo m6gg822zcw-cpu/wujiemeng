@@ -85,13 +85,23 @@ struct LearningShot: Codable, Equatable {
               (try? PromptBuilder.build(recipe, library:library)) == test.prompt,
               test.prompt.hasPrefix(prefix + ", "), !recipe.scene.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return result }
         let rest = String(test.prompt.dropFirst(prefix.count+2))
-        guard rest.range(of:#"(?i)artist\s*:|::|[{}]"#,options:.regularExpression) == nil,
+        guard rest.range(of:#"(?i)artist\s*:|::|[{}]|\([^)]*:\s*[+-]?[\d.]+\)"#,options:.regularExpression) == nil,
               let controls = try? NAIRequest.payload(prompt:rest,negative:test.negative,settings:test.settings),
               let bytes = try? JSONSerialization.data(withJSONObject:controls,options:[.sortedKeys]) else { return result }
         result.controls_hash = ModelCache.digest(bytes)
         return result
     }
 
+    // learning-v1 distinguishes explicit null from a missing field.
+    func encode(to encoder:Encoder) throws {
+        var c=encoder.container(keyedBy:CodingKeys.self)
+        try c.encode(test_id,forKey:.test_id)
+        try c.encode(recipe_id,forKey:.recipe_id)
+        try c.encode(reference_group,forKey:.reference_group)
+        try c.encode(target_nai_model,forKey:.target_nai_model)
+        try c.encode(controls_hash,forKey:.controls_hash)
+        try c.encode(artists,forKey:.artists)
+    }
     func comparable(_ other: Self) -> Bool {
         guard test_id != other.test_id, target_nai_model == other.target_nai_model,
               reference_group == other.reference_group, controls_hash != nil, controls_hash == other.controls_hash,
@@ -113,7 +123,24 @@ struct LearningFeedback: Codable, Equatable {
     var evaluated: Bool {
         !is_evaluation && (b == nil ? single_rating != "skip" : match_vote != "skip" || taste_vote != "skip")
     }
-    func contains(_ id: UUID) -> Bool { a.test_id == id || b?.test_id == id }
+    func encode(to encoder:Encoder) throws {
+        var c=encoder.container(keyedBy:CodingKeys.self)
+        try c.encode(store_id,forKey:.store_id)
+        try c.encode(event_id,forKey:.event_id)
+        try c.encode(task_id,forKey:.task_id)
+        try c.encode(revision,forKey:.revision)
+        try c.encode(reference_group,forKey:.reference_group)
+        try c.encode(target_nai_model,forKey:.target_nai_model)
+        try c.encode(group_size,forKey:.group_size)
+        try c.encode(style_tags,forKey:.style_tags)
+        try c.encode(issue,forKey:.issue)
+        try c.encode(match_vote,forKey:.match_vote)
+        try c.encode(taste_vote,forKey:.taste_vote)
+        try c.encode(single_rating,forKey:.single_rating)
+        try c.encode(is_evaluation,forKey:.is_evaluation)
+        try c.encode(a,forKey:.a)
+        try c.encode(b,forKey:.b)
+    }
 }
 
 struct LearningRevoke: Codable {

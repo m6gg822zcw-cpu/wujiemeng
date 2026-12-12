@@ -349,6 +349,11 @@ import Combine
                     } else { store.log("工具", Self.label(name) + " · 成功") }
                 } catch is CancellationError { throw CancellationError() }
                 catch {
+                    if name == "assemble_recipe" && (tuningBase != nil || lockedBase?.artists.contains(where:{$0.locked==true}) == true) {
+                        store.log("保留原配方",error.localizedDescription)
+                        stage="未采用不合规调整，已保留原配方"
+                        return
+                    }
                     var issue: [String:Any] = ["error": error.localizedDescription]
                     if name == "open_source" { issue["otherSourceIDs"] = remainingSources(s) }
                     messages.append(["role": "tool", "tool_call_id": id, "content":encodeString(issue)])
@@ -793,8 +798,12 @@ import Combine
     private func tune(_ test: TestImage, original: UIImage, generated: UIImage, settings: Settings, hint:LearningHint?) async throws -> Recipe? {
         let details = "目标生图模型 " + settings.naiModel + "\n实际提示词 " + test.prompt +
             "\n服务器对比 " + (test.serverReview ?? "")
+        let fixed = test.recipe.artists.enumerated().compactMap { pair in
+            pair.element.locked == true ? String(pair.offset+1) : nil
+        }
+        let locks = fixed.isEmpty ? "" : "\n禁止更改的画师位置（从 1 开始） " + fixed.joined(separator:",")
         let parts: [[String:Any]] = [
-            ["type":"text", "text":details],
+            ["type":"text", "text":details+locks],
             ["type":"image_url", "image_url":["url":try original.modelDataURL(maxSide:1024)]],
             ["type":"image_url", "image_url":["url":try generated.modelDataURL(maxSide:1024)]]
         ]
@@ -818,6 +827,15 @@ import Combine
         var proposed=test.recipe.artists
         for index in proposed.indices { proposed[index].weight=a.weights[index] }
         try Self.verifyStep(test.recipe,artists:proposed)
+        if let suggested=current?.direction, let delta=suggested.delta, let shot=test.snapshot {
+            for (index,old) in test.recipe.artists.enumerated() {
+                let actual=proposed[index].weight-old.weight
+                if abs(actual)<0.005 { continue }
+                guard shot.artists.indices.contains(index), shot.artists[index].tag==suggested.artist_tag, actual*delta>0 else {
+                    throw StudioError("变化与已验证方向不一致")
+                }
+            }
+        }
         return try Self.adjusted(test.recipe, weights:a.weights, note:a.note)
     }
 

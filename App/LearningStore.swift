@@ -52,7 +52,7 @@ import SwiftUI
             }.value
             journal = pair.0
             readable = true
-            configure(settings)
+            configure(settings,restoring:true)
             if let previous = pair.1, enabled {
                 origin = previous
                 task = previous.task
@@ -63,7 +63,7 @@ import SwiftUI
             syncNote = status
         }
     }
-    func configure(_ settings:Settings) {
+    func configure(_ settings:Settings,restoring:Bool = false) {
         let previous = cfg
         let switched = previous?.credentialSlot != settings.inference?.credentialSlot || model != settings.naiModel
         pause()
@@ -72,7 +72,7 @@ import SwiftUI
         capability = nil
         mode = cfg?.preferences.mode ?? "match"
         stats = nil
-        if switched || !enabled { reset() } else { invalidate() }
+        if (switched || !enabled) && !restoring { reset() } else { invalidate() }
         if enabled {
             status = "正在检查私有学习库"
             refresh()
@@ -107,7 +107,7 @@ import SwiftUI
         guard enabled, readable, !images.isEmpty else { return }
         let before = task
         var current: LearningOrigin
-        if let old = origin, old.model == settings.naiModel && (images.count == 1 || !fresh) {
+        if let old = origin, old.model == settings.naiModel && (!fresh || (images.count == 1 && old.files.count == 1)) {
             current = old
         } else {
             do { current = try await LearningOrigin.capture(images,model:settings.naiModel,task:before) }
@@ -115,7 +115,7 @@ import SwiftUI
         }
         try Task.checkCancellation()
         guard before == task, cfg == settings.inference, model == settings.naiModel else { throw CancellationError() }
-        if fresh { task = UUID(); invalidate() }
+        if fresh || (origin?.optedOut == true && !skip) { task = UUID(); invalidate() }
         current.task = task
         current.parent = parent
         current.optedOut = skip

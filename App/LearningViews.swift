@@ -324,8 +324,9 @@ struct GalleryLearning: View {
         }.buttonStyle(.bordered).disabled(store.busy)
         .sheet(isPresented:$editing) {
             let pair=([test]+candidates.filter{$0.id==choice}).sorted{$0.createdAt<$1.createdAt}
-            let prior=learning.active.first { $0.feedback.a.test_id==pair.first?.id && $0.feedback.b?.test_id==choice.map{_ in pair.last!.id} }
-            FeedbackEditor(store:store,learning:learning,prior:prior,first:pair.first,second:pair.count>1 ? pair.last:nil)
+            let second:TestImage? = pair.count>1 ? pair.last:nil
+            let prior=learning.active.first { $0.feedback.a.test_id==pair.first?.id && $0.feedback.b?.test_id==second?.id }
+            FeedbackEditor(store:store,learning:learning,prior:prior,first:pair.first,second:second)
         }
         .sheet(isPresented:$retest) {
             RetestView(test:test,library:store.state.artists) { index,weight in
