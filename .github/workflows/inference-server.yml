@@ -21,7 +21,9 @@ jobs:
         run: |
           cd server
           sudo /opt/wujiemeng-inference/venv/bin/pip -q install httpx
-          /opt/wujiemeng-inference/venv/bin/python -m unittest test_service test_cleanup
+          export WUJIE_STATE="$(mktemp -d)"
+          /opt/wujiemeng-inference/venv/bin/python -m unittest test_service test_cleanup test_learning
+          /opt/wujiemeng-inference/venv/bin/python benchmark_learning.py
       - name: Pair temporary device and run real inference through restricted SSH
         shell: bash
         run: |
@@ -38,6 +40,25 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18765/health)" = 401
           sudo bash "$GITHUB_WORKSPACE/server/deploy/pair-device.sh" remove < device.pub
           if ssh -o BatchMode=yes -o UserKnownHostsFile="$PWD/known_hosts" -i device -W 127.0.0.1:8765 wujie-tunnel@127.0.0.1 </dev/null; then exit 1; fi
+      - name: Check out the published 1.9.0 baseline for upgrade testing
+        uses: actions/checkout@v4
+        with:
+          ref: 65c82ae0290015345cd37881f3dc1e87199f219e
+          path: baseline-190
+          persist-credentials: false
+      - name: Verify incremental update and rollback on the disposable host
+        run: |
+          set -euo pipefail
+          sudo bash server/deploy/upgrade-learning.sh check
+          sudo install -m 644 baseline-190/server/app.py /opt/wujiemeng-inference/server/
+          sudo rm /opt/wujiemeng-inference/server/{learning,learning_api}.py
+          sudo systemctl restart wujiemeng-inference.service
+          export WUJIE_TOKEN="$(sudo sed -n 's/^WUJIE_TOKEN=//p' /etc/wujiemeng-inference.env)"
+          python3 server/deploy/check-live.py App/Assets.xcassets/PainterCover.imageset/cover.jpg
+          sudo bash server/deploy/upgrade-learning.sh apply
+          id=$(sudo ls /var/backups/wujiemeng-learning | tail -1)
+          sudo bash server/deploy/upgrade-learning.sh rollback "$id"
+          sudo bash server/deploy/upgrade-learning.sh apply
       - name: Exercise daily score cleanup without restarting inference
         run: |
           previous=$(systemctl show wujiemeng-inference.service -p MainPID --value)
@@ -47,7 +68,7 @@ jobs:
               db.execute("INSERT INTO scores VALUES ('ci-stale',X'01',1)")
               db.execute("INSERT INTO scores VALUES ('ci-fresh',X'01',strftime('%s','now'))")
           PY
-          sudo bash server/deploy/install-cache-cleanup.sh
+          sudo bash server/deploy/install-cache-cleanup.sh --run-now
           sudo systemctl is-enabled wujiemeng-cache-cleanup.timer
           test "$previous" = "$(systemctl show wujiemeng-inference.service -p MainPID --value)"
           sudo -u wujie-infer python3 - <<'PY'
@@ -70,7 +91,7 @@ jobs:
           set -eu
           root=$(mktemp -d)
           mkdir -p "$root/server/deploy" "$root/App/Assets.xcassets/PainterCover.imageset"
-          cp server/{app,tagger,composer}.py "$root/server/"
+          cp server/{app,tagger,composer,learning,learning_api}.py "$root/server/"
           cp server/deploy/{switch-model.sh,check-live.py} "$root/server/deploy/"
           echo 'invalid test image' > "$root/App/Assets.xcassets/PainterCover.imageset/cover.jpg"
           if sudo bash "$root/server/deploy/switch-model.sh" wd14-v2 >"$root/check.log" 2>&1; then exit 1; fi

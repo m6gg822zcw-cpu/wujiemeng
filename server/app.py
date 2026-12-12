@@ -1,6 +1,8 @@
 import asyncio
 from typing import Literal
 import composer
+import learning_api
+import tagger
 from tagger import PAIRED
 import hmac
 import json
@@ -43,9 +45,12 @@ async def lifespan(app):
             print(f"Model startup: {type(exc).__name__} at {Path(frame.filename).name}:{frame.lineno}", flush=True)
             app.state.error = "模型加载失败：" + type(exc).__name__ + "。检查镜像与模型缓存后重启服务。"
     startup = asyncio.create_task(load())
+    app.state.learning = learning_api.Service()
+    await app.state.learning.start(tagger.STATE)
     try:
         yield
     finally:
+        app.state.learning.pool.shutdown(wait=True)
         await startup
         pool.shutdown(wait=True)
 
@@ -82,6 +87,9 @@ def authorize(request):
         raise HTTPException(401, "连接口令无效")
 
 
+learning_api.register(app, authorize)
+
+
 @app.get("/")
 def index():
     return FileResponse(HERE / "static" / "index.html", headers={"Cache-Control": "no-store"})
@@ -93,6 +101,7 @@ async def health(request: Request, inventory: bool = False):
     state = "error" if app.state.error else "ready" if app.state.model else "loading"
     response = dict(service="wujiemeng", api_version=1, status=state, model=REPO, revision=REV,
                     mirror=MIRROR, detail=app.state.error)
+    response["learning"] = await app.state.learning.health()
     if inventory:
         response["models"], response["notices"] = await asyncio.to_thread(list_models, app.state.model, state)
     return JSONResponse(response, headers={"Cache-Control": "no-store"})

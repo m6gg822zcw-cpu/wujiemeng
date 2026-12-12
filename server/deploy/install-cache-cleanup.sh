@@ -11,7 +11,7 @@ name=wujiemeng-cache-cleanup
 install -m 644 "$dir/clean-scores.py" "$base/"
 install -m 644 "$dir/$name.service" "$dir/$name.timer" /etc/systemd/system/
 systemctl daemon-reload
-systemctl start "$name.service"
+if [[ ${1:-} == --run-now ]]; then systemctl start "$name.service"; fi
 systemctl enable --now "$name.timer"
 systemctl is-active "$name.timer"
 journalctl --no-pager -u "$name.service" -n 6

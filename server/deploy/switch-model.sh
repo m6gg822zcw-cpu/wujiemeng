@@ -30,6 +30,9 @@ finish() {
         else
             rm -f "$root/server/composer.py"
         fi
+        for file in learning.py learning_api.py; do
+            if [[ -f "$backup/$file" ]]; then cp -p "$backup/$file" "$root/server/"; else rm -f "$root/server/$file"; fi
+        done
         cp -p "$backup/config" "$conf"
         systemctl restart "$unit"
     fi
@@ -39,7 +42,7 @@ finish() {
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 chmod 755 "$stage"
-install -m 644 "$src/"{app.py,tagger.py,composer.py} "$stage/"
+install -m 644 "$src/"{app.py,tagger.py,composer.py,learning.py,learning_api.py} "$stage/"
 install -m 644 "$src/deploy/check-live.py" "$stage/check-live.py"
 install -m 644 "$image" "$stage/check.jpg"
 echo "预下载并校验权重，现有服务继续运行。"
@@ -60,12 +63,15 @@ fi
 run_stage -m tagger
 if [[ -f "$root/server/composer.py" ]]; then cp -p "$root/server/composer.py" "$backup/"; fi
 cp -p "$root/server/"{app.py,tagger.py} "$backup/"
+for file in learning.py learning_api.py; do
+    if [[ -f "$root/server/$file" ]]; then cp -p "$root/server/$file" "$backup/"; fi
+done
 cp -p "$conf" "$backup/config"
 sed '/^[[:space:]]*WUJIE_MODEL[[:space:]]*=/d' "$conf" > "$backup/new"
 printf '\nWUJIE_MODEL=%s\n' "$profile" >> "$backup/new"
 chmod 600 "$backup/new"
 changed=1
-install -m 644 "$stage/"{app.py,tagger.py,composer.py} "$root/server/"
+install -m 644 "$stage/"{app.py,tagger.py,composer.py,learning.py,learning_api.py} "$root/server/"
 mv "$backup/new" "$conf"
 systemctl restart "$unit"
 run_stage check-live.py check.jpg
