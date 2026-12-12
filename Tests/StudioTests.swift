@@ -54,8 +54,35 @@ final class StudioTests: XCTestCase {
             let data = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: name, withExtension: "zip")))
             let extracted = try ZipImage.extract(data)
             XCTAssertNotNil(UIImage(data: extracted))
+            XCTAssertEqual(try ZipImage.extract(data + Data("\r\n".utf8)), extracted)
+            XCTAssertEqual(try ZipImage.extract(Data(data.base64EncodedString().utf8)), extracted)
         }
     }
+    func testGenerationGatewayResponses() throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).pngData { _ in }
+        let encoded = image.base64EncodedString()
+        let payloads: [Any] = [
+            ["data": [["b64_json": encoded]]],
+            ["images": ["data:image/png;base64," + encoded]],
+            ["result": ["image": encoded]]
+        ]
+        XCTAssertEqual(try ZipImage.extract(image), image)
+        for payload in payloads {
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            XCTAssertEqual(try ZipImage.extract(body), image)
+        }
+    }
+
+    func testUnexpectedImageResponsesAreRedacted() {
+        for input in ["<html>secret</html>", #"{"error":{"message":"secret","code":401}}"#,
+                      #"{"data":[{"url":"https://example.org/secret"}]}"#, "secret"] {
+            XCTAssertThrowsError(try ZipImage.extract(Data(input.utf8))) { error in
+                XCTAssertFalse(error.localizedDescription.contains("secret"))
+                XCTAssertFalse(error.localizedDescription.contains("未找到 ZIP 目录"))
+            }
+        }
+    }
+
     func testCorruptedZIPFails() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "corrupt", withExtension: "zip"))
         XCTAssertThrowsError(try ZipImage.extract(Data(contentsOf: url)))
