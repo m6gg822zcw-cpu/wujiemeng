@@ -5,7 +5,7 @@ on:
       runner:
         description: macOS 构建机
         type: choice
-        default: macos-15-intel
+        default: macos-15
         options: [macos-15-intel, macos-26, macos-15]
   push:
     branches: [main]
@@ -13,11 +13,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ios-ipa-${{ github.ref }}-${{ github.event_name }}-${{ inputs.runner || 'macos-15-intel' }}
+  group: ios-ipa-${{ github.ref }}-${{ github.event_name }}-${{ inputs.runner || 'macos-15' }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
