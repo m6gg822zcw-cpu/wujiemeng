@@ -42,6 +42,8 @@ def top_artists(model, scores):
     ranked = []
     seen = set()
     for index in np.argsort(-scores, kind="stable"):
+        if model.labels[index][1] != 1:
+            continue
         name = clean(model.labels[index][0].strip("'").removeprefix("artist:"))
         if not name or len(name) > 110 or re.search(r"[,{}<>]|::", name) or name.casefold() in seen:
             continue

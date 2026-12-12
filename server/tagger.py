@@ -113,11 +113,19 @@ def camie_labels(path):
 
 
 def kaloscope_labels(path):
+    # The exported head and CSV must agree. Never shift indexes for a blank/unknown entry.
+    rows = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        rows = {int(row["class_id"]): row["class_name"].strip().strip("'") for row in csv.DictReader(stream)}
-    if len(rows) != 39260 or any(not rows.get(i) for i in range(39260)):
-        raise ValueError("Kaloscope 2.0 画师类别不完整")
-    return [(rows[i], 1) for i in range(len(rows))]
+        for row in csv.DictReader(stream):
+            index = int(row["class_id"])
+            if index in rows:
+                raise ValueError("Kaloscope 画师编号重复")
+            name = row["class_name"].strip().strip("'")
+            valid = name.casefold() not in {"", "unknown", "other", "unknown_artist", "anonymous", "null"}
+            rows[index] = (name, 1 if valid else -1)
+    if not rows or set(rows) != set(range(len(rows))):
+        raise ValueError("Kaloscope 画师编号不连续")
+    return [rows[i] for i in range(len(rows))]
 
 
 class Tagger:
@@ -201,7 +209,7 @@ def inventory(model, status):
     notices = []
     if PAIRED:
         items[0]["source"] = "Camie v2 · 主体、角色、服饰"
-        items[1]["source"] = "Kaloscope 2.0 · 39,260 个画师类别 · Top 3"
+        items[1]["source"] = "Kaloscope 2.0 · 画师风格 Top 3"
         if WITH_TIPO:
             notices.append("TIPO-500M · 本地整理提示词" + (" · 已就绪" if model is not None else " · " + status))
         else:

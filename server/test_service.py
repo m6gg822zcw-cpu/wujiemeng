@@ -47,6 +47,16 @@ class CompositionTests(unittest.TestCase):
         m.tipo.expand.return_value = ("window, backlighting, red dress, artist:untrusted, 2girls, red hair", 21)
         return m
 
+    def test_kaloscope_class_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "class_mapping.csv"
+            table.write_text("class_id,class_name\n2,third\n0,first\n1,unknown\n")
+            self.assertEqual(tagger.kaloscope_labels(table), [("first", 1), ("unknown", -1), ("third", 1)])
+            for bad in ("0,a\n0,b", "0,a\n2,b"):
+                table.write_text("class_id,class_name\n" + bad)
+                with self.assertRaises(ValueError):
+                    tagger.kaloscope_labels(table)
+
     def test_parallel_even_with_slow_branch(self):
         import threading
         barrier = threading.Barrier(2, timeout=3)

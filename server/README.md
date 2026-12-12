@@ -26,7 +26,7 @@ cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/switch-model.sh 
 
 ### 从参考图到配方
 
-1. 在工坊选择参考图。私有服务器将同一张图并行交给 [Camie Tagger v2](https://huggingface.co/Camais03/camie-tagger-v2) 和 [Kaloscope 2.0](https://huggingface.co/heathcliff01/Kaloscope2.0)。每个 ONNX 会话使用一个 CPU 推理线程。前者处理画面、服装、角色，后者用 [ONNX 转换版](https://huggingface.co/DraconicDragon/Kaloscope-onnx/tree/main/v2.0) 的 39,260 个类别取前三位风格候选。分类得分低也会列出前三位。画师权重是可调整的起点，不能用作作者归属或真实混合比例。
+1. 在工坊选择参考图。私有服务器将同一张图并行交给 [Camie Tagger v2](https://huggingface.co/Camais03/camie-tagger-v2) 和 [Kaloscope 2.0](https://huggingface.co/heathcliff01/Kaloscope2.0)。每个 ONNX 会话使用一个 CPU 推理线程。前者处理画面、服装、角色，后者用 [ONNX 转换版](https://huggingface.co/DraconicDragon/Kaloscope-onnx/tree/main/v2.0) 的分类结果取前三位风格候选。类别表按实际模型输出核验，跳过无效或未知类别。分类得分低也会列出前三位。画师权重是可调整的起点，不能用作作者归属或真实混合比例。
 2. 「服务器反推」使用本地 [TIPO-500M](https://huggingface.co/KBlueLeaf/TIPO-500M) 时，点「反推这张参考图」可直接复制完整 NAI 正向串，或另存可编辑配方。TIPO 接收已识别标签和前三位画师，服务器保留候选顺序及主体事实，只接受有画面证据的补充。提示词仍可能有误，建议核对。模型使用请查看各自许可。
 3. 要精修光影、负面词和权重，在「私有反推服务器」打开自动反推，选择「App 主模型看图精修」并保存，从工坊发起配方分析。App 会把原图和服务器候选送到设置的视觉主模型，使用本机保存的凭据。选择 TIPO 后仍可让主模型辅助。主模型需要支持图片和工具调用。
 
