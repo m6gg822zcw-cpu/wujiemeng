@@ -72,6 +72,31 @@ jobs:
           for model in wd14-vit-v2 wd14-convnext-v2 wd14-convnextv2-v2 wd14-moat-v2 camie-v2; do
             sudo bash server/deploy/switch-model.sh "$model"
           done
+      - name: Inspect model compatibility from cached public assets on failure
+        if: failure()
+        working-directory: server
+        run: |
+          sudo -u wujie-infer env WUJIE_STATE=/var/lib/wujiemeng-inference WUJIE_MODEL=camie-v2+kaloscope-v2+tipo HF_HUB_OFFLINE=1 /opt/wujiemeng-inference/venv/bin/python -u - <<'PY'
+          import csv, traceback
+          import tagger as t
+          for spec in t.ACTIVE:
+              try:
+                  _, path = t.model_files(spec)
+                  if spec == t.KALOSCOPE:
+                      rows = list(csv.DictReader(path.open(encoding='utf-8-sig')))
+                      print("CSV geometry", len(rows), rows[0].keys(), rows[0]['class_id'], rows[-1]['class_id'])
+                  session = t.Tagger(spec)
+                  print(spec.repo, session.size, len(session.labels), session.output_name)
+                  del session
+              except Exception:
+                  traceback.print_exc()
+          try:
+              from llama_cpp import Llama
+              lm = Llama(model_path=str(t.model_files(t.TIPO)[0]), n_ctx=1024, n_gpu_layers=0, verbose=True)
+              print("CPU runtime loaded")
+          except Exception:
+              traceback.print_exc()
+          PY
       - name: Service diagnostics
         if: failure()
         run: sudo journalctl -u wujiemeng-inference.service -n 50 --no-pager

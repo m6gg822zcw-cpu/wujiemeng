@@ -1,6 +1,6 @@
 # 无间梦境 · 私有反推服务器
 
-兼容 iOS 1.8.0，推荐 Ubuntu 24.04 LTS 或 Debian 12，2 核 CPU、8 GB 内存，预留至少 4 GB 磁盘。默认使用一个 CPU 推理会话，后台加载约 467 MB 的 WD SwinV2 v3 模型，一次推理一张图。无需 NovelAI Key、显卡或公网 Web 端口。
+兼容 iOS 1.8.0 和 1.9.0，推荐 Ubuntu 24.04 LTS 或 Debian 12，2 核 CPU、8 GB 内存，预留至少 4 GB 磁盘。默认使用一个 CPU 推理会话，后台加载约 467 MB 的 WD SwinV2 v3 模型，一次推理一张图。无需 NovelAI Key、显卡或公网 Web 端口。
 
 ## 首次安装
 
@@ -14,7 +14,35 @@ sudo bash server/deploy/install.sh
 
 安装器将服务放在 /opt/wujiemeng-inference，以独立低权限用户运行并随系统启动。重复执行会保留口令和模型缓存。配置文件是 /etc/wujiemeng-inference.env，权限为 600。首次启动从 https://hf-mirror.com 下载固定 revision 的模型和标签表；如需切换镜像，修改配置中的 HF_ENDPOINT 后运行 `sudo systemctl restart wujiemeng-inference`。下载失败时查看 `sudo journalctl -u wujiemeng-inference.service -n 50`。在服务器控制台用 `sudo cat /etc/wujiemeng-inference.env` 查看服务口令，只把它填入自己设备的 App。
 
-## 为已有服务增加 WD14 V2 和画师识别
+## iOS 1.9.0 · 并行反推与测图对比
+
+在原来的标准安装目录运行以下命令。保留设备配对、服务口令、已下载的 WD 与 Camie 权重。首次切换会安装 CPU 版 llama-cpp-python 并校验三份模型文件。三份权重共约 2.54 GB，已有 Camie 的主机通常再下载约 1.75 GB。建议为缓存和安装预留 4 GB 以上可用磁盘。
+
+```bash
+cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/switch-model.sh camie-v2+kaloscope-v2+tipo
+```
+
+测试会用项目自带的封面验证提示词、原图与自身对照，以及同图去色后的对比。安装完成后在「连接与参数 → 私有反推服务器」刷新。Camie v2 与 Kaloscope 2.0 应显示「反推使用中」，下方显示 TIPO-500M 就绪。TIPO 是 GGUF 文本模型，单独显示在说明中。原来的 WD 可保留为「已下载」。若只使用 App 的视觉主模型，可执行 `sudo bash server/deploy/switch-model.sh camie-v2+kaloscope-v2` 跳过 TIPO。要恢复之前的 WD14 组合，执行 `sudo bash server/deploy/switch-model.sh wd14-v2+camie-v2`。
+
+### 从参考图到配方
+
+1. 在工坊选择参考图。私有服务器将同一张图并行交给 [Camie Tagger v2](https://huggingface.co/Camais03/camie-tagger-v2) 和 [Kaloscope 2.0](https://huggingface.co/heathcliff01/Kaloscope2.0)。每个 ONNX 会话使用一个 CPU 推理线程。前者处理画面、服装、角色，后者用 [ONNX 转换版](https://huggingface.co/DraconicDragon/Kaloscope-onnx/tree/main/v2.0) 的 39,260 个类别取前三位风格候选。分类得分低也会列出前三位。画师权重是可调整的起点，不能用作作者归属或真实混合比例。
+2. 「服务器反推」使用本地 [TIPO-500M](https://huggingface.co/KBlueLeaf/TIPO-500M) 时，点「反推这张参考图」可直接复制完整 NAI 正向串，或另存可编辑配方。TIPO 接收已识别标签和前三位画师，服务器保留候选顺序及主体事实，只接受有画面证据的补充。提示词仍可能有误，建议核对。模型使用请查看各自许可。
+3. 要精修光影、负面词和权重，在「私有反推服务器」打开自动反推，选择「App 主模型看图精修」并保存，从工坊发起配方分析。App 会把原图和服务器候选送到设置的视觉主模型，使用本机保存的凭据。选择 TIPO 后仍可让主模型辅助。主模型需要支持图片和工具调用。
+
+### 测图后
+
+勾选「每次测图后与原图对比」时，手动与自动测图均先保存到画廊，再由 App 将当前参考图和测图发到已配对的私有服务。保留参考图至流程结束。两个模型分别评估两张图，重复输入可复用已保存的特征分数。对比报告列出原图前三位画师分数的变化、测图前三位画师、标签偏差和全图亮度、对比度、饱和度及边缘强度差值。主题和构图变化也会影响这些指标。对比失败会在画廊显示原因，不会重新提交生图。
+
+「单张测图后由主模型调整权重」开启且有画师与主模型凭据时，每次手动测图成功对比后，额外向主模型发送两张图和报告，可能产生 API 费用。每位画师单次最多调整 0.30。改动另存新版本，不自动生图。自动测图时把报告返回现有工具循环，让主模型结合图像继续调整。两个开关在原有自动反推已开启时默认开启，可单独关闭。
+
+### 接口与维护
+
+- `POST /api/predict?refiner=tipo` 返回 `pipeline.prompt`、`pipeline.scene`、`artists` 和 `groups`。传 `refiner=vlm` 可跳过语言模型，在 App 中精修。精修模式返回候选串，App 工坊负责最终成文。
+- `POST /api/compare` 使用原来的 Bearer 认证与通道，multipart 字段为 `reference` 和 `generated`。单张最多 8 MB、2,000 万像素。HTTPS 反代须允许整个表单大小（建议 17 MB）。服务不持久化原图和测图，分数缓存按模型和输入哈希分开。
+- 新版保留原有 127.0.0.1:8765 监听和 SSH 配对。切换会短暂重启服务。若主机不支持本地 TIPO 的预编译依赖，选择仅视觉模型的命令仍可使用主模型精修与测图对比。
+
+## 旧版组合 · WD14 V2 和画师识别
 
 在标准安装的服务器运行以下命令。使用现有的 SSH 配对与服务口令，iOS 1.8.0 可直接使用。
 
@@ -22,7 +50,7 @@ sudo bash server/deploy/install.sh
 cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/switch-model.sh wd14-v2+camie-v2
 ```
 
-组合模式只下载选定的两套权重和标签表，合计约 1.25 GB。切换脚本先核对新增权重的 SHA-256，再更新反推代码并短暂重启。它会用仓库自带封面在本机测试反推和缓存。预下载失败不改变服务；重启或自检失败会尝试还原之前的代码和配置。已有模型文件不会删除。若安装位置、服务名或代码经过本地修改，先核对差异，脚本会替换标准安装目录下的 app.py 和 tagger.py。
+组合模式只下载选定的两套权重和标签表，合计约 1.25 GB。切换脚本先核对新增权重的 SHA-256，再更新反推代码并短暂重启。它会用仓库自带封面在本机测试反推和缓存。预下载失败不改变服务；重启或自检失败会尝试还原之前的代码和配置。已有模型文件不会删除。若安装位置、服务名或代码经过本地修改，先核对差异，脚本会更新标准安装目录下的 app.py、tagger.py 和 composer.py。
 
 进入 App「连接与参数 → 私有反推服务器 → 刷新服务器模型」，检查两个模型都显示「反推使用中」。工坊的「服务器反推 → 画风相近的画师」会显示画师标签和模型得分。画师标签分数表示模型给出的候选强度，不能证明图片作者或精确复原画师混合比例。
 

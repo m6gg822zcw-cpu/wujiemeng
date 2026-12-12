@@ -31,6 +31,85 @@ class Fixture:
         return np.array([.905, .3, .99]), hit
 
 
+class CompositionTests(unittest.TestCase):
+    @staticmethod
+    def fixture():
+        m = Fixture()
+        m.spec = tagger.MODELS["camie-v2"]
+        m.labels = [("1girl", 0), ("blue_dress", 0), ("sora", 4), ("looking_at_viewer", 0),
+                    ("window", 0), ("backlighting", 0), ("false_artist", 1), ("general", 9)]
+        m.scores = Mock(return_value=(np.array([.98,.61,.71,.72,.68,.18,.99,.99]), False))
+        m.aux = Fixture()
+        m.aux.spec = tagger.KALOSCOPE
+        m.aux.labels = [("one",1), ("two",1), ("three",1), ("four",1)]
+        m.aux.scores = Mock(return_value=(np.array([.21,.32,.03,.44]), True))
+        m.tipo = Mock()
+        m.tipo.expand.return_value = ("window, backlighting, red dress, artist:untrusted, 2girls, red hair", 21)
+        return m
+
+    def test_parallel_even_with_slow_branch(self):
+        import threading
+        barrier = threading.Barrier(2, timeout=3)
+        m = self.fixture()
+        def sync(raw):
+            barrier.wait()
+            return np.zeros(3), True
+        m.scores = m.aux.scores = sync
+        _, _, hit = tagger.composer.parallel(m, b"both")
+        self.assertTrue(hit)
+
+    def test_factual_prompt_and_vlm_branch(self):
+        m = self.fixture()
+        data = tagger.predict(m, b"image", 3, .35, "nai", [])
+        self.assertEqual([t["tag"] for t in data["tags"]], ["1girl", "sora", "blue dress"])
+        self.assertEqual([a["tag"] for a in data["artists"]], ["artist:four","artist:two","artist:one"])
+        prefix = m.tipo.expand.call_args.args[0]
+        self.assertIn("artist: four, two, one", prefix)
+        self.assertIn("characters: sora", prefix)
+        self.assertIn("blue dress", prefix)
+        self.assertIn("backlighting", data["prompt"])
+        self.assertLess(data["prompt"].index("window"), data["prompt"].index("looking at viewer"))
+        self.assertEqual(data["prompt"].count("::artist:"), 3)
+        for invalid in ("false artist","untrusted","red dress","2girls","red hair"):
+            self.assertNotIn(invalid, data["prompt"])
+        draft = tagger.predict(m, b"image", 3, .35, "nai", [], refiner="vlm")
+        self.assertEqual(draft["pipeline"]["mode"], "vlm")
+        self.assertEqual(m.tipo.expand.call_count, 1)
+        self.assertNotIn("backlighting", draft["prompt"])
+
+    def test_visual_feedback_and_access(self):
+        token = "mock-auth-test-private-0000"
+        h = {"Authorization": "Bearer " + token}
+        def pic(color):
+            stream = io.BytesIO()
+            Image.new("RGB",(25, 12),color).save(stream, format="PNG")
+            return stream.getvalue()
+        img = pic("red")
+        self.assertEqual(prepare_image(img, 448, kalo=True).shape, (1,3,448,448))
+        self.assertEqual(tagger.profile(tagger.DUAL + "+tipo")[-1], tagger.KALOSCOPE)
+        with patch.dict(os.environ, WUJIE_TOKEN=token), patch.object(app, "PAIRED", True), \
+                patch.object(app, "Tagger", self.fixture), TestClient(app.app) as client:
+            for _ in range(80):
+                if client.get("/health",headers=h).json()["status"] == "ready":
+                    break
+                time.sleep(.02)
+            files = {"reference": ("ref.png", img), "generated": ("test.png", pic("gray"))}
+            self.assertEqual(client.post("/api/compare", files=files).status_code,401)
+            self.assertEqual(client.post("/api/compare",headers=h,files={"generated":files["generated"]}).status_code,422)
+            reply = client.post("/api/compare", headers=h, files=files)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            report = reply.json()
+            self.assertLess(report["visual_delta"]["饱和度"], 0)
+            self.assertEqual(len(report["artists"]),3)
+            self.assertIn("artist:four", report["summary"])
+            self.assertEqual(reply.headers["cache-control"],"no-store")
+            with patch.object(app, "PAIRED", False):
+                self.assertEqual(client.post("/api/compare",headers=h,files=files).status_code,409)
+            app.app.state.active = 2
+            self.assertEqual(client.post("/api/compare",headers=h,files=files).status_code,429)
+            app.app.state.active = 0
+
+
 class ArtistTests(unittest.TestCase):
     def test_fixed_profiles(self):
         self.assertEqual(tagger.profile("wd14-v2+camie-v2")[0].repo, "SmilingWolf/wd-v1-4-swinv2-tagger-v2")
