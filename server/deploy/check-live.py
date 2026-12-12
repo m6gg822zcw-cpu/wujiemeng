@@ -35,6 +35,8 @@ assert active["revision"] == health["revision"] and active["bytes"] > 0
 assert active["input_size"] > 0 and active["label_count"] > 0
 assert active["provider"] == "CPUExecutionProvider"
 if "WUJIE_MODEL" in os.environ:
+    if not Path(__file__).with_name("tagger.py").is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tagger import ACTIVE
     ready = [m for m in models if m["state"] == "ready"]
     assert [(m["name"], m["revision"]) for m in ready] == [(s.repo, s.rev) for s in ACTIVE]

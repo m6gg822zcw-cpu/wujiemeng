@@ -3,6 +3,7 @@
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo "请用 sudo bash 运行"; exit 1; }
 profile=${1:?请指定模型组合，例如 wd14-v2+camie-v2 或 wd-v3}
+[[ $profile =~ ^[a-z0-9+-]+$ ]] || { echo "模型名含无效字符"; exit 1; }
 src=$(cd "$(dirname "$0")/.." && pwd)
 root=/opt/wujiemeng-inference
 state=/var/lib/wujiemeng-inference
@@ -44,7 +45,7 @@ run_stage() {
         --property=WorkingDirectory="$stage" --property=NoNewPrivileges=yes \
         --property=UMask=0077 --property=ProtectHome=yes --property=PrivateTmp=yes \
         /usr/bin/env WUJIE_STATE="$state" WUJIE_MODEL="$profile" HF_HUB_DISABLE_XET=1 \
-        HF_HUB_DISABLE_TELEMETRY=1 PYTHONDONTWRITEBYTECODE=1 "$py" "$@"
+        HF_HUB_DISABLE_TELEMETRY=1 WUJIE_TEST_URL=http://127.0.0.1:8765 PYTHONDONTWRITEBYTECODE=1 "$py" "$@"
 }
 run_stage -m tagger
 cp -p "$root/server/"{app.py,tagger.py} "$backup/"

@@ -6,11 +6,10 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
-
-from typing import NamedTuple
 
 
 class Spec(NamedTuple):
@@ -122,7 +121,7 @@ class Tagger:
         if not self.camie:
             self.size = int(inp.shape[1])
         expected = [3, self.size, self.size] if self.camie else [self.size, self.size, 3]
-        if len(inp.shape) != 4 or any(isinstance(a, int) and a != b for a,b in zip(inp.shape[1:], expected)):
+        if len(inp.shape) != 4 or any(isinstance(a, int) and a != b for a, b in zip(inp.shape[1:], expected)):
             raise ValueError("模型输入与预处理不匹配")
         self.input_name = inp.name
         outputs = self.session.get_outputs()
@@ -308,7 +307,7 @@ def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10,
         hit = hit and aux_hit
     artists = artist_candidates(artist_model, artist_scores, artist_threshold, artist_top_k)
     # Do not pass style-library matches off as model predictions.
-    for entry in ([] if artists else library):
+    for entry in (() if artists else library):
         match = next((tag for word, tag in hints.items() if word in entry["group"] + entry["note"]), None)
         if match:
             artists.append(dict(tag=entry["tag"], evidence=match, source="内置画风蒸馏器/" + entry["id"],

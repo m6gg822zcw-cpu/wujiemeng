@@ -46,7 +46,27 @@ jobs:
       - name: Verify WD14 V2 and Camie V2 on CPU, then switch back
         run: |
           sudo bash server/deploy/switch-model.sh wd14-v2+camie-v2
+          systemctl show wujiemeng-inference.service -p MemoryPeak
           sudo bash server/deploy/switch-model.sh wd-v3
+      - name: Exercise rollback using an invalid test image on the disposable host
+        run: |
+          set -eu
+          root=$(mktemp -d)
+          mkdir -p "$root/server/deploy" "$root/App/Assets.xcassets/PainterCover.imageset"
+          cp server/{app,tagger}.py "$root/server/"
+          cp server/deploy/{switch-model.sh,check-live.py} "$root/server/deploy/"
+          echo 'invalid test image' > "$root/App/Assets.xcassets/PainterCover.imageset/cover.jpg"
+          if sudo bash "$root/server/deploy/switch-model.sh" wd14-v2 >"$root/check.log" 2>&1; then exit 1; fi
+          grep -q '422' "$root/check.log"
+          sudo grep -qx 'WUJIE_MODEL=wd-v3' /etc/wujiemeng-inference.env
+          export WUJIE_TOKEN="$(sudo sed -n 's/^WUJIE_TOKEN=//p' /etc/wujiemeng-inference.env)"
+          WUJIE_MODEL=wd-v3 /opt/wujiemeng-inference/venv/bin/python server/deploy/check-live.py App/Assets.xcassets/PainterCover.imageset/cover.jpg
+      - name: Validate remaining profiles on demand
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[model-matrix]')
+        run: |
+          for model in wd14-vit-v2 wd14-convnext-v2 wd14-convnextv2-v2 wd14-moat-v2 camie-v2; do
+            sudo bash server/deploy/switch-model.sh "$model"
+          done
       - name: Service diagnostics
         if: failure()
         run: sudo journalctl -u wujiemeng-inference.service -n 50 --no-pager

@@ -31,6 +31,80 @@ class Fixture:
         return np.array([.905, .3, .99]), hit
 
 
+class ArtistTests(unittest.TestCase):
+    def test_fixed_profiles(self):
+        self.assertEqual(tagger.profile("wd14-v2+camie-v2")[0].repo, "SmilingWolf/wd-v1-4-swinv2-tagger-v2")
+        for invalid in ["", "../../", "wd14-v2+wd-v3", "camie-v2+camie-v2", "wd-v3+camie-v2+camie-v2"]:
+            with self.assertRaises(ValueError):
+                tagger.profile(invalid)
+        for key, spec in tagger.MODELS.items():
+            self.assertEqual(len(spec.rev), 40)
+            if key != "wd-v3":
+                self.assertEqual(len(bytes.fromhex(spec.sha256)), 32)
+
+    def test_metadata_and_processing(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "camie.json"
+            mapping = {"idx_to_tag": {"1": "b", "0": "a", "2": "c"},
+                       "tag_to_category": {"b": "artist", "a": "general", "c": "copyright"}}
+            path.write_text(json.dumps({"model_info": {"img_size": 8}, "dataset_info": {
+                "total_tags": 3, "tag_mapping": mapping}}))
+            self.assertEqual(tagger.camie_labels(path), ([("a", 0), ("b", 1), ("c", -1)], 8))
+            mapping["tag_to_category"]["b"] = "character"
+            path.write_text(json.dumps({"model_info": {"img_size": 8}, "dataset_info": {
+                "total_tags": 3, "tag_mapping": mapping}}))
+            with self.assertRaises(ValueError):
+                tagger.camie_labels(path)
+        data = io.BytesIO()
+        Image.new("RGB", (4, 2), "red").save(data, format="PNG")
+        x = prepare_image(data.getvalue(), 8, True)
+        self.assertEqual(x.shape, (1, 3, 8, 8))
+        self.assertEqual(x.dtype, np.float32)
+        self.assertAlmostEqual(float(x[0,0,3,4]), .515/.229, places=5)
+        self.assertLess(abs(x[0,2,0,1]), .02)
+
+    def test_separate_artist_ranking_and_fallback(self):
+        m = Fixture()
+        m.scores = Mock(return_value=(np.array([.9, .8, .99]), True))
+        aux = Fixture()
+        aux.spec = tagger.MODELS["camie-v2"]
+        aux.labels = [("alpha_one", 1), ("1girl", 0), ("beta", 1), ("x", 4)]
+        aux.artist_indices = np.array([0, 2])
+        aux.scores = Mock(return_value=(np.array([.22, .99, .57, .98]), False))
+        m.aux = aux
+        library = [dict(tag="artist:local", group="水彩", note="", id="1")]
+        data = tagger.predict(m, b"test", 3, .85, "target", library)
+        self.assertEqual([a["tag"] for a in data["artists"]], ["artist:beta", "artist:alpha one"])
+        self.assertEqual(data["artists"][0]["source"], aux.spec.repo)
+        self.assertFalse(data["cache_hit"])
+        self.assertEqual([x["tag"] for x in data["tags"]], ["watercolor (medium)"])
+        result = tagger.predict(m, b"test", 3, .85, "target", library, .6)
+        self.assertEqual(result["artists"][0]["tag"], "artist:local")
+        self.assertNotIn("score", result["artists"][0])
+        self.assertEqual(tagger.predict(m, b"test", 3, .85, "target", [], .6)["artists"], [])
+        self.assertEqual(len(tagger.predict(m, b"test", 3, .85, "target", [], .1, 1)["artists"]), 1)
+
+    def test_combined_inventory(self):
+        pair = tagger.profile("wd14-v2+camie-v2")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tagger, "STATE", Path(tmp)):
+            for spec in pair:
+                base = Path(tmp) / "models" / ("models--" + spec.repo.replace("/", "--")) / "snapshots" / spec.rev
+                base.mkdir(parents=True)
+                (base / spec.weights).write_bytes(b"weights")
+                (base / spec.metadata).write_bytes(b"meta")
+            m = Fixture()
+            m.aux = Fixture()
+            m.aux.artist_indices = np.array([1])
+            with patch.object(tagger, "ACTIVE", pair):
+                rows, _ = tagger.inventory(m, "ready")
+                self.assertEqual([r["name"] for r in rows], [s.repo for s in pair])
+                self.assertEqual(rows[1]["artist_label_count"], 1)
+            with patch.object(tagger, "ACTIVE", pair[:1]):
+                rows, _ = tagger.inventory(m, "ready")
+                self.assertEqual(rows[1]["state"], "downloaded")
+
+
 class ServiceTests(unittest.TestCase):
     def test_inventory(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(tagger, "STATE", Path(tmp)):

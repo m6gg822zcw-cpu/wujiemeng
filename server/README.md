@@ -1,6 +1,6 @@
 # 无间梦境 · 私有反推服务器
 
-版本 1.8，推荐 Ubuntu 24.04 LTS 或 Debian 12，2 核 CPU、8 GB 内存，预留至少 4 GB 磁盘。服务使用一个 CPU 推理会话，后台加载约 467 MB 的 WD SwinV2 v3 模型，一次推理一张图。无需 NovelAI Key、显卡或公网 Web 端口。
+兼容 iOS 1.8.0，推荐 Ubuntu 24.04 LTS 或 Debian 12，2 核 CPU、8 GB 内存，预留至少 4 GB 磁盘。默认使用一个 CPU 推理会话，后台加载约 467 MB 的 WD SwinV2 v3 模型，一次推理一张图。无需 NovelAI Key、显卡或公网 Web 端口。
 
 ## 首次安装
 
@@ -14,6 +14,30 @@ sudo bash server/deploy/install.sh
 
 安装器将服务放在 /opt/wujiemeng-inference，以独立低权限用户运行并随系统启动。重复执行会保留口令和模型缓存。配置文件是 /etc/wujiemeng-inference.env，权限为 600。首次启动从 https://hf-mirror.com 下载固定 revision 的模型和标签表；如需切换镜像，修改配置中的 HF_ENDPOINT 后运行 `sudo systemctl restart wujiemeng-inference`。下载失败时查看 `sudo journalctl -u wujiemeng-inference.service -n 50`。在服务器控制台用 `sudo cat /etc/wujiemeng-inference.env` 查看服务口令，只把它填入自己设备的 App。
 
+## 为已有服务增加 WD14 V2 和画师识别
+
+在标准安装的服务器运行以下命令。使用现有的 SSH 配对与服务口令，iOS 1.8.0 可直接使用。
+
+```bash
+cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/switch-model.sh wd14-v2+camie-v2
+```
+
+组合模式只下载选定的两套权重和标签表，合计约 1.25 GB。切换脚本先核对新增权重的 SHA-256，再更新反推代码并短暂重启。它会用仓库自带封面在本机测试反推和缓存。预下载失败不改变服务；重启或自检失败会尝试还原之前的代码和配置。已有模型文件不会删除。若安装位置、服务名或代码经过本地修改，先核对差异，脚本会替换标准安装目录下的 app.py 和 tagger.py。
+
+进入 App「连接与参数 → 私有反推服务器 → 刷新服务器模型」，检查两个模型都显示「反推使用中」。工坊的「服务器反推 → 画风相近的画师」会显示画师标签和模型得分。画师标签分数表示模型给出的候选强度，不能证明图片作者或精确复原画师混合比例。
+
+| WUJIE_MODEL 选项 | 用途 |
+| --- | --- |
+| `wd14-v2+camie-v2` | WD14 SwinV2 输出画面、角色；Camie V2 独立计算画师分数 |
+| `camie-v2` | 只加载 Camie，同时输出画面、角色、画师候选，适合减少内存占用 |
+| `wd14-v2` | 仅 WD 1.4 SwinV2 V2 |
+| `wd14-vit-v2`、`wd14-convnext-v2`、`wd14-convnextv2-v2`、`wd14-moat-v2` | WD 1.4 V2 其他架构，也可在末尾加 `+camie-v2` |
+| `wd-v3` | 恢复原默认模型，也能搭配 `+camie-v2` |
+
+把切换命令末尾的参数替换为表中选项即可。恢复原模型时运行 `sudo bash server/deploy/switch-model.sh wd-v3`。仅组合模式同时常驻两个 CPU 会话，仍按单个工作线程串行推理。推理结果按各自的模型版本分开缓存。首次安装仍默认使用 WD V3。
+
+实测 [WD 1.4 SwinV2 V2](https://huggingface.co/SmilingWolf/wd-v1-4-swinv2-tagger-v2) 的 9,083 个标签不含画师分类。[Camie Tagger V2](https://huggingface.co/Camais03/camie-tagger-v2) 的 70,527 个标签中有 7,007 个画师标签。模型使用请查看各仓库的许可说明。接口的 `artist_threshold` 默认 0.10，`artist_top_k` 默认 5（1 至 15），与画面标签独立。没有画师候选达到阈值时沿用本地画风匹配，并单独标明来源。服务不把分级标签或画师名混入画面提示词。
+
 ## 在手机读取 ONNX 模型
 
 已安装过 1.7 服务的主机在原仓库目录执行以下命令。更新时会短暂重启反推服务，保留现有设备配对、服务口令和缓存。
@@ -24,7 +48,7 @@ cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/install.sh
 
 打开「连接与参数 → 私有反推服务器」。已保存连接会自动读取，也可点「读取服务器模型」或「刷新服务器模型」。工坊中的「服务器反推」也有入口。旧服务仅报告当前配置的模型。
 
-App 通过原有认证通道请求 `GET /health?inventory=true`。第一项来自当前反推服务，只有显示「反推使用中」时才表示模型已加载。输入尺寸、标签数和运行后端来自实际会话。其他项目仅表示服务器磁盘中的权重文件，识别同目录的 selected_tags.csv、labels.csv 或 labels.json。清单不做模型切换或兼容性验证。
+App 通过原有认证通道请求 `GET /health?inventory=true`。前一项或两项来自当前反推服务，只有显示「反推使用中」时才表示模型已加载。输入尺寸、标签数和运行后端来自实际会话。其他项目仅表示服务器磁盘中的权重文件，识别同目录的 selected_tags.csv、labels.csv、labels.json 或 Camie 专用元数据。清单不做模型切换或兼容性验证。
 
 默认读取 /var/lib/wujiemeng-inference/models 下的 ONNX 文件。若已有其他模型，可在 /etc/wujiemeng-inference.env 中单独添加一行 `WUJIE_ONNX_DIR=/srv/onnx`，将路径换为服务账号 wujie-infer 可读取的模型目录，执行 `sudo systemctl restart wujiemeng-inference` 后在手机刷新。服务受 ProtectHome 限制，建议将模型放在 /srv 下的专用目录。最多遍历 8 层，显示 100 项，忽略空文件和指向目录外的链接。刷新只读取清单，无需上传图片。
 
@@ -53,7 +77,7 @@ ssh -N -L 127.0.0.1:18765:127.0.0.1:8765 wujie-tunnel@你的主机
 
 ## 推理与复查
 
-WD 模型输出普通标签和角色；分级标签不进入提示词。相似画师来自本地带来源的资料匹配，适配性由原有 App 的法典检索复核，同一画师不能据此认定为原作者。没有充分画风特征时，画师列表为空。上传的 JPG/PNG/WebP 最大 8 MB、2000 万像素。缓存只保存与模型、标签表、预处理版本和图片哈希绑定的分数向量，最多 128 张，调阈值和数量复用同一次推理。
+WD 模型输出普通标签和角色；分级标签不进入提示词。单独运行 WD 时，相似画师来自本地带来源的资料匹配，适配性由原有 App 的法典检索复核，同一画师不能据此认定为原作者。没有充分画风特征时，画师列表为空。上传的 JPG/PNG/WebP 最大 8 MB、2000 万像素。缓存只保存与模型、标签表、预处理版本和图片哈希绑定的分数向量，最多 128 条分数记录，调阈值和数量复用同一次推理。
 
 在服务器的可信终端中：
 ```bash
