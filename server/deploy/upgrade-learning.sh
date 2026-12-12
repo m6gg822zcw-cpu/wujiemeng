@@ -60,7 +60,7 @@ restore() {
         if cmp -s "$stage/$name" "$dest/$name"; then rm -f "$dest/$name"; fi
     done
     systemctl restart "$unit"
-    run_check check-live.py check.jpg
+    run_check check-live.py "$stage/check.jpg"
     run_check check-learning.py --legacy
 }
 case "$action" in
@@ -111,7 +111,7 @@ for name in "${files[@]}"; do
     mv "$stage/$name.ready" "$dest/$name"
 done
 systemctl restart "$unit"
-run_check check-live.py check.jpg
+run_check check-live.py "$stage/check.jpg"
 run_check check-learning.py
 changed=0
 echo "学习接口与原有推理检查通过"
