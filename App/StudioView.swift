@@ -590,6 +590,7 @@ struct RecipePane: View {
     @Binding var share: SharePayload?
     let openSource: (String) -> Void
     @State private var edit: Recipe?
+    @State private var showPaste=false
     @State private var showLibrary = false
     @State private var batch = BatchSelection()
     @State private var deleting: Recipe?
@@ -601,6 +602,8 @@ struct RecipePane: View {
                     Spacer()
                     Button("画师库 · \(store.state.artists.count)") { showLibrary = true }.font(.subheadline)
                 }
+                Button { showPaste=true } label: { Label("粘贴画师串",systemImage:"doc.on.clipboard") }
+                    .disabled(store.busy).sheet(isPresented:$showPaste){ FusionPaste(store:store) }
                 if !store.state.recipes.isEmpty {
                     BatchControls(noun: "份配方", items: store.state.recipes.map(\.id), selection: $batch) {
                         try await store.deleteSelection(recipes: $0)
@@ -720,16 +723,24 @@ struct RecipeEditor: View {
             Form {
                 Section("配方") { TextField("配方名", text: $draft.name) }
                 Section("画师权重") {
+                    ForEach(FusionNames.issues(draft.artists),id:\.self) { Text($0).font(.footnote).foregroundStyle(.orange) }
                     ForEach($draft.artists) { $artist in
                         VStack(alignment: .leading, spacing: 8) {
                             Text(store.state.artists.first { $0.id == artist.id }?.tag ?? "缺失画师")
+                            Picker("分工",selection:Binding(get:{artist.role ?? "未指定"},set:{artist.role=$0=="未指定" ? nil:$0})) {
+                                ForEach(["未指定"]+FusionNames.roles,id:\.self) { Text($0).tag($0) }
+                            }
                             Toggle("锁定权重",isOn:Binding(get:{artist.locked == true},set:{artist.locked=$0})).font(.caption)
                             HStack {
                                 Slider(value: $artist.weight, in: 0.05...5, step: 0.05).disabled(artist.locked==true)
                                 Text(String(format: "%.2f", artist.weight)).monospaced().frame(width: 45)
                             }
                         }
-                    }.onDelete { draft.artists.remove(atOffsets: $0) }
+                    }.onDelete { offsets in
+                        if offsets.contains(where:{draft.artists[$0].locked==true}) { error="删除前请先解锁" }
+                        else { draft.artists.remove(atOffsets:offsets) }
+                    }.onMove { start,end in draft.artists.move(fromOffsets:start,toOffset:end) }
+                    EditButton()
                     Menu("加入画师") {
                         ForEach(store.state.artists.filter { record in !draft.artists.contains { $0.id == record.id } }) { item in
                             Button(item.tag) { draft.artists.append(ArtistWeight(id: item.id, weight: 1, source:item.source)) }
@@ -841,6 +852,7 @@ struct GalleryPane: View {
                                         }
                                     }
                                 Text(test.recipe.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                if let r=test.fusionReview,r.valid { Text(r.summary).font(.caption2).foregroundStyle(Theme.cyan) }
                                 Text("Seed \(test.seed)").font(.caption.monospaced()).foregroundStyle(.secondary)
                             }.foregroundStyle(Theme.ink)
                         }.disabled(batch.active && store.busy)

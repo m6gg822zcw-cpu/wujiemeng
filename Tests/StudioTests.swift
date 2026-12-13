@@ -2088,3 +2088,94 @@ extension RecipeWorkflowTests {
         }
     }
 }
+
+final class FusionVersionTests:XCTestCase {
+    func testAliasWeightsAndNegativeSeparation() throws {
+        let names=["viov 0","viov_0","artist:viov 0","artist:viov_0","1.3::viov_0::","1.3::artist:viov_0::"]
+        for raw in names {
+            let result=FusionNames.parse(raw,userList:true)
+            XCTAssertEqual(result.first?.tag,"artist:viov_0",raw)
+        }
+        XCTAssertNotEqual(FusionNames.clean("viov 0"),FusionNames.clean("void_0"))
+        let map=["artist:past":"artist:viov_0"]
+        XCTAssertEqual(FusionNames.resolve("past",map),"artist:viov_0")
+        XCTAssertNil(FusionNames.resolve("past",["artist:past":"artist:new","artist:new":"artist:past"]))
+        let picks=FusionNames.parse("1.35::artist:viov_0::, -0.5::artist:other::",userList:true)
+        XCTAssertEqual(picks.map(\.weight),[1.35,-0.5])
+        XCTAssertEqual(picks.last?.rendered,"0.50::artist:other::")
+        XCTAssertEqual(ArtistLead.positive("1.35::artist:viov_0::, -0.5::artist:other::"),["artist:viov_0"])
+        XCTAssertTrue(ArtistLead.positive("1.5::ultra nonartist unknown::, sky").isEmpty)
+        var pool=ArtistPool()
+        pool.aliases=map
+        pool.add(ArtistLead("past",channel:.server,source:"server",focus:"",evidence:""))
+        pool.add(ArtistLead("viov 0",channel:.atlas,source:"atlas",focus:"",evidence:""))
+        XCTAssertEqual(pool.shortlist(4,allowDan:false).count,1)
+        let artist=ArtistRecord(tag:"viov 0",source:"demo",evidence:"v",note:"")
+        let a=ArtistWeight(id:artist.id,weight:1.25,role:"核心",outputTag:"artist:viov_0")
+        let recipe=Recipe(name:"x",artists:[a],scene:"",style:"",negative:"",analysis:"")
+        XCTAssertEqual(try PromptBuilder.artistString(recipe,library:[artist]),"1.25::artist:viov_0::")
+    }
+    func testSpecialistsAndTwelveAxes() throws {
+        XCTAssertEqual(StyleMatch.weights.reduce(0,+),100)
+        XCTAssertEqual(StyleMatch.axes.count,12)
+        XCTAssertEqual(BlendMode.allCases.map(\.limit),[4,7,12,16])
+        func candidate(_ name:String,_ s:[Int])->StyleMatch {
+            StyleMatch(key:"x",model:Settings.full5,artist:name,scores:s,post_ids:[1])
+        }
+        var details=[Int](repeating:49,count:12)
+        details[1]=99
+        let expert=candidate("detail",details)
+        let main=candidate("main",Array(repeating:79,count:12))
+        let same=candidate("same",Array(repeating:77,count:12))
+        XCTAssertLessThan(expert.total,65)
+        XCTAssertEqual(StyleMatch.choose([same,expert,main],limit:2).map(\.artist),["main","detail"])
+        let row=StyleMatch.Grade(post_id:3,quality:95,severe_defect:false,scores:details)
+        let raw=try JSONSerialization.data(withJSONObject:[["post_id":row.post_id,"quality":95,"severe_defect":false,"scores":details] as [String:Any]])
+        let match=try StyleMatch.read(String(decoding:raw,as:UTF8.self),ids:[3],floor:80,key:"q",model:Settings.full5,artist:"detail")
+        XCTAssertEqual(match?.scores,details)
+    }
+
+    func testTripleReviewChecksQualityAndRevertsRegression() throws {
+        let best=UUID()
+        var a=Array(repeating:89,count:12)
+        a[0]=60
+        let prior=Array(repeating:81,count:12)
+        var fields:[String:Any]=["strengths":"明暗","weaknesses":"面部","next":"还原线条","issue":"hard_edges","quality":"pass","scores":a,"best_scores":prior]
+        func raw() throws -> String { String(decoding:try JSONSerialization.data(withJSONObject:fields),as:UTF8.self) }
+        let r=try XCTUnwrap(FusionReview.decode(raw(),bestID:best).1)
+        XCTAssertGreaterThan(FusionReview.total(a),FusionReview.total(prior))
+        XCTAssertEqual(r.change,"worse")
+        fields["quality"]="reject"
+        XCTAssertThrowsError(try FusionReview.decode(raw(),bestID:best))
+        fields["quality"]="pass"
+        fields.removeValue(forKey:"best_scores")
+        XCTAssertNil(try FusionReview.decode(raw(),bestID:best).1)
+        let recipe=Recipe(name:"test",artists:[],scene:"sky",style:"",negative:"",analysis:"")
+        var first=TestImage(id:best,file:"first",recipe:recipe,prompt:"sky",negative:"",seed:42,settings:Settings())
+        first.fusionReview=FusionReview(scores:prior,previous:nil,bestID:nil)
+        first.qualityChecked=true
+        first.comparisonKey=FusionReview.key(first,reference:"source")
+        XCTAssertNotNil(first.comparisonKey)
+        XCTAssertNotEqual(first.comparisonKey,FusionReview.key(first,reference:"other"))
+        var run=FusionRun()
+        run.record(first,prior:nil)
+        var trial=first
+        trial.fusionReview=r
+        for _ in 0..<3 {
+            trial.id=UUID()
+            run.record(trial,prior:first)
+        }
+        XCTAssertNotNil(run.stop)
+        XCTAssertEqual(run.winner?.id,best)
+        XCTAssertEqual(FusionReview.best(in:[trial,first],key:first.comparisonKey)?.id,best)
+        first.qualityHold="reject"
+        XCTAssertNil(FusionReview.best(in:[trial,first],key:first.comparisonKey))
+    }
+    func testRegionContractAndOldPredictions() throws {
+        let data=#"{"model":"m","revision":"r","target_nai_model":"n","request_id":"i","tags":[],"artists":[],"cache_hit":false}"#
+        XCTAssertNil(try JSONDecoder().decode(InferenceResult.self,from:Data(data.utf8)).fusion)
+        let more=String(data.dropLast())+#","fusion":{"contract":"fusion-v1","regions":[{"region":"上部","artists":["artist:viov_0"],"metrics":{"对比度":0.2}}],"aliases":{}}}"#
+        let parsed=try JSONDecoder().decode(InferenceResult.self,from:Data(more.utf8))
+        XCTAssertEqual(parsed.fusion?.regions.first?.artists,["artist:viov_0"])
+    }
+}

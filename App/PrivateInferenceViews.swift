@@ -192,6 +192,14 @@ struct InferenceResultView: View {
                             .disabled(store.busy || task != nil || store.reference == nil)
                         Text("使用本次反推标签查找更多候选，结合当前目标重新组装。检索范围可在画风进化中调整。").font(.footnote)
                     }
+                    if let report=r.fusion, report.contract=="fusion-v1" {
+                        Section("区域画风线索") {
+                            ForEach(report.regions,id:\.region) { item in
+                                LabeledContent(item.region,value:item.artists.isEmpty ? "无独立候选":item.artists.joined(separator:"、"))
+                            }
+                            Text("按位置裁切分析，部位和画师分工由视觉模型核对。").font(.footnote)
+                        }
+                    } else if store.settings.evo.depth>0 { Text("未返回区域线索，继续使用整图和法典。").font(.caption) }
                     if let list=r.artist_candidates { Text("服务器候选 \(list.count) 位 · 可在工坊交叉核验").font(.caption) }
                     if let plan = r.pipeline {
                         Section(plan.mode == "tipo" ? "TIPO-500M · NAI 提示词" : "主模型精修前 · 候选串") {
@@ -239,7 +247,7 @@ struct InferenceResultView: View {
                 try await QualityCheck.validate([image])
                 try Task.checkCancellation()
                 guard revision==store.referenceRevision else { return }
-                let result = try await InferenceClient.predict(image,model:model,connection:cfg,top:top,threshold:threshold,candidateCount:store.settings.candidateCount)
+                let result = try await InferenceClient.predict(image,model:model,connection:cfg,top:top,threshold:threshold,candidateCount:store.settings.candidateCount,fusionDepth:store.settings.evo.depth)
                 try Task.checkCancellation()
                 guard revision == store.referenceRevision, cfg == store.settings.inference, model == store.settings.naiModel else { return }
                 store.inferenceReport = result

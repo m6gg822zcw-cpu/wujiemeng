@@ -69,6 +69,8 @@ struct ArtistWeight: Codable, Identifiable {
     var weight: Double
     var source: String? = nil
     var locked: Bool? = nil
+    var role:String? = nil
+    var outputTag:String? = nil
 }
 
 struct Recipe: Codable, Identifiable {
@@ -131,6 +133,8 @@ struct TestImage: Codable, Identifiable {
     var review = ""
     var serverReview: String? = nil
     var visualLesson: VisualLesson?
+    var fusionReview:FusionReview?
+    var comparisonKey:String?
     var qualityHold: String?
     var qualityChecked: Bool?
     var usableForAnalysis: Bool { qualityChecked == true && qualityHold == nil }
@@ -168,6 +172,7 @@ enum PromptBuilder {
     static func artistString(_ recipe: Recipe, library: [ArtistRecord]) throws -> String {
         guard recipe.artists.count <= 16 else { throw StudioError("画师数量不能超过 16 位") }
         var ids = Set<UUID>()
+        var keys=Set<String>()
         let weighted = try recipe.artists.map { item -> String in
             guard ids.insert(item.id).inserted else { throw StudioError("同一画师重复加入") }
             guard item.weight.isFinite, (0.05...5).contains(item.weight) else {
@@ -177,7 +182,12 @@ enum PromptBuilder {
                 throw StudioError("找不到画师来源，请先提取或导入")
             }
             let bare = record.tag.lowercased().hasPrefix("artist:") ? String(record.tag.dropFirst(7)) : record.tag
-            let name = bare.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name:String
+            if let tag=item.outputTag {
+                guard let canonical=FusionNames.clean(tag) else { throw StudioError("画师输出标签无效") }
+                name=tag.contains(" ") ? PromptBuilder.artistKey(canonical) : String(canonical.dropFirst(7))
+            } else { name=bare.trimmingCharacters(in:.whitespacesAndNewlines) }
+            guard keys.insert(artistKey(name)).inserted else { throw StudioError("同一画师或别名重复加入") }
             guard !name.isEmpty else { throw StudioError("画师名称为空") }
             return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), item.weight)
                 + "::artist:" + name + "::"

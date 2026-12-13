@@ -289,7 +289,9 @@ enum Disk {
             item.id = UUID()
             item.artists = try item.artists.map {
                 guard let newID = remap[$0.id] else { throw StudioError("配方引用了缺失的画师") }
-                return ArtistWeight(id: newID, weight: $0.weight, source:$0.source ?? importedSources[$0.id])
+                guard $0.outputTag==nil || FusionNames.clean($0.outputTag ?? "")==FusionNames.clean(merged.artists.first(where:{$0.id==newID})?.tag ?? "") else { throw StudioError("配方画师与输出标签不一致") }
+                return ArtistWeight(id:newID,weight:$0.weight,source:$0.source ?? importedSources[$0.id],locked:$0.locked,
+                                    role:$0.role.flatMap { FusionNames.roles.contains($0) ? $0:nil },outputTag:$0.outputTag)
             }
             _ = try PromptBuilder.build(item, library: merged.artists)
             merged.recipes.insert(item, at: 0)

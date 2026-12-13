@@ -64,25 +64,19 @@ struct ArtistLead {
         self.focus=String(focus.prefix(60)); self.evidence=String(evidence.prefix(180))
     }
     static func positive(_ raw:String)->[String] {
-        var names=[String]()
-        let pattern=#"(?i)(?:^|[,\n，])\s*(?:([+-]?\d*\.?\d+)\s*::\s*)?artist:\s*([^:,，\n]+)(?=\s*(?:::|,|，|\n|$))"#
-        guard let regex=try? NSRegularExpression(pattern:pattern) else { return [] }
-        let data=raw as NSString
-        for m in regex.matches(in:raw,range:NSRange(location:0,length:data.length)) {
-            if m.range(at:1).location != NSNotFound, (Double(data.substring(with:m.range(at:1))) ?? 0)<=0 { continue }
-            guard let word=try? DanAPI.word(data.substring(with:m.range(at:2))), !DanPost.noAuthor.contains(word) else { continue }
-            names.append("artist:"+word)
-        }
-        return names
+        FusionNames.parse(raw).filter { $0.weight>0 }.map(\.tag)
     }
 }
 
 struct ArtistPool {
     typealias Channel=ArtistLead.Channel
+    var aliases=[String:String]()
     var lanes=[Channel:[ArtistLead]]()
     var serverNames:Set<String> { Set((lanes[.server] ?? []).map(\.key)) }
     mutating func add(_ lead:ArtistLead?) {
-        guard let v=lead,lanes[v.channel]?.contains(where:{$0.key==v.key}) != true else { return }
+        guard let lead,let canonical=FusionNames.resolve(lead.tag,aliases),
+              let v=ArtistLead(canonical,channel:lead.channel,source:lead.source,focus:lead.focus,evidence:lead.evidence),
+              lanes[v.channel]?.contains(where:{$0.key==v.key}) != true else { return }
         lanes[v.channel,default:[]].append(v)
     }
     func shortlist(_ count:Int,allowDan:Bool)->[ArtistLead] {
@@ -183,7 +177,8 @@ struct StyleTrials {
     var last:TestImage?
     var submitted=Set<String>()
     var repeatIssue=0
-    var requiresReplacement:Bool { repeatIssue>=2 }
+    var swapRequired=false
+    var requiresReplacement:Bool { repeatIssue>=2 || swapRequired }
     var needsReview:Bool {
         guard let last else { return false }
         return last.visualLesson==nil && last.review.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty

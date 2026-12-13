@@ -59,7 +59,7 @@ struct LearnedArtist: Codable, Equatable {
         guard items.count <= 16 else { return [] }
         for item in items {
             guard let raw = library.first(where:{$0.id == item.id})?.tag else { return [] }
-            let bare = PromptBuilder.artistKey(raw).replacingOccurrences(of:" ",with:"_")
+            let bare = PromptBuilder.artistKey(item.outputTag ?? raw).replacingOccurrences(of:" ",with:"_")
             guard bare.range(of:#"^[\w.()~!+'@&\-]{1,113}$"#,options:.regularExpression) != nil,
                   bare.rangeOfCharacter(from:.alphanumerics) != nil, seen.insert(bare).inserted,
                   item.weight.isFinite, (0.05...5).contains(item.weight) else { return [] }

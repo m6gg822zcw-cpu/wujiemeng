@@ -76,10 +76,11 @@ struct InferenceHealth: Decodable {
     private let capability: OptionalCapability?
     var learning: LearningCapability? { capability?.value }
     enum CodingKeys: String, CodingKey {
-        case revision, models, notices, service, status, model, mirror, detail, api_version
+        case revision, fusion, models, notices, service, status, model, mirror, detail, api_version
         case capability = "learning"
     }
     let revision: String?
+    let fusion:FusionCapability?
     let models: [ServerModel]?
     let notices: [String]?
     var inventory: [ServerModel] {
@@ -98,6 +99,7 @@ struct InferenceResult: Codable {
     struct Pipeline: Codable {
         let mode, scene, prompt, note: String
     }
+    var fusion:RegionalReport? = nil
     var pipeline: Pipeline? = nil
     var artist_candidates: [Artist]? = nil
     let model, revision, target_nai_model, request_id: String
@@ -133,14 +135,15 @@ enum InferenceClient {
     }
 
     static func predict(_ image: UIImage, model: String, connection: InferenceConnection,
-                        top: Int = 10, threshold: Double = 0.35, candidateCount: Int = 3) async throws -> InferenceResult {
+                        top: Int = 10, threshold: Double = 0.35, candidateCount: Int = 3, fusionDepth:Int=0) async throws -> InferenceResult {
         guard let bytes = image.jpegData(compressionQuality: 0.9), bytes.count <= 8 * 1024 * 1024 else {
             throw StudioError("参考图无法编码或超过 8 MB")
         }
-        let query = [URLQueryItem(name:"top_k",value:String(top)), URLQueryItem(name:"threshold",value:String(threshold)),
+        var query = [URLQueryItem(name:"top_k",value:String(top)), URLQueryItem(name:"threshold",value:String(threshold)),
                      URLQueryItem(name:"target_nai_model",value:model),
                      URLQueryItem(name:"candidate_count",value:String(max(3,min(10,candidateCount)))),
                      URLQueryItem(name:"refiner",value:connection.preferVLM == true ? "vlm" : "tipo")]
+        if fusionDepth>0 { query.append(URLQueryItem(name:"fusion_depth",value:String(min(fusionDepth,3)))) }
         let data = try await request(connection, .load(connection), path: "api/predict", query: query, body: bytes)
         let result = try JSONDecoder().decode(InferenceResult.self, from: data)
         guard result.target_nai_model == model else { throw StudioError("服务器响应的目标模型与本次任务不一致") }
@@ -150,6 +153,7 @@ enum InferenceClient {
     struct Comparison: Codable {
         struct Score: Codable { let tag: String; let reference, generated: Double }
         struct Candidate: Codable { let tag: String; let score: Double? }
+        var regional_delta:[String:[String:Double]]? = nil
         var summary: String
         let artists: [Score]?
         let generated_top3: [Candidate]?
@@ -173,11 +177,18 @@ enum InferenceClient {
             body.append(Data("\r\n".utf8))
         }
         body.append(Data("--\(boundary)--\r\n".utf8))
-        let data = try await request(connection, .load(connection), path:"api/compare", query:[], body:body,
+        let data = try await request(connection, .load(connection), path:"api/compare", query:[URLQueryItem(name:"fusion_depth",value:"1")], body:body,
                                      contentType:"multipart/form-data; boundary=" + boundary)
         var result = try JSONDecoder().decode(Comparison.self, from:data)
         guard !result.summary.isEmpty else { throw StudioError("服务器没有返回对比结果") }
         result.summary = String(result.summary.prefix(2400))
+        if let delta=result.regional_delta {
+            for area in ["上部","中央","下部"] {
+                guard let row=delta[area] else { continue }
+                let metrics=["亮度","对比度","饱和度","边缘强度"].compactMap { key in row[key].map { key+String(format:"%+.3f",$0) } }
+                result.summary+="\n"+area+"变化 "+metrics.joined(separator:" · ")
+            }
+        }
         return result
     }
 

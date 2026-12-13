@@ -7,29 +7,30 @@ struct EvolutionView:View {
     private var mode:Exploration { store.settings.evo.mode }
     var body:some View {
         Form {
+            FusionControls(store:store)
             Section("多源画师检索") {
                 Toggle("自动查法典和社区画师串",isOn:Binding(get:{ store.settings.evo.webDiscovery ?? true },set:{ store.settings.evo.webDiscovery=$0 }))
                 Toggle("缺少画风词时先看图提词",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
                 Toggle("允许单画师定稿",isOn:Binding(get:{ store.settings.evo.solo ?? false },set:{ store.settings.evo.solo=$0 }))
                 Text("独立反推会查本机资料。联网检索只用预设画风词查法典，读取同代社区配方。启用 D 站后还会按风格查近期作品。同图授权单独管理。").font(.footnote).foregroundStyle(.secondary)
-                Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。默认选 3–5 位互补画师，证据不足时保留草案并暂停自动测图。").font(.footnote).foregroundStyle(.secondary)
+                Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。按融合模式选择互补画师，证据不足时保留草案并暂停自动测图。").font(.footnote).foregroundStyle(.secondary)
             }
             Section("画师交叉核验") {
                 Toggle("独立反推时自动核验",isOn:$store.settings.evo.cross)
                 Picker("检索深度",selection:$store.settings.evo.mode) {
                     ForEach(Exploration.allCases,id:\.self) { level in Text(level.title).tag(level) }
                 }.pickerStyle(.segmented)
-                Text("最多 \(mode.count) 位画师 × 每位 \(mode.samples) 张去重样图").font(.headline)
+                Text("最多 \(store.settings.evo.verifyCount) 位画师 × 每位 \(mode.samples) 张去重样图").font(.headline)
                 Text("按首张参考图核验。向 D 站查询候选名，将原图和筛过的作品发给所选复盘模型。未选复盘接口时使用主模型。每位最多一次视觉请求，可能计费。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if store.settings.evo.cross && (store.settings.inference==nil || !store.settings.dOptions.enabled) {
                     Label("请先配置私有反推并启用 D 站",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
                 }
-                DisclosureGroup("六项评分与筛选") {
+                DisclosureGroup("十二维评分与筛选") {
                     ForEach(StyleMatch.axes.indices,id:\.self) { i in
                         LabeledContent(StyleMatch.axes[i],value:"\(StyleMatch.weights[i])%")
                     }
-                    Text("先排除严重缺陷及质量低于 \(store.settings.dOptions.minArt) 分的图。每项取中位数，综合分达到 65 的前六位交给主模型。样本不足时不补位。").font(.footnote)
+                    Text("先排除严重缺陷及质量低于 \(store.settings.dOptions.minArt) 分的图。每项取中位数，优先整体匹配，再按互补度筛选。综合达到 65 或十二维中单项达到 88 可入围。").font(.footnote)
                 }
             }
             Section("调用预算") {
@@ -46,7 +47,7 @@ struct EvolutionView:View {
             }
             Section("评分缓存") {
                 Toggle("同步到已绑定的私有学习库",isOn:$store.settings.evo.sync)
-                Text("仅同步检索摘要、底模、画师名、原帖编号和六项分数。需开启学习同步及缓存。关闭记忆的任务跳过存取。有效期 48 小时。")
+                Text("仅同步检索摘要、底模、画师名、原帖编号和画风评分。需开启学习同步及缓存。关闭记忆的任务跳过存取。有效期 48 小时。")
                     .font(.footnote).foregroundStyle(.secondary)
                 let rows=(store.state.assessments ?? []).filter { $0.fresh && $0.model==store.settings.naiModel }
                 ForEach(rows.prefix(10)) { item in
