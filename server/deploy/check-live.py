@@ -68,7 +68,10 @@ if "pipeline" in a:
     assert plan["prompt"] == a["prompt"] and a["prompt"].count("::artist:") == 3 and plan["scene"]
     if os.environ.get("WUJIE_MODEL", "").endswith("+tipo"):
         assert plan["mode"] == "tipo" and plan["completion_tokens"] > 0
-    c = call("/api/predict?refiner=vlm", image)
+    c = call("/api/predict?refiner=vlm&candidate_count=10", image)
+    if "evolution" in health:
+        assert len(c["artist_candidates"]) == 10 and len(c["artists"]) == 3
+        print("Verified evolution Top 10 + legacy Top 3")
     assert c["pipeline"]["mode"] == "vlm" and c["pipeline"]["completion_tokens"] == 0
     print("Verified flow", plan["mode"], "TIPO tokens", plan["completion_tokens"],
           "accepted", plan["accepted"], "artist scores", [x["score"] for x in a["artists"]])

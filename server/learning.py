@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import statistics
+import time
 from collections import defaultdict, OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
@@ -209,6 +210,52 @@ class Memory:
         with self.transaction() as db:
             key, version = self.meta(db)
             return dict(contract="learning-v1", ready=True, store_id=key, memory_version=version)
+
+    def catalog(self, data):
+        # Separate, expiring machine assessments. Never mutate human events/version.
+        check(type(data) is dict and data.get("op") in ("read","save"))
+        write = data["op"] == "save"
+        fields(data, "op store_id key model artist" + (" scores post_ids" if write else ""))
+        with self.transaction() as db:
+            store, _ = self.meta(db)
+        check(uid(data["store_id"]) == store, 409, "wrong_store")
+        digest(data["key"])
+        target = model(data["model"])
+        name = data["artist"]
+        check(type(name) is str and re.fullmatch(r"artist:[\w.()~!+'@&-]{1,110}",name))
+        def checked(scores, ids):
+            check(type(scores) is list and len(scores) == 6 and
+                  all(type(n) is int and 0 <= n <= 100 for n in scores))
+            check(type(ids) is list and 1 <= len(ids) <= 5 and
+                  all(type(n) is int and 0 < n < 2**53 for n in ids) and len(set(ids)) == len(ids))
+            return dict(scores=scores, post_ids=ids)
+        if write:
+            entry = checked(data["scores"],data["post_ids"])
+        path = self.path.with_name("evolution.sqlite3")
+        for suffix in ("","-wal","-journal","-shm"):
+            f = Path(str(path)+suffix)
+            check(not f.is_symlink() and (not f.exists() or f.is_file() and f.stat().st_nlink==1),503)
+        fd=os.open(path,os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600)
+        os.close(fd)
+        db=sqlite3.connect(path,timeout=.35)
+        now=int(time.time())
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("CREATE TABLE IF NOT EXISTS samples(store TEXT,key TEXT,model TEXT,artist TEXT,used INTEGER,data TEXT,PRIMARY KEY(store,key,model,artist))")
+            db.execute("CREATE TABLE IF NOT EXISTS profiles(store TEXT,model TEXT,artist TEXT,last_seen INTEGER,PRIMARY KEY(store,model,artist))")
+            params=(store,data["key"],target,name)
+            with db:
+                if write:
+                    db.execute("INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?,?)",params+(now,encode(entry)))
+                    db.execute("INSERT OR REPLACE INTO profiles VALUES(?,?,?,?)",(store,target,name,now))
+                    db.execute("DELETE FROM samples WHERE rowid IN (SELECT rowid FROM samples ORDER BY used DESC,rowid DESC LIMIT -1 OFFSET 2048)")
+                row=db.execute("SELECT data FROM samples WHERE store=? AND key=? AND model=? AND artist=? AND used>?",params+(now-172800,)).fetchone()
+                if not row:
+                    return dict(hit=False)
+                item=json.loads(row[0])
+                return dict(hit=True,**checked(item["scores"],item["post_ids"]))
+        finally:
+            db.close()
 
     def write(self, op, data):
         validate(op, data)

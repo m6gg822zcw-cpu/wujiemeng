@@ -47,6 +47,18 @@ class CompositionTests(unittest.TestCase):
         m.tipo.expand.return_value = ("window, backlighting, red dress, artist:untrusted, 2girls, red hair", 21)
         return m
 
+    def test_ranked_candidates_preserve_legacy_trio(self):
+        m=self.fixture()
+        m.aux.labels=[("artist_"+str(i),1) for i in range(13)]
+        m.aux.scores=Mock(return_value=(np.arange(13)/100,True))
+        for count in (3,6,10):
+            data=tagger.predict(m,b"sample",4,.35,"nai",[],refiner="vlm",candidate_count=count)
+            self.assertEqual(len(data["artists"]),3)
+            self.assertEqual(len(data["artist_candidates"]),count)
+            self.assertEqual(data["artist_candidates"][0]["tag"],"artist:artist 12")
+            self.assertEqual(data["prompt"].count("::artist:"),3)
+            self.assertTrue(all("weight" not in row for row in data["artist_candidates"]))
+
     def test_kaloscope_class_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             table = Path(tmp) / "class_mapping.csv"

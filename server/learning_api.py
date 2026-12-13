@@ -81,10 +81,18 @@ def register(app, authorize):
         check(not request.query_params)
         return reply(await app.state.learning.run("evidence",identifier))
 
+    @app.post("/api/evolution/catalog")
+    async def catalog(request: Request):
+        return await process("catalog", request)
+
     @app.post("/api/learning/{op}")
     async def post(op: str, request: Request):
         auth(request)
         check(op in ("feedback","revoke","retrieve"),404,"not_found")
+        return await process(op, request)
+
+    async def process(op, request):
+        auth(request)
         check(not request.query_params)
         check(request.headers.get("content-type","").split(";")[0].strip().lower()=="application/json",415,"json_required")
         buf = bytearray()
@@ -95,6 +103,8 @@ def register(app, authorize):
             data = json.loads(buf.decode("utf-8"),object_pairs_hook=unique)
         except (ValueError,RecursionError):
             raise Problem(422,"invalid_json") from None
+        if op == "catalog":
+            return reply(await app.state.learning.run("catalog",data))
         if op == "retrieve":
             return reply(await app.state.learning.run("retrieve",data))
         return reply(await app.state.learning.run("write",op,data))

@@ -38,7 +38,7 @@ def clean(value):
     return " ".join(value.replace("_", " ").split())
 
 
-def top_artists(model, scores):
+def top_artists(model, scores, count=3):
     ranked = []
     seen = set()
     for index in np.argsort(-scores, kind="stable"):
@@ -50,14 +50,14 @@ def top_artists(model, scores):
         seen.add(name.casefold())
         prob = float(scores[index])
         rank = len(ranked) + 1
-        # Compress the classifier's relative margins around conservative NAI defaults.
-        weight = (1.0, .78, .62)[rank-1] + .10 * math.tanh(3 * (prob - .25))
+        # Keep starter weights independent of classifier confidence.
+        weight = (1.0, .78, .62)[rank-1] if rank<=3 else 1.0
         ranked.append((int(index), dict(tag="artist:" + name, source="Kaloscope 2.0",
                       evidence=f"第 {rank} 位 · 分类分数 {prob:.2%}", score=round(prob, 7),
                       model_fit=f"建议初始权重 {weight:.2f}", weight=round(weight, 2))))
-        if len(ranked) == 3:
+        if len(ranked) >= max(3, min(count, 10)):
             break
-    if len(ranked) != 3:
+    if len(ranked) < 3:
         raise RuntimeError("画师映射不足三项")
     return ranked
 
@@ -95,10 +95,13 @@ def ordered(groups, count):
     return (lead + rest)[:count]
 
 
-def compose(model, raw, top_k, threshold, target, refiner):
+def compose(model, raw, top_k, threshold, target, refiner, candidate_count=3):
     scores, style, hit = parallel(model, raw)
     groups = contents(model, scores, threshold)
-    artists = [row for _, row in top_artists(model.aux, style)]
+    ranked = [row for _,row in top_artists(model.aux, style, candidate_count)]
+    artists = ranked[:3]
+    candidates = [dict(tag=a["tag"], score=a["score"], source=a["source"], evidence=a["evidence"],
+                       model_fit="待参考图交叉验证") for a in ranked]
     tags = ordered(groups, top_k)
     fixed = [row["tag"] for key in ("subject", "character", "clothing") for row in groups[key]]
     base = list(dict.fromkeys(fixed + [row["tag"] for row in groups["details"][:18]]))
@@ -131,7 +134,7 @@ def compose(model, raw, top_k, threshold, target, refiner):
     weighted = ", ".join(f"{artist['weight']:.2f}::{artist['tag']}::" for artist in artists)
     prompt = ", ".join(part for part in [weighted, scene] if part)
     return dict(model=model.spec.repo, revision=model.spec.rev, target_nai_model=target,
-                artist_model=model.aux.spec.repo, tags=tags, artists=artists, cache_hit=hit,
+                artist_model=model.aux.spec.repo, tags=tags, artists=artists, artist_candidates=candidates, cache_hit=hit,
                 prompt=prompt, artist_prompt=weighted, pipeline=dict(mode=mode, scene=scene,
                 prompt=prompt, note=note, completion_tokens=tokens, accepted=used),
                 groups={key: group for key, group in groups.items() if key != "details"})

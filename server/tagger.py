@@ -172,13 +172,15 @@ class Tagger:
             self.tipo = composer.Tipo(model_files(TIPO)[0])
 
     def scores(self, raw):
-        key = self.prefix + hashlib.sha256(raw).hexdigest()
+        # Re-encodings with the same normalized input may share inference. Never
+        # substitute scores for another image solely because it looks similar.
+        tensor = prepare_image(raw, self.size, self.camie, self.kalo)
+        key = self.prefix + "tensor:" + hashlib.sha256(tensor.tobytes()).hexdigest()
         with sqlite3.connect(self.db) as con:
             row = con.execute("SELECT value FROM scores WHERE key=?", (key,)).fetchone()
             if row and len(row[0]) == len(self.labels) * 4:
                 con.execute("UPDATE scores SET used=strftime('%s','now') WHERE key=?", (key,))
                 return np.frombuffer(row[0], dtype="<f4"), True
-        tensor = prepare_image(raw, self.size, self.camie, self.kalo)
         scores = np.asarray(self.session.run([self.output_name], {self.input_name: tensor})[0][0], dtype="<f4")
         if scores.shape != (len(self.labels),) or not np.isfinite(scores).all():
             raise RuntimeError("模型返回了无效分数")
@@ -332,9 +334,9 @@ def artist_candidates(model, scores, cutoff, limit):
     return candidates
 
 
-def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10, artist_top_k=5, refiner="tipo"):
+def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10, artist_top_k=5, refiner="tipo", candidate_count=3):
     if getattr(getattr(model, "aux", None), "spec", None) == KALOSCOPE:
-        return composer.compose(model, raw, top_k, threshold, target, refiner)
+        return composer.compose(model, raw, top_k, threshold, target, refiner, candidate_count)
     scores, hit = model.scores(raw)
     tags = []
     hints = {}
@@ -357,7 +359,8 @@ def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10,
     if artist_model is not model:
         artist_scores, aux_hit = artist_model.scores(raw)
         hit = hit and aux_hit
-    artists = artist_candidates(artist_model, artist_scores, artist_threshold, artist_top_k)
+    ranked = artist_candidates(artist_model, artist_scores, artist_threshold, max(artist_top_k, candidate_count))
+    artists = ranked[:artist_top_k]
     # Do not pass style-library matches off as model predictions.
     for entry in (() if artists else library):
         match = next((tag for word, tag in hints.items() if word in entry["group"] + entry["note"]), None)
@@ -368,7 +371,7 @@ def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10,
             break
     return dict(model=REPO, revision=REV, target_nai_model=target,
                 artist_model=artist_model.spec.repo if len(getattr(artist_model, "artist_indices", [])) else None,
-                tags=tags, artists=artists, cache_hit=hit,
+                tags=tags, artists=artists, artist_candidates=ranked[:candidate_count], cache_hit=hit,
                 prompt=", ".join(t["tag"] for t in tags), artist_prompt=", ".join(a["tag"] for a in artists))
 
 

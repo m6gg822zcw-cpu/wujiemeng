@@ -51,6 +51,29 @@ class LearningTests(unittest.TestCase):
             self.addCleanup(ctx.stop)
         self.start()
 
+    def test_evolution_isolated_cache(self):
+        from contextlib import closing
+        import sqlite3
+        p="/api/evolution/catalog"
+        request=dict(op="read",store_id=self.key,key="b"*64,model=TARGET,artist="artist:example")
+        def post(**values):
+            return self.client.post(p,json={**request,**values},headers=self.headers)
+        self.assertEqual(self.client.post(p,json=request).status_code,401)
+        self.assertFalse(post().json()["hit"])
+        self.assertEqual(post(op="save",scores=[99]*6,post_ids=[10,11]).status_code,200)
+        self.assertEqual(post().json()["scores"],[99]*6)
+        self.assertFalse(post(artist="artist:other").json()["hit"])
+        self.assertEqual(post(op="save",scores=[True]*6,post_ids=[1]).status_code,422)
+        self.assertEqual(post(op="save",scores=[1]*6,post_ids=[1,1]).status_code,422)
+        self.assertEqual(post(url="secret").status_code,422)
+        self.assertEqual(post(store_id=str(uuid4())).status_code,409)
+        self.assertEqual(self.get("/health")["learning"]["memory_version"],0)
+        clean=runpy.run_path(str(Path(__file__).with_name("deploy")/"clean-scores.py"))["clean"]
+        clean(self.path,now=time.time()+48*3600+2)
+        self.assertFalse(post().json()["hit"])
+        with closing(sqlite3.connect(self.path/"evolution.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM profiles").fetchone()[0],1)
+
     def start(self):
         self.client = TestClient(app.app)
         self.client.__enter__()

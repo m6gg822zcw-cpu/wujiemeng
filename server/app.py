@@ -102,15 +102,33 @@ async def health(request: Request, inventory: bool = False):
     response = dict(service="wujiemeng", api_version=1, status=state, model=REPO, revision=REV,
                     mirror=MIRROR, detail=app.state.error)
     response["learning"] = await app.state.learning.health()
+    response["evolution"] = dict(contract="evolution-v1", max_candidates=10,
+                                 paired=PAIRED, catalog=response["learning"]["ready"])
     if inventory:
         response["models"], response["notices"] = await asyncio.to_thread(list_models, app.state.model, state)
     return JSONResponse(response, headers={"Cache-Control": "no-store"})
+
+
+async def inference_job(app, fn, *args):
+    # Keep a slot until a disconnected client’s CPU job has really left the pool.
+    job = asyncio.get_running_loop().run_in_executor(app.state.pool, fn, *args)
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        app.state.active += 1
+        def release(done):
+            app.state.active -= 1
+            if not done.cancelled():
+                done.exception()
+        job.add_done_callback(release)
+        raise
 
 
 @app.post("/api/predict")
 async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
                     threshold: float = Query(.35, ge=0, le=1),
                     refiner: Literal["tipo", "vlm"] = "tipo",
+                    candidate_count: int = Query(3, ge=3, le=10),
                     artist_threshold: float = Query(.10, ge=0, le=1),
                     artist_top_k: int = Query(5, ge=1, le=15), target_nai_model: str = Query("", max_length=96)):
     authorize(request)
@@ -136,9 +154,9 @@ async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
             raise HTTPException(413, "图片超过 8 MB")
         if not raw:
             raise HTTPException(422, "图片为空")
-        result = await asyncio.get_running_loop().run_in_executor(app.state.pool, predict, app.state.model, raw,
+        result = await inference_job(app, predict, app.state.model, raw,
                                                                  top_k, threshold, target_nai_model, app.state.artists,
-                                                                 artist_threshold, artist_top_k, refiner)
+                                                                 artist_threshold, artist_top_k, refiner, candidate_count)
         return JSONResponse(dict(result, request_id=str(uuid4()), elapsed_ms=round(1000 * (time.monotonic()-started))),
                             headers={"Cache-Control": "no-store"})
     except ValueError as exc:
@@ -171,7 +189,7 @@ async def compare_images(request: Request):
                 if len(raw) > MAX_BYTES:
                     raise HTTPException(413, "单张图片超过 8 MB")
                 pair.append(raw)
-        report = await asyncio.get_running_loop().run_in_executor(app.state.pool, composer.compare, app.state.model, *pair)
+        report = await inference_job(app, composer.compare, app.state.model, *pair)
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

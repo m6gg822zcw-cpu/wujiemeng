@@ -12,6 +12,19 @@ def clean(state=STATE, now=None):
     db = state / "scores.sqlite3"
     if db.is_symlink() or state.is_symlink():
         raise RuntimeError("拒绝通过符号链接访问分数缓存")
+    observations=state / "evolution.sqlite3"
+    if observations.exists():
+        for suffix in ("","-wal","-shm","-journal"):
+            f=Path(str(observations)+suffix)
+            if f.is_symlink() or f.exists() and (not f.is_file() or f.stat().st_nlink!=1):
+                raise RuntimeError("画师缓存路径异常")
+        with closing(sqlite3.connect(observations.as_uri()+"?mode=rw",uri=True,timeout=5)) as aux:
+            aux.execute("PRAGMA trusted_schema=OFF")
+            with aux:
+                if aux.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='samples'").fetchone():
+                    if aux.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='samples'").fetchone():
+                        raise RuntimeError("画师缓存存在未知触发器")
+                    aux.execute("DELETE FROM samples WHERE typeof(used)='integer' AND used<=?",(int(time.time() if now is None else now)-RETENTION,))
     if not db.exists():
         return 0, 0
     cutoff = int(time.time() if now is None else now) - RETENTION
