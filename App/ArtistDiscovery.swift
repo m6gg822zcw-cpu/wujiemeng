@@ -240,8 +240,9 @@ struct StyleTrials {
         let prior=Set(queries.filter { $0.key.hasPrefix(prefix) && $0.key != key }.values.flatMap { $0.map(\.id) })
         let firstEngine=queries[prefix+"1"]?.first?.engine
         let engines=provider.order.sorted { a,b in a.rawValue==firstEngine && b.rawValue != firstEngine }
+        var incomplete = false
         for engine in engines {
-            if provider == .automatic && (failures[engine] ?? 0)>=2 { continue }
+            if provider == .automatic && (failures[engine] ?? 0)>=2 { incomplete=true; continue }
             do {
                 let raw=try await loader.results(query,engine:engine,page:page)
                 let found=raw.filter { !prior.contains($0.id) }
@@ -253,10 +254,11 @@ struct StyleTrials {
                 for hit in found { sources[hit.id]=hit }
                 return found
             } catch is CancellationError { throw CancellationError() }
-            catch { try Task.checkCancellation();failures[engine,default:0]+=1 }
+            catch { try Task.checkCancellation(); incomplete=true; failures[engine,default:0]+=1 }
         }
         // A network outage must not permanently lock out both providers for later model queries.
         if provider.order.allSatisfy({ (failures[$0] ?? 0)>=2 }) { failures.removeAll() }
+        if incomplete { throw PageReadTimeout(stage:"等待第 "+String(page)+" 页搜索结果") }
         queries[key]=[]
         return []
     }
@@ -272,6 +274,7 @@ struct StyleTrials {
             documents[id]=page
             return page
         } catch is CancellationError { throw CancellationError() }
+        catch let timeout as PageReadTimeout { throw timeout }
         catch {
             try Task.checkCancellation()
             unavailable.insert(id)

@@ -304,7 +304,7 @@ final class AtlasTests: XCTestCase {
         let browser = BrowserEngine()
         browser.webView.frame = CGRect(x: 0, y: 0, width: 390, height: 780)
         let fixture = """
-        <select id="codexSelect" onchange="document.querySelector('#codexBtnText').textContent=this.selectedOptions[0].text"><option>v5</option><option>v4.5</option></select><span id="codexBtnText">v5</span>
+        <select id="codexSelect" onchange="document.querySelector('#codexBtnText').textContent=this.selectedOptions[0].text;document.querySelector('.card-title').textContent=this.selectedOptions[0].text"><option>v5</option><option>v4.5</option></select><span id="codexBtnText">v5</span>
         <input type="search" id="search" oninput="document.querySelector('.card-title').textContent=this.value">
         <article class="card"><h3 class="card-title">Example</h3>
         <button class="card-detail-btn" onclick="const x=document.querySelector('#lightbox');x.hidden=false;x.classList.add('is-open');">查看详情</button>
@@ -1659,6 +1659,8 @@ final class EvolutionTests:XCTestCase {
         s.evo.mode = .maximum
         XCTAssertEqual(s.candidateCount,10)
         s.danbooru=DanPreferences(enabled:false)
+        XCTAssertEqual(s.candidateCount,10)
+        s.evo.cross=false
         XCTAssertEqual(s.candidateCount,3)
     }
     func testRankingRejectsMalformedAndLowQualityPosts() throws {
@@ -2019,7 +2021,7 @@ final class DiscoveryTests:XCTestCase {
         let browser=BrowserEngine()
         browser.webView.frame=CGRect(x:0,y:0,width:390,height:780)
         let fixture="""
-        <select id="codexSelect" onchange="document.querySelector('#codexBtnText').textContent=this.selectedOptions[0].text"><option>v4.5</option><option>v5</option></select><span id="codexBtnText">v4.5</span>
+        <select id="codexSelect" onchange="document.querySelector('#codexBtnText').textContent=this.selectedOptions[0].text;document.querySelector('.card-title').textContent=this.selectedOptions[0].text"><option>v4.5</option><option>v5</option></select><span id="codexBtnText">v4.5</span>
         <input type="search" id="search" oninput="document.querySelector('.card-title').textContent=this.value">
         <article class="card"><h3 class="card-title">n/a</h3><div class="card-tags">1.2::artist:found::, artist:second</div></article>
         <article class="card"><div class="card-title">other</div><div class="card-tags">artist:wrong</div></article>
@@ -2502,7 +2504,9 @@ extension PublicResearchTests {
     @MainActor func testPublicSearchAvailability() async throws {
         // Independent of the deterministic contract tests. No accounts or application inputs.
         let session=ResearchSession(loader:PublicReader())
-        let hits=try await session.search("watercolor illustration museum collection",provider:.automatic)
+        let hits: [ResearchHit]
+        do { hits=try await session.search("watercolor illustration museum collection",provider:.automatic) }
+        catch is PageReadTimeout { throw XCTSkip("Public search providers did not finish loading on this simulator") }
         guard !hits.isEmpty else { throw XCTSkip("Both public engines returned no usable results on this simulator") }
         for hit in hits.prefix(2) {
             if let article=try? await session.article(hit.id) {
@@ -2712,5 +2716,288 @@ extension DanbooruQualityTests {
         for _ in 0..<200 where agent.running { try await Task.sleep(nanoseconds:50_000_000) }
         XCTAssertEqual(count,2,store.notice)
         XCTAssertTrue(sent,"Later-page image missing from visual input")
+    }
+}
+
+extension AtlasTests {
+    @MainActor private func fixture(_ html:String) async throws -> BrowserEngine {
+        let browser=BrowserEngine()
+        browser.webView.frame=CGRect(x:0,y:0,width:390,height:700)
+        browser.webView.loadHTMLString("<meta name='viewport' content='width=device-width, initial-scale=1'>"+html,
+                                       baseURL:URL(string:Settings.atlas))
+        try await waitForFixture(browser,at:Settings.atlas)
+        return browser
+    }
+
+    @MainActor private func scan(_ browser:BrowserEngine,views:Int=3) async throws -> AtlasScan {
+        let source=try XCTUnwrap(Settings().artistSources.first { $0.id=="quicktag" })
+        return try await browser.scanAtlas(source,topics:[PaintTerm("水彩","watercolor")],model:Settings.full5,
+                                           views:views,images:false)
+    }
+
+    @MainActor func testDelayedSearchAndThreeAJAXPagesKeepTheirOwnCards() async throws {
+        let browser=try await fixture("""
+        <input id="search" type="search"><article class="card"><h3 class="card-title">old</h3>
+        <p class="card-tags">artist:stale</p></article><nav class="pagination"><span aria-current="page">0</span>
+        <button aria-label="下一页">下一页</button></nav><script>
+        let pageNumber=0;
+        function requestPage(n){
+          pageNumber=n;
+          document.querySelector('[aria-current]').textContent=String(n);
+          setTimeout(()=>{
+            document.querySelector('.card-title').textContent='watercolor '+n;
+            document.querySelector('.card-tags').textContent='artist:verified_stage_'+n;
+            if(n===3)document.querySelector('button').disabled=true;
+          },1500);
+        }
+        document.querySelector('#search').oninput=()=>requestPage(1);
+        document.querySelector('button').onclick=()=>requestPage(pageNumber+1);
+        </script>
+        """)
+        let result=try await scan(browser)
+        XCTAssertEqual(result.screens,3)
+        XCTAssertEqual(result.count,3)
+        XCTAssertEqual(result.leads.map(\.tag),["artist:verified_stage_1","artist:verified_stage_2","artist:verified_stage_3"])
+        XCTAssertTrue(result.notices.isEmpty,result.notices.joined(separator:" "))
+    }
+
+    @MainActor func testStuckNextPageRetainsEvidenceAndCanFinishLater() async throws {
+        let browser=try await fixture("""
+        <input id="search"><article class="card"><h3 class="card-title">watercolor</h3>
+        <p class="card-tags">artist:first_page</p></article><button aria-label="下一页">下一页</button>
+        """)
+        browser.readinessTimeout = .seconds(2)
+        let result=try await scan(browser)
+        XCTAssertEqual(result.screens,1)
+        XCTAssertEqual(result.leads.map(\.tag),["artist:first_page"])
+        XCTAssertTrue(result.notices.contains(where:{$0.contains("第 2 屏") && $0.contains("超时")}))
+        XCTAssertThrowsError(try browser.evidence(for:"artist:first_page"))
+        do { _=try await browser.snapshot(); XCTFail("Old page accepted after timeout") }
+        catch is PageReadTimeout {}
+        _=try await browser.webView.evaluateJavaScript("document.querySelector('.card-tags').textContent='artist:late_page'")
+        let next=try await browser.snapshot()
+        let cards=try XCTUnwrap(next["cards"] as? [[String:Any]])
+        XCTAssertEqual(cards.first?["prompt"] as? String,"artist:late_page")
+    }
+
+    @MainActor func testExplicitEmptyAfterDelayedSearchIsACompletedResult() async throws {
+        let browser=try await fixture("""
+        <input id="search" oninput="setTimeout(()=>{document.querySelector('article').remove();document.querySelector('output').textContent='没有匹配结果'},1300)">
+        <article class="card"><h3 class="card-title">old</h3><p class="card-tags">artist:stale</p></article>
+        <output role="status"></output>
+        """)
+        let result=try await scan(browser)
+        XCTAssertEqual(result.screens,0)
+        XCTAssertTrue(result.notices.isEmpty)
+        XCTAssertTrue(result.leads.isEmpty)
+    }
+
+    @MainActor func testCancellingDuringAContentWaitDoesNotReadTheShell() async throws {
+        let browser=try await fixture("<select id='codexSelect'><option>v5</option></select><span id='codexBtnText'>v5</span>")
+        let work=Task { @MainActor in try await browser.snapshot() }
+        for _ in 0..<40 where browser.waitingStage.isEmpty { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertFalse(browser.waitingStage.isEmpty)
+        browser.cancelLoading()
+        do { _=try await work.value; XCTFail("Cancelled content wait produced evidence") }
+        catch is CancellationError {}
+        XCTAssertTrue(browser.waitingStage.isEmpty)
+    }
+
+    @MainActor func testScreenshotWaitsForVisibleImageDecodeAndIgnoresBelowFoldImage() async throws {
+        let browser=try await fixture("""
+        <article class="card"><h3 class="card-title">watercolor</h3><p class="card-tags">artist:sample</p>
+        <img id="visibleSample" width="220" height="180"></article><div style="height:2000px"></div>
+        <article class="card"><h3 class="card-title">below fold</h3><img id="below" width="220" height="180"></article>
+        """)
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window=UIWindow(windowScene:scene)
+        let host=UIViewController()
+        window.rootViewController=host
+        window.isHidden=false
+        host.view.addSubview(browser.webView)
+        browser.webView.frame=host.view.bounds
+        host.view.layoutIfNeeded()
+        defer { window.isHidden=true; browser.webView.removeFromSuperview() }
+        _=try await browser.snapshot()
+        _=try await browser.webView.evaluateJavaScript("""
+        const img=document.getElementById('visibleSample'), c=document.createElement('canvas');
+        c.width=220;c.height=180; const pen=c.getContext('2d');pen.fillStyle='blue';pen.fillRect(0,0,220,180);
+        img.dataset.src=c.toDataURL('image/png');setTimeout(()=>{img.src=img.dataset.src;},1500);true
+        """)
+        browser.readinessTimeout = .seconds(7)
+        let capture=try await browser.screenshot()
+        XCTAssertGreaterThan(capture.size.width,100)
+        let loaded=try await browser.webView.evaluateJavaScript("document.querySelector('#visibleSample').naturalWidth===220 && document.querySelector('#below').naturalWidth===0")
+        XCTAssertEqual(loaded as? Bool,true)
+    }
+}
+
+@MainActor private final class DelayedResearchFixture:ResearchLoading {
+    var searches=0,opens=0
+    func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
+        searches+=1
+        if searches==1 { throw PageReadTimeout(stage:"等待搜索结果") }
+        return [ResearchHit(title:"watercolors",url:URL(string:"https://example.org/ink")!,snippet:"",engine:engine.rawValue)]
+    }
+    func read(_ url:URL) async throws -> ResearchPage {
+        opens+=1
+        if opens==1 { throw PageReadTimeout(stage:"等待正文") }
+        return ResearchPage(url:url,text:"artist:ink")
+    }
+}
+
+extension PublicResearchTests {
+    @MainActor func testPublicTimeoutCanRetrySameQueryAndArticle() async throws {
+        let loader=DelayedResearchFixture()
+        let session=ResearchSession(loader:loader)
+        do { _=try await session.search("watercolor",provider:.duck); XCTFail("Loading failure reported as no results") }
+        catch is PageReadTimeout {}
+        let hits=try await session.search("watercolor",provider:.duck)
+        let id=try XCTUnwrap(hits.first?.id)
+        do { _=try await session.article(id); XCTFail("Loading failure reported as ready") }
+        catch is PageReadTimeout {}
+        let page=try await session.article(id)
+        XCTAssertEqual(page.text,"artist:ink")
+        XCTAssertEqual(loader.searches,2)
+        XCTAssertEqual(loader.opens,2)
+    }
+
+    @MainActor func testPublicSearchDistinguishesLoadingEmptyAndCompletedResults() async throws {
+        let view=WKWebView(frame:CGRect(x:0,y:0,width:390,height:700))
+        view.loadHTMLString("<main id='links'><div role='status'>Loading</div></main>",baseURL:URL(string:"https://example.org/"))
+        for _ in 0..<250 where view.isLoading || view.url==nil { try await Task.sleep(for:.milliseconds(100)) }
+        func read() async throws -> Any? {
+            try await view.callAsyncJavaScript(PublicDiscovery.settledResultsJS,arguments:[:],in:nil,contentWorld:.defaultClient)
+        }
+        let pending=try await read()
+        XCTAssertTrue(pending==nil || pending is NSNull)
+        _=try await view.evaluateJavaScript("document.querySelector('[role=status]').textContent='No results found'")
+        let empty=try await read()
+        XCTAssertEqual((empty as? [[String:String]])?.count,0)
+        _=try await view.evaluateJavaScript("document.querySelector('main').innerHTML='<a class=result__a href=/example>Watercolor</a>'")
+        let ready=try await read()
+        XCTAssertEqual((ready as? [[String:String]])?.first?["title"],"Watercolor")
+    }
+}
+
+private struct DisabledDanTransport:DanTransport {
+    func get(_ url:URL,image:Bool) async throws -> Data {
+        XCTFail("Disabled Danbooru was contacted")
+        throw StudioError("D 站已关闭")
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testDisabledDanGradesLocalArtistSampleAndGeneratedImageWithIndependentSources() async throws {
+        let store=StudioStore()
+        let prior=store.state,previous=store.settings,oldGoal=store.goal,selection=store.currentRecipeID,skip=store.learning.skip
+        defer {
+            store.state=prior; store.settings=previous; store.goal=oldGoal; store.currentRecipeID=selection
+            store.learning.skip=skip; MockProtocol.handler=nil
+        }
+        var s=Settings()
+        s.model="independent-score-fixture"
+        s.naiBase="https://images.example.org"
+        s.evo.cross=true
+        s.evo.planStyle=false
+        s.evo.webDiscovery=false
+        s.evo.publicSearch=false
+        s.evo.mode = .eco
+        s.evo.solo=true
+        s.useModelCache=false
+        s.automaticParameters=false
+        s.automatedTests=true
+        s.maxImages=1
+        s.maxRounds=2
+        s.danbooru=DanPreferences(enabled:false)
+        s.inference=InferenceConnection()
+        store.settings=s
+        store.goal="单画师水彩"
+        store.learning.skip=false
+        let ref=qualityFixture()
+        store.replaceReference(ref)
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        let sample=UIGraphicsImageRenderer(size:ref.size,format:format).image { ctx in
+            ref.draw(at:.zero); UIColor.blue.setFill(); ctx.fill(CGRect(x:260,y:10,width:180,height:460))
+        }
+        let png=try XCTUnwrap(sample.pngData())
+        let (file,_)=try ImageLoader.saveGenerated(png)
+        defer { try? FileManager.default.removeItem(at:Disk.imageURL(file)) }
+        let record=try store.addArtist(tag:"artist:independent_water",source:"本机画廊",evidence:"单画师",note:"水彩")
+        let recipe=Recipe(name:"水彩练习",artists:[ArtistWeight(id:record.id,weight:1)],scene:"cloud",style:"watercolor",negative:"",analysis:"")
+        var study=TestImage(file:file,recipe:recipe,prompt:"1.00::artist:independent_water::, watercolor, cloud",negative:"",seed:1,settings:s)
+        study.qualityChecked=true
+        store.state.images=[study]
+        let artists=[InferenceResult.Artist(tag:record.tag,evidence:"",source:"fixture",model_fit:"unknown",weight:1)]
+        store.inferenceReport=InferenceResult(pipeline:nil,model:"fixture",revision:"1",target_nai_model:s.naiModel,request_id:"a",tags:[],artists:artists,cache_hit:true)
+        var candidateGrades=0,generated=0,pairGrades=0
+        MockProtocol.handler={ request in
+            if request.url?.host=="images.example.org" { generated+=1; return (200,png) }
+            var bytes=request.httpBody
+            if bytes==nil,let stream=request.httpBodyStream {
+                stream.open();defer { stream.close() }
+                var chunk=[UInt8](repeating:0,count:8192),data=Data()
+                while true { let n=stream.read(&chunk,maxLength:chunk.count); if n<=0 { break };data.append(contentsOf:chunk.prefix(n)) }
+                bytes=data
+            }
+            let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(bytes)) as? [String:Any])
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            if body["tools"] != nil {
+                let parts=try XCTUnwrap(messages[1]["content"] as? [[String:Any]])
+                let raw=try XCTUnwrap(parts.first?["text"] as? String)
+                let context=try XCTUnwrap(try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any])
+                let rows=try XCTUnwrap(context["本轮候选"] as? [[String:Any]])
+                let verified=try XCTUnwrap(rows.first { $0["样图已核验"] as? Bool==true })
+                let chosen=[["id":verified["id"] as? String ?? "","weight":1.0] as [String:Any]]
+                return try self.reply("assemble_recipe",["name":"single verified","scene":"cloud","artists":chosen])
+            }
+            let parts=try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
+            XCTAssertEqual(parts.filter { $0["type"] as? String=="image_url" }.count,2)
+            let content:String
+            if (messages.first?["content"] as? String)?.contains("post_id")==true {
+                candidateGrades+=1
+                XCTAssertTrue(parts.contains { ($0["text"] as? String)?.contains("本机单画师测图")==true })
+                content=#"[{"post_id":1,"quality":96,"severe_defect":false,"scores":[91,91,91,91,91,91,91,91,91,91,91,91]}]"#
+            } else {
+                pairGrades+=1
+                content=#"{"strengths":"笔触","weaknesses":"细节","next":"观察线条","issue":"none","quality":"pass","scores":[95,95,95,95,95,95,95,95,95,95,95,95]}"#
+            }
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":content]]]]))
+        }
+        let app=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                            dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        app.start()
+        defer { app.stop() }
+        for _ in 0..<450 where app.running { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertFalse(app.running,app.stage)
+        XCTAssertEqual(candidateGrades,1,store.notice+" "+app.stage)
+        XCTAssertEqual(generated,1)
+        XCTAssertEqual(pairGrades,1)
+        let finished=try XCTUnwrap(store.state.images.first { $0.id != study.id })
+        XCTAssertEqual(finished.fusionReview?.scores,[Int](repeating:95,count:12))
+        XCTAssertTrue(store.state.logs.contains { $0.kind=="样图评分来源" && $0.text.contains("水彩练习") })
+        try? FileManager.default.removeItem(at:Disk.imageURL(finished.file))
+    }
+}
+
+extension AtlasTests {
+    @MainActor func testAtlasScoringKeepsOnlyAnAttributedSingleArtistImage() async throws {
+        let url="data:image/png;base64,"+(try XCTUnwrap(qualityFixture().pngData())).base64EncodedString()
+        let browser=try await fixture("""
+        <input id="search"><article class="card"><h3 class="card-title">study</h3>
+        <div class="card-tags">artist:ink</div><img width="200" height="130" src="\(url)"></article>
+        <article class="card"><h3 class="card-title">blend</h3>
+        <div class="card-tags">artist:ink, artist:second</div><img width="200" height="130" src="\(url)"></article>
+        """)
+        let source=try XCTUnwrap(Settings().artistSources.first { $0.id=="quicktag" })
+        let result=try await browser.scanAtlas(source,topics:[PaintTerm("ink","ink")],model:Settings.full5,
+                                              views:1,images:false,sampleArtist:"artist:ink",sampleLimit:3)
+        XCTAssertEqual(result.samples.count,1,result.notices.joined(separator:" "))
+        let evidence=try XCTUnwrap(result.samples.first?.source)
+        XCTAssertEqual(evidence.location,Settings.atlas)
+        XCTAssertTrue(evidence.label.contains("study"))
+        XCTAssertFalse(ArtistSample.belongs("artist:ink, artist:second",to:"artist:ink"))
+        XCTAssertFalse(ArtistSample.belongs("-1.1::artist:ink::",to:"artist:ink"))
     }
 }

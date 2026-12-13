@@ -17,8 +17,19 @@ import Combine
         return view
     }
     private var generation = 0
+    var readinessTimeout: Duration = .seconds(20)
+    @Published private(set) var waitingStage = ""
+    private var waitTicket: UUID?
+    private var pendingContent = PageExpectation()
+    private var evidenceMoment: PageMoment?
     func cancelLoading() {
         generation &+= 1
+        waitTicket = nil
+        waitingStage = ""
+        pendingContent = PageExpectation()
+        evidenceMoment = nil
+        extractedURL = ""
+        pendingNavigation = nil
         instance?.stopLoading()
         loading = false
     }
@@ -59,22 +70,25 @@ import Combine
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        pendingNavigation = navigation
         extractedURL = ""
+        evidenceMoment = nil
         loading = true
         error = ""
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard pendingNavigation === navigation else { return }
         loading = false
         url = webView.url?.absoluteString ?? ""
         title = webView.title ?? "画师法典"
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code == NSURLErrorCancelled { return }
+        guard pendingNavigation === navigation, (error as NSError).code != NSURLErrorCancelled else { return }
         loading = false
         self.error = error.localizedDescription
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code == NSURLErrorCancelled { return }
+        guard pendingNavigation === navigation, (error as NSError).code != NSURLErrorCancelled else { return }
         loading = false
         self.error = error.localizedDescription
     }
@@ -98,7 +112,7 @@ import Combine
         return nil
     }
 
-    func navigate(_ value: String,polls:Int=120) async throws {
+    func navigate(_ value: String) async throws {
         guard let u = URL(string: value), u.scheme == "https", u.host != nil,
               u.user == nil, u.password == nil else { throw StudioError("法典网址须为 HTTPS") }
         guard !DanAPI.isDan(u) else { throw StudioError("D 站请使用带质检的专用检索") }
@@ -110,13 +124,15 @@ import Combine
         error = ""
         extractedURL = ""
         reloadUsed = false
+        pendingContent = PageExpectation()
+        evidenceMoment = nil
         pendingNavigation = webView.load(URLRequest(url: u))
-        for _ in 0..<polls {
+        for _ in 0..<120 {
             try await Task.sleep(nanoseconds: 250_000_000)
             guard generation == epoch else { throw CancellationError() }
             if !loading {
                 if !error.isEmpty { throw StudioError(error) }
-                try await Task.sleep(nanoseconds: 500_000_000)
+                try await settle("等待网页正文")
                 return
             }
         }
@@ -131,17 +147,22 @@ import Combine
 
     func snapshot(query: String = "") async throws -> [String: Any] {
         guard hasPage else { throw StudioError("请先打开法典") }
-        if webView.url?.host == "novelai.quicktagcloud.com" {
-            for _ in 0..<24 {
-                try Task.checkCancellation()
-                let ready = try await javascript("return !!document.querySelector('article.card,#lightbox.is-open') || !!document.querySelector('#codexSelect option') && !document.querySelector('#codexBtnText')?.textContent.includes('加载中');")
-                if ready as? Bool == true { break }
-                try await Task.sleep(nanoseconds: 250_000_000)
+        let end = ContinuousClock.now + readinessTimeout
+        let epoch = generation
+        var result: [String:Any]
+        while true {
+            let state = try await waitForPage(pendingContent,stage:"等待读取当前页",deadline:end)
+            guard let page = try await javascript(Self.snapshotScript,arguments:["searchTerm":String(query.prefix(100))]) as? [String:Any] else {
+                throw StudioError("无法读取当前页面")
             }
-        }
-        let script = Self.snapshotScript
-        guard var result = try await javascript(script, arguments:["searchTerm":String(query.prefix(100))]) as? [String: Any] else {
-            throw StudioError("无法读取当前页面")
+            let after = try await moment()
+            guard generation == epoch else { throw CancellationError() }
+            if !loading, after.ready, !after.busy, after.sameScreen(as:state) {
+                result = page
+                evidenceMoment = after
+                pendingContent = PageExpectation()
+                break
+            }
         }
         weightsByTag.removeAll()
         evidenceByTag.removeAll()
@@ -164,36 +185,44 @@ import Combine
         let bounds = webView.bounds
         guard webView.window != nil, !webView.isLoading, bounds.width >= 50, bounds.height >= 50,
               bounds.width.isFinite, bounds.height.isFinite else { throw StudioError("法典页面尚未就绪") }
+        let expected = evidenceMoment
+        let epoch = generation
+        let state = try await waitForPage(pendingContent,stage:"等待可见样图解码",visual:true)
+        if let expected, !state.sameScreen(as:expected) { throw StudioError("样图所属页面已变化，请重新读取") }
         let configuration = WKSnapshotConfiguration()
         configuration.afterScreenUpdates = true
         configuration.snapshotWidth = NSNumber(value: Double(min(480, bounds.width, 900 * bounds.width / bounds.height)))
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UIImage, Error>) in
+        let captured = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UIImage, Error>) in
             webView.takeSnapshot(with: configuration) { image, error in
                 if let image { continuation.resume(returning: image) }
                 else { continuation.resume(throwing: error ?? StudioError("网页截图失败，请打开法典页重试")) }
             }
         }
+        let after = try await moment(visual:true)
+        try Task.checkCancellation()
+        guard generation == epoch else { throw CancellationError() }
+        guard !loading, !after.busy, after.ready, after.imagesReady, after.sameScreen(as:state), after.media == state.media else {
+            throw StudioError("截图时样图已变化，请重新读取")
+        }
+        return captured
     }
 
     func click(_ id: String) async throws {
-        let epoch = generation
+        let before = try await moment()
         let result = try await javascript("""
         const el = document.querySelector('[data-wujie-id="' + id + '"]');
         if (!el) return false;
-        el.scrollIntoView({block:'center'}); el.click(); return true;
+        const text=(el.getAttribute('aria-label')||el.innerText||'').trim();
+        const page=el.matches('[rel="next"],[rel="prev"],.pagination button,.pagination a')||/下一页|上一页|next page|previous page/i.test(text);
+        const detail=el.matches('.card-detail-btn,.zoom-btn,#lightboxNext,#lightboxPrev,#lightboxClose');
+        el.scrollIntoView({block:'center'}); el.click(); return page?'page':detail?'detail':el.href?'page':'content';
         """, arguments: ["id": id])
-        guard (result as? Bool) == true else { throw StudioError("页面元素已变化，请重新读取页面") }
-        // Allow document and client-side navigations to settle; no credential or script bridge is exposed.
-        try await Task.sleep(nanoseconds: 800_000_000)
-        for _ in 0..<80 {
-            guard generation == epoch else { throw CancellationError() }
-            if !loading { break }
-            try await Task.sleep(nanoseconds: 250_000_000)
-        }
-        if loading { throw StudioError("网页仍在加载，请重新读取") }
+        guard let kind = result as? String else { throw StudioError("页面元素已变化，请重新读取页面") }
+        try begin(kind == "page" ? .page : kind == "detail" ? .detail : .content,before:before)
+        try await settle("等待点击后的内容")
     }
     func fill(_ id: String, value: String) async throws {
-        let epoch = generation
+        let before = try await moment(term:value)
         let result = try await javascript("""
         const el = document.querySelector('[data-wujie-id="' + id + '"]');
         if (!el || !['INPUT','TEXTAREA'].includes(el.tagName)) return false;
@@ -209,15 +238,12 @@ import Combine
         return true;
         """, arguments: ["id": id, "value": value, "submit": true])
         guard (result as? Bool) == true else { throw StudioError("未找到搜索输入框") }
-        try await Task.sleep(nanoseconds: 1_000_000_000)
-        for _ in 0..<80 {
-            guard generation == epoch else { throw CancellationError() }
-            if !loading { break }
-            try await Task.sleep(nanoseconds: 250_000_000)
-        }
+        try begin(.search(value),before:before)
+        try await settle("等待检索结果")
     }
     func selectCodex(_ label: String) async throws {
         guard hasPage, webView.url?.host == "novelai.quicktagcloud.com" else { throw StudioError("此操作仅适用于 QuickTagCloud 的可见法典库") }
+        let before = try await moment()
         let ok = try await javascript("""
         const select = document.querySelector('#codexSelect');
         const option = Array.from(select?.options || []).find(o => !o.disabled && o.textContent.trim() === label);
@@ -229,13 +255,23 @@ import Combine
         return true;
         """, arguments:["label":label])
         guard ok as? Bool == true else { throw StudioError("法典库名已变化，请从页面 books 中选择实际名称") }
-        extractedURL = ""
-        try await Task.sleep(nanoseconds: 650_000_000)
+        try begin(.book(label),before:before)
+        try await settle("等待法典切换")
     }
 
     func scroll(_ pixels: Int) async throws {
-        _ = try await javascript("const box=document.querySelector('#lightbox.is-open #lightboxScroll'); (box||window).scrollBy(0,pixels); return true;", arguments: ["pixels": max(-3000, min(pixels, 3000))])
-        try await Task.sleep(nanoseconds: 500_000_000)
+        let before = try await moment()
+        let moved = try await javascript("""
+        let box=document.querySelector('#lightbox.is-open #lightboxScroll')||document.querySelector('article.card')?.parentElement;
+        while(box&&box!==document.body&&!(box.scrollHeight>box.clientHeight+2&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;
+        if(!box||box===document.body)box=document.scrollingElement;
+        if(!box)return false;
+        const old=box.scrollTop;
+        box.scrollBy({top:pixels,behavior:'instant'});
+        return Math.abs(box.scrollTop-old)>0;
+        """, arguments:["pixels":max(-3000,min(pixels,3000))])
+        try begin(moved as? Bool == true ? .manualScroll : .content,before:before)
+        try await settle("等待滚动后的内容")
     }
     func suggestedWeight(for tag: String) -> Double? {
         guard !extractedURL.isEmpty, extractedURL == webView.url?.absoluteString else { return nil }
@@ -328,6 +364,9 @@ import Combine
         if(search)mark(search,'搜索标题或标签');
         document.querySelectorAll('#onboardingSkip,#mobileSearchBtn,#searchScopeBtn,#codexBtn,#codexMenu button,#searchClear,#resumePrompt [data-close]').forEach(el=>{if(visible(el)&&elements.length<45)mark(el)});
         const nodes=Array.from(document.querySelectorAll('article.card')).filter(visible);
+        let pane=nodes[0]?.parentElement;
+        while(pane&&pane!==document.body&&!(/auto|scroll|hidden|clip/.test(getComputedStyle(pane).overflowY)&&pane.scrollHeight>pane.clientHeight+2))pane=pane.parentElement;
+        const clip=pane&&pane!==document.body?pane.getBoundingClientRect():{top:0,bottom:innerHeight,left:0,right:innerWidth};
         nodes.sort((a,b)=>Math.abs(a.getBoundingClientRect().top)-Math.abs(b.getBoundingClientRect().top));
         for(const card of nodes.slice(0,24)){
           const title=clean(card.querySelector('.card-title'));
@@ -335,7 +374,7 @@ import Combine
           const btn=card.querySelector('.card-detail-btn')||card.querySelector('.zoom-btn');
           const id=btn?mark(btn,'查看详情 '+title):'';
           const r=card.getBoundingClientRect();
-          cards.push({title:title.slice(0,130),prompt,detailID:id,onScreen:r.bottom>0 && r.top<innerHeight && r.right>0 && r.left<innerWidth});
+          cards.push({title:title.slice(0,130),prompt,detailID:id,onScreen:r.bottom>Math.max(0,clip.top) && r.top<Math.min(innerHeight,clip.bottom) && r.right>Math.max(0,clip.left) && r.left<Math.min(innerWidth,clip.right)});
           readArtists(prompt);
           if(prompt.includes('::')&&artistStrings.length<8)artistStrings.push(prompt);
         }
@@ -474,6 +513,235 @@ import Combine
     """
 }
 
+private struct PageMoment {
+    let document, content, screen, query, book, empty, media, render, page, position: String
+    let epoch: Int
+    let ready, busy, allMatch, quick, imagesReady: Bool
+
+    init(_ raw: [String:Any], epoch: Int) {
+        self.epoch = epoch
+        func string(_ key: String) -> String { raw[key] as? String ?? "" }
+        func flag(_ key: String) -> Bool { raw[key] as? Bool == true }
+        document = string("document")
+        content = string("content")
+        render = string("render")
+        page = string("page")
+        position = string("position")
+        screen = string("screen")
+        query = string("query")
+        book = string("book")
+        empty = string("empty")
+        media = string("media")
+        ready = flag("ready")
+        busy = flag("busy")
+        allMatch = flag("allMatch")
+        quick = flag("quick")
+        imagesReady = flag("imagesReady")
+    }
+
+    func sameContent(as old: Self) -> Bool {
+        document == old.document && content == old.content && book == old.book && query == old.query && empty == old.empty && page == old.page
+    }
+    func sameScreen(as old: Self) -> Bool { sameContent(as: old) && screen == old.screen }
+}
+
+struct PageReadTimeout: LocalizedError {
+    let stage: String
+    var errorDescription: String? { "\(stage)等待超时，页面内容尚未确认" }
+}
+
+private enum PageChange {
+    case content, search(String), page, scroll, manualScroll, book(String), detail
+}
+
+private struct PageExpectation {
+    var change: PageChange = .content
+    var before: PageMoment?
+
+    var term: String {
+        if case .search(let term) = change { return term }
+        return ""
+    }
+
+    func accepts(_ now: PageMoment, sawLoading: Bool) -> Bool {
+        guard now.ready, !now.busy else { return false }
+        guard let before else { return true }
+        let newDocument = before.document != now.document
+        let changed = newDocument || before.content != now.content || before.empty != now.empty
+        switch change {
+        case .content: return true
+        case .book(let name): return now.book == name && (before.book == name || changed || now.render != before.render || (sawLoading && !now.empty.isEmpty))
+        case .page: return changed || (before.page != now.page && before.render != now.render)
+        case .detail: return changed
+        case .manualScroll: return changed || now.screen != before.screen || now.position != before.position
+        case .scroll: return changed || now.screen != before.screen
+        case .search(let term):
+            guard !now.quick || now.query == term else { return false }
+            return changed || now.allMatch || (before.render != now.render && (!now.empty.isEmpty || !now.quick)) ||
+                   (sawLoading && !now.empty.isEmpty)
+        }
+    }
+}
+
+extension BrowserEngine {
+    // This inspects the result area in the isolated client world. DOM IDs written by
+    // snapshotScript and spinners or images outside the result viewport do not affect it.
+    fileprivate static let readinessScript = #"""
+    const q=s=>document.querySelector(s), all=(s,root=document)=>Array.from(root.querySelectorAll(s));
+    const txt=e=>(e?.textContent||'').trim();
+    const compact=s=>s.toLowerCase().replace(/_/g,' ').replace(/\s+/g,' ').trim();
+    const shown=e=>!!e&&!e.hidden&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';
+    const quick=location.hostname==='novelai.quicktagcloud.com'||!!q('#codexSelect');
+    const detail=quick&&q('#lightbox.is-open:not([hidden])');
+    const cards=quick&&!detail?all('article.card').filter(shown):[];
+    const main=detail||q('main article, .markdown-body, .entry-content, .post-content, main, article:not(.card)')||document.body;
+    const cardKey=c=>[c.getAttribute('data-id')||'',txt(c.querySelector('.card-title')),txt(c.querySelector('.card-tags')).slice(0,400)].join('|');
+    let pane=detail||cards[0]?.parentElement;
+    while(pane&&pane!==document.body&&!(/auto|scroll|hidden|clip/.test(getComputedStyle(pane).overflowY)&&pane.scrollHeight>pane.clientHeight+2))pane=pane.parentElement;
+    const clip=pane&&pane!==document.body?pane.getBoundingClientRect():{left:0,top:0,right:innerWidth,bottom:innerHeight};
+    const inView=e=>{
+        if(!shown(e))return false;
+        const r=e.getBoundingClientRect();
+        return r.width>0&&r.height>0&&r.top<Math.min(innerHeight,clip.bottom)&&r.bottom>Math.max(0,clip.top)&&
+               r.left<Math.min(innerWidth,clip.right)&&r.right>Math.max(0,clip.left);
+    };
+    const status=all('[role="status"],#status,#empty,#emptyState,.empty-state,.no-results,[data-empty],.no-results__message').filter(shown);
+    const emptyText=status.map(e=>txt(e)).find(s=>/无匹配|没有.{0,8}(结果|条目|匹配)|未找到|未搜索到|暂无.{0,5}(结果|条目)|没有更多|no (more )?(results|matches)|nothing found/i.test(s))||'';
+    const busy=all('[aria-busy="true"],[role="progressbar"],.skeleton,.spinner,.loading,[data-loading="true"]').some(inView)||
+        status.some(e=>inView(e)&&/正在加载|加载中|搜索中|^(loading|searching)\b/i.test(txt(e)))||
+        (quick&&/加载中/.test(txt(q('#codexBtnText'))));
+    const visibleCards=cards.filter(inView);
+    const term=compact(expectedTerm);
+    const keys=cards.map(cardKey);
+    const hash=value=>{
+        let n=2166136261;
+        for(let i=0;i<value.length;i++)n=Math.imul(n^value.charCodeAt(i),16777619);
+        return (n>>>0).toString(36);
+    };
+    let tracker=globalThis.__wujieResultChanges;
+    if(!tracker&&document.body){
+        tracker=globalThis.__wujieResultChanges={revision:0};
+        const relevant='article.card,#lightboxTags,#lightboxTitle,[data-empty],.empty-state,.no-results,#emptyState,#empty';
+        const touches=node=>node.nodeType===1&&(node.matches(relevant)||!!node.querySelector(relevant));
+        const observer=new MutationObserver(batch=>{
+            if(batch.some(m=>m.target.parentElement?.closest(relevant)||m.target.closest?.(relevant)||
+                Array.from(m.addedNodes).some(touches)||Array.from(m.removedNodes).some(touches)))tracker.revision++;
+        });
+        observer.observe(document.body,{childList:true,characterData:true,subtree:true});
+    }
+    const genericText=quick?'':(main?.innerText||'').trim().slice(0,48000);
+    // Exclude page numbers and toolbars when determining whether a paginated article changed.
+    const paragraphs=!quick&&main?all('h1,h2,h3,p,li:not(.pagination li),pre,td',main)
+        .filter(e=>!e.closest('nav,.pagination,[role="navigation"]')).slice(0,200):[];
+    const detailText=detail?[txt(q('#lightboxTitle')),txt(q('#lightboxTags')),txt(q('#lightboxNegative'))].join('|'):'';
+    const content=quick?(detail?detailText:keys.join('\n')):(paragraphs.length?paragraphs.map(txt).join('\n'):genericText);
+    const viewport=quick?(detail?detailText:visibleCards.map(cardKey).join('\n')):paragraphs.filter(inView).map(txt).join('\n');
+    const mediaRoot=quick?(detail?[detail]:visibleCards):[main].filter(Boolean);
+    let pictures=[], imagesReady=true;
+    if(visual){
+        const decoded=globalThis.__wujieDecodedImages??=new WeakMap();
+        const imgs=mediaRoot.flatMap(e=>all('img',e)).filter(el=>{
+            if(!shown(el)||el.closest('button,nav,.avatar,[role="navigation"]'))return false;
+            const r=el.getBoundingClientRect();
+            return inView(el)||(quick&&(!r.width||!r.height)&&inView(el.closest('article.card')||el.parentElement));
+        });
+        for(const img of imgs){
+            const url=img.currentSrc||img.getAttribute('src')||'';
+            const lazy=img.dataset.src||img.dataset.lazySrc||img.dataset.original||'';
+            const declared=img.dataset.src||img.dataset.lazySrc;
+            const pendingSource=declared&&new URL(declared,document.baseURI).href!==url&&!img.getAttribute('srcset');
+            const placeholder=pendingSource||(lazy&&(!url||/^(?:data:)|(?:placeholder|spacer|blank\.(?:gif|png))/i.test(url))&&url!==lazy)||
+                              /(?:^|\/)(?:placeholder|spacer|transparent|blank)(?:[._-]|$)/i.test(url);
+            pictures.push(url);
+            if(placeholder||!url||!img.complete||img.naturalWidth<=1||!img.naturalHeight){imagesReady=false;continue;}
+            let state=decoded.get(img);
+            if(!state||state.url!==url){
+                state={url,done:typeof img.decode!=='function'};
+                decoded.set(img,state);
+                if(!state.done)img.decode().then(()=>state.done=true,()=>{});
+            }
+            if(!state.done)imagesReady=false;
+        }
+        if(quick&&!imgs.length)imagesReady=false;
+    }
+    const empty=(quick&&cards.length||detail)?'':emptyText;
+    const ready=!!document.body&&document.readyState!=='loading'&&(quick?
+        (detail?!!(txt(q('#lightboxTags'))||txt(q('#lightboxTitle'))):cards.some(c=>txt(c.querySelector('.card-tags,.card-title')))||!!empty):
+        !!(genericText||main?.querySelector('img,canvas,video')||empty));
+    return {document:globalThis.__wujieDocument??=(Date.now()+'-'+Math.random()),content:hash(content),screen:hash(viewport),
+        query:q('#search')?.value||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
+        empty,media:hash(pictures.join('|')),ready,busy,quick,imagesReady,render:String(tracker?.revision||0),
+        page:txt(q('.pagination [aria-current="page"],nav [aria-current="page"],.pagination .active')),
+        position:String(Math.round((q('#lightbox.is-open #lightboxScroll')||pane&&pane!==document.body&&pane||document.scrollingElement)?.scrollTop||0)),
+        allMatch:!!term&&keys.length>0&&keys.every(k=>compact(k).includes(term))};
+    """#
+
+    private func moment(term: String = "", visual: Bool = false) async throws -> PageMoment {
+        try Task.checkCancellation()
+        let epoch = generation
+        guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"visual":visual]) as? [String:Any] else {
+            throw StudioError("网页状态不可读")
+        }
+        guard generation == epoch else { throw CancellationError() }
+        return PageMoment(state,epoch:epoch)
+    }
+
+    @discardableResult
+    private func waitForPage(_ expectation: PageExpectation, stage: String, visual: Bool = false,
+                             deadline: ContinuousClock.Instant? = nil) async throws -> PageMoment {
+        let end = deadline ?? (.now + readinessTimeout)
+        let epoch = generation
+        let ticket = UUID()
+        waitTicket = ticket
+        waitingStage = stage
+        defer { if waitTicket == ticket { waitingStage = "" } }
+        var previous: PageMoment?
+        var stableSince = ContinuousClock.now
+        var sawLoading = false
+        while ContinuousClock.now < end {
+            try Task.checkCancellation()
+            guard generation == epoch, instance != nil else { throw CancellationError() }
+            if !error.isEmpty { throw StudioError(error) }
+            if !loading, !webView.isLoading {
+                do {
+                    let current = try await moment(term:expectation.term,visual:visual)
+                    guard generation == epoch else { throw CancellationError() }
+                    if current.busy || !current.ready { sawLoading = true }
+                    if expectation.accepts(current,sawLoading:sawLoading) && (!visual || current.imagesReady) {
+                        if let last = previous, current.sameScreen(as:last), !visual || current.media == last.media {
+                            if ContinuousClock.now - stableSince >= .milliseconds(300) { return current }
+                        } else {
+                            previous = current
+                            stableSince = .now
+                        }
+                    } else { previous = nil }
+                } catch let issue as NSError where issue.domain == WKError.errorDomain {
+                    // The JS context can disappear while WebKit commits the new document.
+                    previous = nil
+                }
+            } else { previous = nil; sawLoading = true }
+            try await Task.sleep(for:.milliseconds(100))
+        }
+        throw PageReadTimeout(stage:stage)
+    }
+
+    private func begin(_ change: PageChange, before: PageMoment) throws {
+        try Task.checkCancellation()
+        guard before.epoch == generation else { throw CancellationError() }
+        generation &+= 1
+        extractedURL = ""
+        evidenceMoment = nil
+        pendingContent = PageExpectation(change:change,before:before)
+    }
+
+    @discardableResult
+    private func settle(_ stage: String) async throws -> PageMoment {
+        let result = try await waitForPage(pendingContent,stage:stage)
+        pendingContent = PageExpectation()
+        return result
+    }
+}
+
 struct NativeBrowser: UIViewRepresentable {
     let browser: BrowserEngine
     func makeUIView(context: Context) -> WKWebView { browser.webView }
@@ -513,48 +781,53 @@ struct AtlasScan {
     var frames=[AtlasFrame]()
     var count=0
     var screens=0
+    var notices=[String]()
+    var samples=[ArtistSample]()
 }
 
 extension BrowserEngine {
     // Start each topic from its own empty scroll position, including nested scrollers.
-    private func advanceAtlas(_ index:Int,total:Int) async throws -> Bool {
+    private func advanceAtlas(_ index:Int,total:Int) async throws -> String {
         let moved=try await javascript("""
         const cards=Array.from(document.querySelectorAll('article.card')).filter(c=>c.getBoundingClientRect().height>0);
-        if(!cards.length)return false;
+        if(!cards.length)return 'end';
         let box=cards[0].parentElement;
         while(box && box!==document.body && !(box.scrollHeight>box.clientHeight+2 && /auto|scroll/.test(getComputedStyle(box).overflowY))) box=box.parentElement;
         if(!box || box===document.body)box=document.scrollingElement;
-        if(!box)return false;
+        if(!box)return 'end';
         const before=box.scrollTop, max=Math.max(0,box.scrollHeight-box.clientHeight);
         if(index===0) {
           box.scrollTo({top:0,behavior:'instant'});
-          return true;
+          return 'top';
         }
         if(before>=max-2) {
-          const next=document.querySelector('a[rel="next"],button[aria-label="下一页"],button[aria-label="Next page"],.pagination button.next');
-          if(!next||next.disabled||next.getAttribute('aria-disabled')==='true')return false;
-          if(next.href && new URL(next.href,location.href).origin!==location.origin)return false;
+          const next=Array.from(document.querySelectorAll('a[rel="next"],button[aria-label="下一页"],button[aria-label="Next page"],.pagination .next,#loadMore,button[data-load-more]'))
+            .find(el=>el.getClientRects().length&&!el.disabled&&el.getAttribute('aria-disabled')!=='true');
+          if(!next)return document.querySelector('[data-has-more="true"],[aria-busy="true"]:not([hidden])')?'growth':'end';
+          if(next.href && new URL(next.href,location.href).origin!==location.origin)return 'end';
           next.click();
-          return true;
+          return 'page';
         }
         const delta=Math.max(1,box.clientHeight*.92);
         const dest=Math.max(before+delta,max*index/Math.max(1,total-1));
         box.scrollTo({top:Math.min(max,dest),behavior:'instant'});
-        return true;
+        return 'scroll';
         """,arguments:["index":index,"total":total])
-        return moved as? Bool == true
+        return moved as? String ?? "end"
     }
 
-    func scanAtlas(_ source:ArtistSource,topics:[PaintTerm],model:String,views:Int,images:Bool) async throws -> AtlasScan {
+    func scanAtlas(_ source:ArtistSource,topics:[PaintTerm],model:String,views:Int,images:Bool,sampleArtist:String?=nil,sampleLimit:Int=3) async throws -> AtlasScan {
         var scan=AtlasScan()
         guard source.id=="quicktag", webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典页面不可用") }
-        let page=try await snapshot()
-        let book=ArtistPool.preferredBook(page["books"] as? [String] ?? [],model:model)
-        if let book,book != page["book"] as? String { try await selectCodex(book) }
+        let initial = try await waitForPage(PageExpectation(),stage:"等待法典内容")
+        let options = try await javascript("return Array.from(document.querySelector('#codexSelect')?.options||[]).filter(o=>!o.disabled).map(o=>o.textContent.trim());")
+        let book = ArtistPool.preferredBook(options as? [String] ?? [],model:model)
+        if let book,book != initial.book { try await selectCodex(book) }
         var keys=Set<String>()
         var streams=[[ArtistLead]]()
         for t in topics {
             try Task.checkCancellation()
+            let before = try await moment(term:t.search)
             let ok=try await javascript("""
             if(location.hostname!=='novelai.quicktagcloud.com')return false;
             const e=document.querySelector('#search');
@@ -564,21 +837,41 @@ extension BrowserEngine {
             return true;
             """,arguments:["term":t.search])
             guard ok as? Bool==true else { throw StudioError("法典搜索框暂不可读") }
-            try await Task.sleep(nanoseconds:700_000_000)
+            try begin(.search(t.search),before:before)
             var seen=Set<String>(),seenViews=Set<String>(),lane=[ArtistLead]()
+            do {
+                let results = try await settle("等待“"+t.label+"”检索结果")
+                if !results.empty.isEmpty { streams.append([]); continue }
+            } catch let timeout as PageReadTimeout {
+                scan.notices.append(timeout.localizedDescription)
+                streams.append([])
+                continue
+            }
             for i in 0..<views {
                 try Task.checkCancellation()
-                let advanced=try await advanceAtlas(i,total:views)
-                if !advanced && i>0 { break }
-                try await Task.sleep(nanoseconds:i==0 ? 200_000_000:600_000_000)
+                let previous = try await moment()
+                let movement = try await advanceAtlas(i,total:views)
+                if movement == "end" { break }
+                switch movement {
+                case "page","growth": try begin(.page,before:previous)
+                case "scroll": try begin(.scroll,before:previous)
+                default: try begin(.content,before:previous)
+                }
                 guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
-                let data=try await snapshot()
+                let data: [String:Any]
+                do { data = try await snapshot() }
+                catch let timeout as PageReadTimeout {
+                    scan.notices.append(t.label+" · 第 "+String(i+1)+" 屏 · "+timeout.localizedDescription)
+                    break
+                }
+                guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
                 let label=data["book"] as? String ?? ""
                 if let book,!label.contains(book) { break }
                 let cards=data["cards"] as? [[String:Any]] ?? []
                 let visible=cards.filter { $0["onScreen"] as? Bool==true }
                 let signature=visible.map { ($0["title"] as? String ?? "")+"|"+($0["prompt"] as? String ?? "") }.joined(separator:"\n")
-                if !signature.isEmpty && !seenViews.insert(signature).inserted { break }
+                if cards.isEmpty { break }
+                if !signature.isEmpty && !seenViews.insert(signature).inserted { continue }
                 scan.screens+=1
                 for card in cards {
                     let title=card["title"] as? String ?? ""
@@ -593,10 +886,27 @@ extension BrowserEngine {
                         }
                     }
                 }
-                if images,!visible.isEmpty,let shot=try? await screenshot(),QualityCheck.scan(shot,minimum:200).passed {
-                    let titles=visible.prefix(5).compactMap { $0["title"] as? String }.joined(separator:"、")
-                    let caption=t.label+" · 第 \(i+1) 屏 · "+String(titles.prefix(90))
-                    scan.frames.append(AtlasFrame(label:caption,image:shot))
+                if let artist=sampleArtist,scan.samples.count<sampleLimit,
+                   visible.contains(where:{ ArtistSample.belongs($0["prompt"] as? String ?? "",to:artist) }) {
+                    do {
+                        let found=try await atlasSamples(for:artist,limit:sampleLimit-scan.samples.count)
+                        for item in found where !scan.samples.contains(where:{ ($0.fingerprint ^ item.fingerprint).nonzeroBitCount<=4 }) {
+                            scan.samples.append(item)
+                        }
+                    } catch is CancellationError { throw CancellationError() }
+                    catch { scan.notices.append(t.label+" · "+error.localizedDescription) }
+                }
+                if sampleArtist != nil && scan.samples.count>=sampleLimit { break }
+                if images,!visible.isEmpty {
+                    do {
+                        let shot = try await screenshot()
+                        if QualityCheck.scan(shot,minimum:200).passed {
+                            let titles=visible.prefix(5).compactMap { $0["title"] as? String }.joined(separator:"、")
+                            let caption=t.label+" · 第 \(i+1) 屏 · "+String(titles.prefix(90))
+                            scan.frames.append(AtlasFrame(label:caption,image:shot))
+                        }
+                    } catch is CancellationError { throw CancellationError() }
+                    catch { scan.notices.append(t.label+" · 第 "+String(i+1)+" 屏样图 · "+error.localizedDescription) }
                 }
             }
             streams.append(lane)
@@ -731,6 +1041,25 @@ enum PublicDiscovery {
         return {url:a.href||'',title:clean(a.textContent,120),snippet:clean(note?.textContent,220)};
     });
     """#
+    private static let publicStatusJS = #"""
+    const visible=el=>el.getClientRects().length>0&&getComputedStyle(el).visibility!=='hidden';
+    const busy=Array.from(document.querySelectorAll('[aria-busy="true"],[role="progressbar"],.result-skeleton')).some(visible);
+    if(document.readyState==='loading'||busy)return null;
+    """#
+    static let settledResultsJS = publicStatusJS + "\nconst rows=(()=>{\n" + resultsJS + "\n})();\n" + #"""
+    if(rows.length)return rows;
+    const root=document.querySelector('#b_results,.results,#links,main')||document.body;
+    const empty=Array.from(root?.querySelectorAll('.b_no,.no-results,.result--no-result,[role="status"]')||[])
+        .some(e=>visible(e)&&/no (?:more )?results|did not match|没有.*结果|未找到/i.test(e.innerText));
+    return empty?[]:null;
+    """#
+    static let articleJS = publicStatusJS + "\n" + #"""
+    const root=document.querySelector('main article,.entry-content,.post-content,article,main')||document.body;
+    const value=(root?.innerText||'').trim().slice(0,48000);
+    if(!value||/^(loading[. …]*|加载中[.。… ]*)$/i.test(value))return null;
+    return value;
+    """#
+
 }
 
 struct ResearchPage {
@@ -797,33 +1126,163 @@ extension ResearchLoading {
         if active===navigation { failed=true }
     }
     func webViewWebContentProcessDidTerminate(_ webView:WKWebView) { failed=true }
-    private func load(_ url:URL,domain:String?) async throws -> URL {
+    private func load(_ url:URL,domain:String?) async throws -> (URL,WKNavigation) {
         try Task.checkCancellation()
         engineDomain=domain
         guard canRead(url) else { throw StudioError("仅支持公开 HTTPS 页面") }
-        loaded=false;failed=false
-        active=web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:7))
-        defer { active=nil;web.stopLoading() }
-        for _ in 0..<75 {
-            try await Task.sleep(nanoseconds:100_000_000)
-            if failed { break }
-            if loaded,let current=web.url,canRead(current) { return current }
+        loaded=false
+        failed=false
+        guard let navigation=web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)) else {
+            throw StudioError("公开网页导航失败")
         }
-        throw StudioError("公开网页超时或无法读取")
+        active=navigation
+        let deadline=ContinuousClock.now + .seconds(20)
+        do {
+            while ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                guard active === navigation else { throw CancellationError() }
+                if failed { throw StudioError("公开网页无法读取") }
+                if loaded,let current=web.url,canRead(current) { return (current,navigation) }
+                try await Task.sleep(for:.milliseconds(100))
+            }
+            throw PageReadTimeout(stage:"等待公开网页导航")
+        } catch {
+            if active === navigation { web.stopLoading(); active=nil }
+            throw error
+        }
     }
+
+    private func settled<T:Equatable>(_ script:String,at source:URL,navigation:WKNavigation,
+                                      stage:String,as type:T.Type) async throws -> T {
+        defer { if active === navigation { active=nil } }
+        let deadline=ContinuousClock.now + .seconds(8)
+        var previous:T?
+        var stableSince=ContinuousClock.now
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            guard active === navigation,web.url==source else { throw CancellationError() }
+            let raw=try await web.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.defaultClient)
+            guard active === navigation,web.url==source else { throw CancellationError() }
+            if let value=raw as? T {
+                if previous==value {
+                    if ContinuousClock.now-stableSince >= .milliseconds(300) { return value }
+                } else { previous=value; stableSince = .now }
+            } else { previous=nil }
+            try await Task.sleep(for:.milliseconds(100))
+        }
+        throw PageReadTimeout(stage:stage)
+    }
+
     func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
         try await results(query,engine:engine,page:1)
     }
     func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit] {
         guard let url=engine.url(query,page:page) else { return [] }
-        _=try await load(url,domain:engine == .duck ? "duckduckgo.com":"bing.com")
-        let raw=try await web.callAsyncJavaScript(PublicDiscovery.resultsJS,arguments:[:],in:nil,contentWorld:.defaultClient)
-        return PublicDiscovery.hits(raw as? [[String:String]] ?? [],engine:engine)
+        let (source,navigation)=try await load(url,domain:engine == .duck ? "duckduckgo.com":"bing.com")
+        let rows=try await settled(PublicDiscovery.settledResultsJS,at:source,navigation:navigation,
+                                   stage:"等待第 "+String(page)+" 页公开搜索结果",as:[[String:String]].self)
+        return PublicDiscovery.hits(rows,engine:engine)
     }
     func read(_ url:URL) async throws -> ResearchPage {
-        let source=try await load(url,domain:nil)
-        let body=try await web.callAsyncJavaScript("return (document.body?.innerText||'').slice(0,48000);",arguments:[:],in:nil,contentWorld:.defaultClient)
-        guard let text=body as? String, !text.isEmpty,web.url==source else { throw StudioError("网页正文不可读") }
+        let (source,navigation)=try await load(url,domain:nil)
+        let text=try await settled(PublicDiscovery.articleJS,at:source,navigation:navigation,stage:"等待公开网页正文",as:String.self)
         return ResearchPage(url:source,text:text)
+    }
+}
+
+struct SampleSource: Codable, Equatable {
+    var id:Int
+    let label:String
+    let location:String
+    var webURL:URL? {
+        if let url=URL(string:location),url.scheme=="https",url.host != nil { return url }
+        return nil
+    }
+}
+
+struct ArtistSample {
+    var source:SampleSource
+    let image:UIImage
+    let fingerprint:UInt64
+}
+
+extension BrowserEngine {
+    // Only pixels of a visible illustration associated with one positive artist tag can be
+    // used for a candidate grade. Page-wide screenshots can contain several unrelated works.
+    fileprivate func atlasSamples(for artist:String,limit:Int) async throws -> [ArtistSample] {
+        let expected=PromptBuilder.artistKey(artist)
+        let state=try await waitForPage(pendingContent,stage:"等待画师样图",visual:true)
+        guard let prior=evidenceMoment,state.sameScreen(as:prior) else { return [] }
+        let js = #"""
+        const out=[];
+        for(const card of document.querySelectorAll('article.card')){
+          const tags=card.querySelector('.card-tags')?.cloneNode(true);
+          if(!tags)continue;
+          tags.querySelectorAll('.tag-zh-zh,button').forEach(n=>n.remove());
+          const prompt=tags.textContent.trim();
+          if(!prompt||prompt.length>4000||/[.…]{2,}|…/.test(prompt)||!prompt.toLowerCase().replace(/_/g,' ').includes(name))continue;
+          const title=card.querySelector('.card-title')?.textContent.trim()||'';
+          for(const img of card.querySelectorAll('img')){
+            const r=img.getBoundingClientRect(), url=img.currentSrc||img.src;
+            if(!img.complete||img.naturalWidth<120||img.naturalHeight<120||r.width<20||r.height<20||
+               r.bottom<=0||r.right<=0||r.top>=innerHeight||r.left>=innerWidth||!url)continue;
+            const x=Math.max(0,r.left)+Math.min(r.width,innerWidth-Math.max(0,r.left))/2;
+            const y=Math.max(0,r.top)+Math.min(r.height,innerHeight-Math.max(0,r.top))/2;
+            if(!card.contains(document.elementFromPoint(x,y)))continue;
+            const scale=Math.min(1,720/Math.max(img.naturalWidth,img.naturalHeight));
+            const canvas=document.createElement('canvas');
+            canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));
+            canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+            let pixels='';
+            try{canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);pixels=canvas.toDataURL('image/jpeg',.82).split(',')[1]}catch{}
+            const link=card.querySelector('a[href]')?.href||location.href;
+            out.push({prompt,title,link,url,pixels,x:r.left/innerWidth,y:r.top/innerHeight,w:r.width/innerWidth,h:r.height/innerHeight});
+            break;
+          }
+          if(out.length>=limit)break;
+        }
+        return out;
+        """#
+        let raw=try await javascript(js,arguments:["name":expected.replacingOccurrences(of:"_",with:" "),"limit":limit])
+        let after=try await moment(visual:true)
+        guard after.sameScreen(as:state),after.imagesReady,after.media==state.media else { return [] }
+        var rows=[ArtistSample](),frame:UIImage?
+        for row in raw as? [[String:Any]] ?? [] {
+            guard let tags=row["prompt"] as? String,ArtistSample.belongs(tags,to:artist),
+                  let title=row["title"] as? String,let url=row["link"] as? String,
+                  !DanAPI.isDan(URL(string:row["url"] as? String ?? "")) else { continue }
+            let link=URL(string:url)
+            let locator=link?.scheme=="https" && link?.host=="novelai.quicktagcloud.com" ? url:Settings.atlas
+            var image:UIImage?
+            if let text=row["pixels"] as? String,!text.isEmpty,let data=Data(base64Encoded:text) { image=UIImage(data:data) }
+            if image==nil,let x=row["x"] as? Double,let y=row["y"] as? Double,
+               let w=row["w"] as? Double,let h=row["h"] as? Double,x>=0,y>=0,x+w<=1,y+h<=1 {
+                if frame==nil { frame=try await screenshot() }
+                if let cg=frame?.cgImage {
+                    let rect=CGRect(x:x*Double(cg.width),y:y*Double(cg.height),width:w*Double(cg.width),height:h*Double(cg.height))
+                    if let cropped=cg.cropping(to:rect.integral) { image=UIImage(cgImage:cropped) }
+                }
+            }
+            if let image {
+                let check=QualityCheck.scan(image,minimum:120)
+                if check.passed {
+                    rows.append(ArtistSample(source:SampleSource(id:rows.count+1,label:"法典单画师示例 · "+title,location:locator),
+                                             image:image,fingerprint:check.fingerprint))
+                }
+            }
+        }
+        let final=try await moment(visual:true)
+        guard final.sameScreen(as:state),final.imagesReady,final.media==state.media else { return [] }
+        return rows
+    }
+}
+
+extension ArtistSample {
+    static func belongs(_ prompt:String,to artist:String)->Bool {
+        let target=PromptBuilder.artistKey(artist)
+        let tags=FusionNames.parse(prompt)
+        let keys=Set(tags.map { PromptBuilder.artistKey($0.tag) })
+        let marked=prompt.components(separatedBy:CharacterSet(charactersIn:",，\n")).filter { $0.range(of:"artist:",options:.caseInsensitive) != nil }.count
+        return !target.isEmpty && keys==[target] && marked<=tags.count && tags.allSatisfy { $0.weight>0 }
     }
 }

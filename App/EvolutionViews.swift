@@ -24,10 +24,10 @@ struct EvolutionView:View {
                 Text("每批最多 \(store.settings.evo.verifyCount) 位画师，每位最多 \(mode.samples) 张去重样图").font(.headline)
                 Text("每位画师、每种画风分开查。每个词最多查看 \(mode.pageDepth) 页搜索结果、\(mode.atlasViews) 屏法典。D 站跨页选图，页数不足时分散取样。操作记录可查实际读取页数和样图数量。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Text("按首张参考图核验。向 D 站查询候选名，将原图和筛过的作品发给所选复盘模型。未选复盘接口时使用主模型。评分格式有误时会复核一次，补搜和测图会增加请求，可能计费。")
+                Text("按首张参考图核验。可用本机同底模的单画师测图、法典中的单画师示例，以及已启用的 D 站作品。各张样图携带来源，复盘模型对照原图评分。未选复盘接口时使用主模型。评分格式有误时会复核一次，补搜和测图会增加请求，可能计费。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if store.settings.evo.cross && !store.settings.dOptions.enabled {
-                    Label("D 站已关闭，将通过其他来源检索并实测",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                    Label("当前用单画师测图和法典样图核验，成图单独对照原图评分",systemImage:"photo.on.rectangle")
                 }
                 DisclosureGroup("十二维评分与筛选") {
                     ForEach(StyleMatch.axes.indices,id:\.self) { i in
@@ -56,8 +56,9 @@ struct EvolutionView:View {
                 ForEach(rows.prefix(10)) { item in
                     DisclosureGroup(item.artist+" · "+String(format:"%.1f",item.total)) {
                         Text(item.detail).font(.footnote)
-                        ForEach(item.post_ids,id:\.self) { id in
-                            if let link=URL(string:"https://danbooru.donmai.us/posts/\(id)") { Link("原帖 #\(id)",destination:link) }
+                        ForEach(item.evidenceSources,id:\.id) { source in
+                            if let link=source.webURL { Link(source.label,destination:link) }
+                            else { Text(source.label).font(.caption) }
                         }
                     }
                 }
@@ -126,7 +127,7 @@ private struct ProfileList:View {
                         Section("近期样图核验") {
                             ForEach(item.matches) { row in
                                 Text(row.detail)
-                                Text("已筛选原帖 · "+row.post_ids.map{String($0)}.joined(separator:" / ")).font(.caption)
+                                Text(row.evidenceSources.map(\.label).joined(separator:" / ")).font(.caption)
                             }
                         }
                     }.navigationTitle(item.tag).navigationBarTitleDisplayMode(.inline)

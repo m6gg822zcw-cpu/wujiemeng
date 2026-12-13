@@ -454,7 +454,9 @@ struct BrowserPane: View {
                     }
                 }.font(.subheadline.weight(.semibold))
             }.padding(14).disabled(store.busy)
-            if browser.loading { ProgressView().padding(8) }
+            if !browser.waitingStage.isEmpty {
+                ProgressView(browser.waitingStage).font(.caption).padding(8)
+            } else if browser.loading { ProgressView().padding(8) }
             if !browser.error.isEmpty {
                 Text(browser.error).font(.caption).foregroundStyle(.red).padding(8)
             }
