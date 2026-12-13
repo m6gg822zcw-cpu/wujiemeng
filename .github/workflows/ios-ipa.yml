@@ -35,6 +35,35 @@ jobs:
           key: swift-repos-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('WujieAtelier.xcodeproj/project.pbxproj', '**/Package.resolved') }}
       - name: Run iOS unit and API contract tests
         run: bash scripts/test-inference-ssh.sh
+      - name: Export tested workbench preview
+        continue-on-error: true
+        run: |
+          xcrun xcresulttool export attachments --path build/StudioTests.xcresult --output-path build/preview-evidence
+          python3 - <<'PYTHON'
+          import json, pathlib, shutil
+          archive = pathlib.Path('build/preview-evidence')
+          def records(value):
+              if isinstance(value, list):
+                  for item in value:
+                      yield from records(item)
+              if isinstance(value, dict):
+                  yield value
+                  for item in value.values():
+                      yield from records(item)
+          data = json.loads((archive / 'manifest.json').read_text())
+          for row in records(data):
+              if 'DreamWorkbench' in row.get('suggestedHumanReadableName', ''):
+                  source = archive / pathlib.Path(row['exportedFileName']).name
+                  if source.read_bytes().startswith(b'\x89PNG'):
+                      shutil.copyfile(source, 'build/DreamWorkbench.png')
+                      break
+          PYTHON
+      - name: Upload tested workbench preview
+        if: hashFiles('build/DreamWorkbench.png') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: DreamWorkbench-preview
+          path: build/DreamWorkbench.png
       - name: Build unsigned IPA
         run: bash scripts/build-unsigned.sh
       - name: Upload IPA and checksum

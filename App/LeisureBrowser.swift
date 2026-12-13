@@ -176,10 +176,7 @@ struct LeisurePane:View {
             if session.home {
                 ScrollView {
                     VStack(spacing:18) {
-                        Image(systemName:"safari").font(.system(size:54,weight:.light)).foregroundStyle(Theme.action)
-                        Text("随心浏览").font(.title2.bold())
-                        Text("使用 "+session.engine.rawValue+" 搜索 · 与模型查法典的页面相互独立")
-                            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        DreamHeading(title:"随心浏览",detail:session.engine.rawValue,expanded:true)
                         if !session.location.isEmpty {
                             Button { session.resume() } label:{ Label("返回上次网页",systemImage:"clock.arrow.circlepath") }
                         }
@@ -221,7 +218,7 @@ struct LeisurePane:View {
     private func shortcut(_ name:String,_ icon:String,_ url:String)->some View {
         Button { editing=false;session.open(url) } label:{
             Label(name,systemImage:icon).font(.subheadline.weight(.medium)).frame(maxWidth:.infinity,minHeight:56)
-                .background(Theme.panel,in:RoundedRectangle(cornerRadius:14))
+                .overlay(alignment:.bottom){ Divider() }
         }
     }
 }

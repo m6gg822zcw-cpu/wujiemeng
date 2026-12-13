@@ -178,7 +178,7 @@ struct LearningCenter:View {
         ScrollView {
             LazyVStack(alignment:.leading,spacing:16) {
                 HStack {
-                    Text("学习中心").font(.title2.bold())
+                    DreamHeading(title:"学习中心")
                     Spacer()
                     Button("设置",systemImage:"gearshape") { settings=true }.disabled(store.busy)
                 }

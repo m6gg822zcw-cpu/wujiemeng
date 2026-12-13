@@ -3,6 +3,8 @@ import WebKit
 import Combine
 
 @MainActor final class BrowserEngine: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+    let pointer=PagePointer()
+    @Published private(set) var imageProgress=""
     private var instance: WKWebView?
     private let makeConfiguration: @MainActor () -> WKWebViewConfiguration
     init(configuration: @escaping @MainActor () -> WKWebViewConfiguration = { WKWebViewConfiguration() }) {
@@ -33,6 +35,8 @@ import Combine
     private var pendingContent = PageExpectation()
     private var evidenceMoment: PageMoment?
     func cancelLoading() {
+        pointer.clear()
+        imageProgress=""
         generation &+= 1
         waitTicket = nil
         waitingStage = ""
@@ -114,6 +118,7 @@ import Combine
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        pointer.clear()
         pendingNavigation = navigation
         committedNavigation = nil
         navigationFailure = ""
@@ -214,7 +219,7 @@ import Combine
         try await webView.callAsyncJavaScript(body, arguments: arguments, in: nil, contentWorld: .defaultClient)
     }
 
-    func snapshot(query: String = "") async throws -> [String: Any] {
+    func snapshot(query: String = "",visibleOnly: Bool = false) async throws -> [String: Any] {
         guard hasPage else { throw StudioError("请先打开法典") }
         attach()
         let end = ContinuousClock.now + readinessTimeout
@@ -222,13 +227,14 @@ import Combine
         var result: [String:Any]
         while true {
             let state = try await waitForPage(pendingContent,stage:"等待读取当前页",deadline:end)
-            guard let page = try await javascript(Self.snapshotScript,arguments:["searchTerm":String(query.prefix(100))]) as? [String:Any] else {
+            guard let page = try await javascript(Self.snapshotScript,arguments:["searchTerm":String(query.prefix(100)),"visibleOnly":visibleOnly]) as? [String:Any] else {
                 throw StudioError("无法读取当前页面")
             }
             let after = try await moment()
             guard generation == epoch else { throw CancellationError() }
             if hasCurrentDocument, after.ready, !after.busy, after.sameScreen(as:state) {
                 result = page
+                result["visibleImageCount"]=after.expectedImages
                 evidenceMoment = after
                 pendingContent = PageExpectation()
                 break
@@ -250,6 +256,11 @@ import Combine
         return result
     }
 
+    func discardPageEvidence() {
+        extractedURL=""
+        extractedText=""
+        evidenceMoment=nil
+    }
     func screenshot() async throws -> UIImage {
         try Task.checkCancellation()
         let bounds = webView.bounds
@@ -257,17 +268,10 @@ import Combine
               bounds.width.isFinite, bounds.height.isFinite else { throw StudioError("法典页面尚未就绪") }
         let expected = evidenceMoment
         let epoch = generation
+        await pointer.point(in:webView,at:"#lightbox.is-open img,article.card img,main figure img,article img,main img",action:"核对样图")
         let state = try await waitForPage(pendingContent,stage:"等待可见样图解码",visual:true)
         if let expected, !state.sameScreen(as:expected) { throw StudioError("样图所属页面已变化，请重新读取") }
-        let configuration = WKSnapshotConfiguration()
-        configuration.afterScreenUpdates = true
-        configuration.snapshotWidth = NSNumber(value: Double(min(480, bounds.width, 900 * bounds.width / bounds.height)))
-        let captured = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UIImage, Error>) in
-            webView.takeSnapshot(with: configuration) { image, error in
-                if let image { continuation.resume(returning: image) }
-                else { continuation.resume(throwing: error ?? StudioError("网页截图失败，请打开法典页重试")) }
-            }
-        }
+        let captured=try await WebPageCapture.image(webView)
         let after = try await moment(visual:true)
         try Task.checkCancellation()
         guard generation == epoch else { throw CancellationError() }
@@ -279,6 +283,7 @@ import Combine
 
     func click(_ id: String) async throws {
         let before = try await moment()
+        await pointer.point(in:webView,at:"[data-wujie-id='"+id+"']",action:"点击",scrollIntoView:true)
         let result = try await javascript("""
         const el = document.querySelector('[data-wujie-id="' + id + '"]');
         if (!el) return false;
@@ -293,6 +298,7 @@ import Combine
     }
     func fill(_ id: String, value: String) async throws {
         let before = try await moment(term:value)
+        await pointer.point(in:webView,at:"[data-wujie-id='"+id+"']",action:"输入检索词",scrollIntoView:true)
         let result = try await javascript("""
         const el = document.querySelector('[data-wujie-id="' + id + '"]');
         if (!el || !['INPUT','TEXTAREA'].includes(el.tagName)) return false;
@@ -314,6 +320,7 @@ import Combine
     func selectCodex(_ label: String) async throws {
         guard hasPage, webView.url?.host == "novelai.quicktagcloud.com" else { throw StudioError("此操作仅适用于 QuickTagCloud 的可见法典库") }
         let before = try await moment()
+        await pointer.point(in:webView,at:"#codexBtn,#codexSelect",action:"切换法典")
         let ok = try await javascript("""
         const select = document.querySelector('#codexSelect');
         const option = Array.from(select?.options || []).find(o => !o.disabled && o.textContent.trim() === label);
@@ -342,6 +349,7 @@ import Combine
         """, arguments:["pixels":max(-3000,min(pixels,3000))])
         try begin(moved as? Bool == true ? .manualScroll : .content,before:before)
         try await settle("等待滚动后的内容")
+        await pointer.point(in:webView,at:"article.card img,article.card,main p,article p",action:"滚动查看")
     }
     func suggestedWeight(for tag: String) -> Double? {
         guard !extractedURL.isEmpty, extractedURL == webView.url?.absoluteString else { return nil }
@@ -439,13 +447,15 @@ import Combine
         const clip=pane&&pane!==document.body?pane.getBoundingClientRect():{top:0,bottom:innerHeight,left:0,right:innerWidth};
         nodes.sort((a,b)=>Math.abs(a.getBoundingClientRect().top)-Math.abs(b.getBoundingClientRect().top));
         for(const card of nodes.slice(0,24)){
+          const r=card.getBoundingClientRect();
+          const onScreen=r.bottom>Math.max(0,clip.top) && r.top<Math.min(innerHeight,clip.bottom) && r.right>Math.max(0,clip.left) && r.left<Math.min(innerWidth,clip.right);
+          if(typeof visibleOnly!=='undefined' && visibleOnly && !onScreen)continue;
           const title=clean(card.querySelector('.card-title'));
           const prompt=clean(card.querySelector('.card-tags')).slice(0,2400);
           const path=clean(card.querySelector('.card-path'));
           const btn=card.querySelector('.card-detail-btn')||card.querySelector('.zoom-btn');
           const id=btn?mark(btn,'查看详情 '+title):'';
-          const r=card.getBoundingClientRect();
-          cards.push({title:title.slice(0,130),prompt,path,detailID:id,onScreen:r.bottom>Math.max(0,clip.top) && r.top<Math.min(innerHeight,clip.bottom) && r.right>Math.max(0,clip.left) && r.left<Math.min(innerWidth,clip.right)});
+          cards.push({title:title.slice(0,130),prompt,path,detailID:id,onScreen});
           readArtists(prompt);
           if(prompt.includes('::')&&artistStrings.length<8)artistStrings.push(prompt);
         }
@@ -586,11 +596,13 @@ import Combine
 
 private struct PageMoment {
     let document, content, screen, query, book, empty, media, render, page, position: String
-    let epoch: Int
+    let epoch, expectedImages, decodedImages: Int
     let ready, displayable, busy, hasMatch, quick, imagesReady: Bool
 
     init(_ raw: [String:Any], epoch: Int) {
         self.epoch = epoch
+        expectedImages=raw["expectedImages"] as? Int ?? 0
+        decodedImages=raw["decodedImages"] as? Int ?? 0
         func string(_ key: String) -> String { raw[key] as? String ?? "" }
         func flag(_ key: String) -> Bool { raw[key] as? Bool == true }
         document = string("document")
@@ -721,14 +733,18 @@ extension BrowserEngine {
     const content=quick?(detail?detailText:keys.join('\n')):(paragraphs.length?paragraphs.map(txt).join('\n'):genericText);
     const viewport=quick?(detail?detailText:visibleCards.map(cardKey).join('\n')):paragraphs.filter(inView).map(txt).join('\n');
     const mediaRoot=quick?(detail?[detail]:visibleCards):[main].filter(Boolean);
-    let pictures=[], imagesReady=true;
+    const imgs=mediaRoot.flatMap(e=>all('img',e)).filter(el=>{
+        if(el.hidden||getComputedStyle(el).display==='none'||getComputedStyle(el).visibility==='hidden'||el.closest('button,nav,header,.avatar,[role="navigation"],[aria-hidden="true"]'))return false;
+        const r=el.getBoundingClientRect(), holder=el.closest('article.card,figure,picture')||el.parentElement;
+        if(!quick && r.width>0 && r.height>0 && Math.max(r.width,r.height)<56)return false;
+        return inView(el)||((!r.width||!r.height)&&holder&&inView(holder));
+    });
+    const blankSlots=quick&&!detail?visibleCards.filter(card=>!card.querySelector('img')).length:
+        mediaRoot.flatMap(e=>all('figure[data-src],picture[data-src],[data-artwork-pending]',e)).filter(e=>inView(e)&&!e.querySelector('img')).length;
+    const expectedImages=imgs.length+blankSlots;
+    let pictures=[],decodedImages=0,imagesReady=blankSlots===0;
     if(visual){
         const decoded=globalThis.__wujieDecodedImages??=new WeakMap();
-        const imgs=mediaRoot.flatMap(e=>all('img',e)).filter(el=>{
-            if(!shown(el)||el.closest('button,nav,.avatar,[role="navigation"]'))return false;
-            const r=el.getBoundingClientRect();
-            return inView(el)||(quick&&(!r.width||!r.height)&&inView(el.closest('article.card')||el.parentElement));
-        });
         for(const img of imgs){
             const url=img.currentSrc||img.getAttribute('src')||'';
             const lazy=img.dataset.src||img.dataset.lazySrc||img.dataset.original||'';
@@ -737,14 +753,14 @@ extension BrowserEngine {
             const placeholder=pendingSource||(lazy&&(!url||/^(?:data:)|(?:placeholder|spacer|blank\.(?:gif|png))/i.test(url))&&url!==lazy)||
                               /(?:^|\/)(?:placeholder|spacer|transparent|blank)(?:[._-]|$)/i.test(url);
             pictures.push(url);
-            if(placeholder||!url||!img.complete||img.naturalWidth<=1||!img.naturalHeight){imagesReady=false;continue;}
+            if(placeholder||!url||!img.complete||img.naturalWidth<=16||img.naturalHeight<=16){imagesReady=false;continue;}
             let state=decoded.get(img);
             if(!state||state.url!==url){
                 state={url,done:typeof img.decode!=='function'};
                 decoded.set(img,state);
                 if(!state.done)img.decode().then(()=>state.done=true,()=>{});
             }
-            if(!state.done)imagesReady=false;
+            if(!state.done)imagesReady=false;else decodedImages++;
         }
         if(quick&&!imgs.length)imagesReady=false;
     }
@@ -757,7 +773,7 @@ extension BrowserEngine {
         (!bareShell&&!!(genericText||main?.querySelector('img,canvas,video')||empty)));
     return {document:globalThis.__wujieDocument??=(Date.now()+'-'+Math.random()),content:hash(content),screen:hash(viewport),
         query:q('#search')?.value||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
-        empty,media:hash(pictures.join('|')),ready,displayable,busy,quick,imagesReady,render:String(tracker?.revision||0),
+        empty,media:hash(pictures.join('|')),ready,displayable,busy,quick,imagesReady,expectedImages,decodedImages,render:String(tracker?.revision||0),
         page:txt(q('.pagination [aria-current="page"],nav [aria-current="page"],.pagination .active')),
         position:String(Math.round((q('#lightbox.is-open #lightboxScroll')||pane&&pane!==document.body&&pane||document.scrollingElement)?.scrollTop||0)),
         hasMatch:terms.length>0&&keys.some(k=>terms.some(t=>compact(k).includes(t)))};
@@ -783,7 +799,7 @@ extension BrowserEngine {
         let ticket = UUID()
         waitTicket = ticket
         waitingStage = stage
-        defer { if waitTicket == ticket { waitingStage = "" } }
+        defer { if waitTicket == ticket { waitingStage = ""; imageProgress="" } }
         var previous: PageMoment?
         var stableSince = ContinuousClock.now
         var sawLoading = false
@@ -795,6 +811,10 @@ extension BrowserEngine {
                 do {
                     let current = try await moment(term:expectation.term,visual:visual)
                     guard generation == epoch else { throw CancellationError() }
+                    if visual {
+                        let note="样图解码 "+String(current.decodedImages)+"/"+String(current.expectedImages)
+                        if imageProgress != note { imageProgress=note }
+                    }
                     if current.busy || !current.ready { sawLoading = true }
                     if expectation.accepts(current,sawLoading:sawLoading) && (!visual || current.imagesReady) {
                         if let last = previous, current.sameScreen(as:last), !visual || current.media == last.media {
@@ -865,7 +885,19 @@ extension BrowserEngine {
 
 struct AtlasFrame {
     let label:String
-    let image:UIImage
+    private enum Pixels { case bitmap(UIImage), jpeg(Data) }
+    private let pixels:Pixels
+    init(label:String,image:UIImage) { self.label=label; pixels = .bitmap(image) }
+    private init(label:String,data:Data) { self.label=label; pixels = .jpeg(data) }
+    var image:UIImage {
+        switch pixels { case .bitmap(let image):return image;case .jpeg(let data):return UIImage(data:data) ?? UIImage() }
+    }
+    static func stored(label:String,image:UIImage) async throws -> Self {
+        let data=await Task.detached(priority:.userInitiated){ image.jpegData(compressionQuality:0.91) }.value
+        try Task.checkCancellation()
+        guard let data else { throw StudioError("无法保存本屏样图") }
+        return Self(label:label,data:data)
+    }
 }
 
 struct AtlasScan {
@@ -875,6 +907,7 @@ struct AtlasScan {
     var screens=0
     var notices=[String]()
     var samples=[ArtistSample]()
+    var lastPage:[String:Any]?
 }
 
 extension BrowserEngine {
@@ -897,14 +930,21 @@ extension BrowserEngine {
             .find(el=>el.getClientRects().length&&!el.disabled&&el.getAttribute('aria-disabled')!=='true');
           if(!next)return document.querySelector('[data-has-more="true"],[aria-busy="true"]:not([hidden])')?'growth':'end';
           if(next.href && new URL(next.href,location.href).origin!==location.origin)return 'end';
-          next.click();
-          return 'page';
+          next.setAttribute('data-wujie-next-page','1');
+          return 'next';
         }
         const delta=Math.max(1,box.clientHeight*.92);
         const dest=Math.max(before+delta,max*index/Math.max(1,total-1));
         box.scrollTo({top:Math.min(max,dest),behavior:'instant'});
         return 'scroll';
         """,arguments:["index":index,"total":total])
+        if moved as? String == "next" {
+            let selector="[data-wujie-next-page='1']"
+            await pointer.point(in:webView,at:selector,action:"下一页",scrollIntoView:true)
+            let advanced=try await javascript("const next=document.querySelector(selector); if(!next)return false; next.removeAttribute('data-wujie-next-page'); if(next.disabled||next.getAttribute('aria-disabled')==='true')return false; next.click(); return true;",arguments:["selector":selector])
+            return advanced as? Bool==true ? "page":"end"
+        }
+        if moved as? String=="scroll" { await pointer.point(in:webView,at:"article.card img,article.card",action:"滚动查看") }
         return moved as? String ?? "end"
     }
 
@@ -921,6 +961,7 @@ extension BrowserEngine {
         for t in topics {
             try Task.checkCancellation()
             let before = try await moment(term:t.search)
+            await pointer.point(in:webView,at:"#search,#mobileSearchBtn",action:"输入检索词")
             let ok=try await javascript("""
             if(location.hostname!=='novelai.quicktagcloud.com')return false;
             const e=document.querySelector('#search');
@@ -952,7 +993,7 @@ extension BrowserEngine {
                 }
                 guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
                 let data: [String:Any]
-                do { data = try await snapshot() }
+                do { data = try await snapshot(visibleOnly:images) }
                 catch let timeout as PageReadTimeout {
                     scan.notices.append(t.label+" · 第 "+String(i+1)+" 屏 · "+timeout.localizedDescription)
                     break
@@ -965,8 +1006,25 @@ extension BrowserEngine {
                 let signature=visible.map { ($0["title"] as? String ?? "")+"|"+($0["prompt"] as? String ?? "") }.joined(separator:"\n")
                 if cards.isEmpty { break }
                 if !signature.isEmpty && !seenViews.insert(signature).inserted { continue }
+                if images {
+                    guard !visible.isEmpty else { scan.notices.append(t.label+" · 本屏没有可见卡片"); break }
+                    do {
+                        let shot=try await screenshot()
+                        let quality=await Task.detached(priority:.userInitiated){ QualityCheck.scan(shot,minimum:200) }.value
+                        guard quality.passed else { throw StudioError(quality.problem ?? "样图画面不完整") }
+                        let titles=visible.prefix(5).compactMap { $0["title"] as? String }.joined(separator:"、")
+                        let caption=t.label+" · 第 \(i+1) 屏 · "+String(titles.prefix(90))
+                        scan.frames.append(try await AtlasFrame.stored(label:caption,image:shot))
+                    } catch is CancellationError { throw CancellationError() }
+                    catch {
+                        discardPageEvidence()
+                        scan.notices.append(t.label+" · 第 "+String(i+1)+" 屏未取得图像 · "+error.localizedDescription)
+                        break
+                    }
+                }
+                scan.lastPage=data
                 scan.screens+=1
-                for card in cards {
+                for card in (images ? visible : cards) {
                     let title=card["title"] as? String ?? ""
                     let prompt=card["prompt"] as? String ?? ""
                     guard seen.insert(title+"\n"+prompt).inserted else { continue }
@@ -994,17 +1052,7 @@ extension BrowserEngine {
                     catch { scan.notices.append(t.label+" · "+error.localizedDescription) }
                 }
                 if sampleArtist != nil && scan.samples.count>=sampleLimit { break }
-                if images,!visible.isEmpty {
-                    do {
-                        let shot = try await screenshot()
-                        if QualityCheck.scan(shot,minimum:200).passed {
-                            let titles=visible.prefix(5).compactMap { $0["title"] as? String }.joined(separator:"、")
-                            let caption=t.label+" · 第 \(i+1) 屏 · "+String(titles.prefix(90))
-                            scan.frames.append(AtlasFrame(label:caption,image:shot))
-                        }
-                    } catch is CancellationError { throw CancellationError() }
-                    catch { scan.notices.append(t.label+" · 第 "+String(i+1)+" 屏样图 · "+error.localizedDescription) }
-                }
+
             }
             streams.append(lane)
         }
@@ -1164,15 +1212,20 @@ enum PublicDiscovery {
 struct ResearchPage {
     let url:URL
     let text:String
+    var frame:AtlasFrame? = nil
 }
 
 @MainActor protocol ResearchLoading {
+    var lastFrame:AtlasFrame? { get }
     func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit]
     func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit]
     func read(_ url:URL) async throws -> ResearchPage
+    func focusResult(_ hit:ResearchHit) async
 }
 
 extension ResearchLoading {
+    func focusResult(_ hit:ResearchHit) async {}
+    var lastFrame:AtlasFrame? { nil }
     func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit] {
         if page==1 { return try await results(query,engine:engine) }
         return []
@@ -1180,7 +1233,7 @@ extension ResearchLoading {
 }
 
 struct ResearchVisit {
-    enum Phase: Equatable { case connecting, reading, finished, failed(String), stopped }
+    enum Phase: Equatable { case connecting, reading, images(Int,Int), finished, failed(String), stopped }
     let webView: WKWebView
     var address: URL
     let title: String
@@ -1190,6 +1243,7 @@ struct ResearchVisit {
 
 @MainActor final class PublicReader:NSObject,ResearchLoading,WKNavigationDelegate {
     private weak var display: BrowserEngine?
+    private(set) var lastFrame:AtlasFrame?
     private var visit: ResearchVisit?
     private var committed = false
     private var failure: String?
@@ -1262,6 +1316,8 @@ struct ResearchVisit {
         try Task.checkCancellation()
         engineDomain=domain
         guard canRead(url) else { throw StudioError("仅支持公开 HTTPS 页面") }
+        display?.pointer.clear()
+        lastFrame=nil
         committed=false
         failure=nil
         visit=ResearchVisit(webView:web,address:url,title:title,phase:.connecting,committed:false)
@@ -1291,6 +1347,49 @@ struct ResearchVisit {
         }
     }
 
+    private func artwork(at source:URL, navigation:WKNavigation) async throws -> AtlasFrame? {
+        let end=ContinuousClock.now + .seconds(20)
+        func inspect() async throws -> PageMoment {
+            try Task.checkCancellation()
+            guard active === navigation,web.url==source else { throw StudioError("样图所属网页已变化") }
+            guard let state=try await web.callAsyncJavaScript(BrowserEngine.readinessScript,
+                arguments:["expectedTerm":"","aliases":[String](),"visual":true],in:nil,contentWorld:.defaultClient) as? [String:Any] else {
+                throw StudioError("无法读取样图加载状态")
+            }
+            return PageMoment(state,epoch:0)
+        }
+        var previous:PageMoment?
+        var stableSince=ContinuousClock.now
+        var lastProgress=""
+        while ContinuousClock.now<end {
+            let state=try await inspect()
+            if state.expectedImages==0 {
+                if previous==nil { return nil }
+                throw StudioError("样图在读取期间消失，请重新打开")
+            }
+            let progress=String(state.decodedImages)+"/"+String(state.expectedImages)
+            if progress != lastProgress {
+                updateVisit(.images(state.decodedImages,state.expectedImages));lastProgress=progress
+                await display?.pointer.point(in:web,at:"figure img,article img,main img,#b_results img,.results img",action:"核对样图")
+            }
+            if !state.busy,state.imagesReady,let before=previous,state.sameScreen(as:before),state.media==before.media,
+               ContinuousClock.now-stableSince >= .milliseconds(300) {
+                let shot=try await WebPageCapture.image(web)
+                let after=try await inspect()
+                guard after.sameScreen(as:state),after.imagesReady,after.media==state.media,active===navigation,web.url==source else {
+                    throw StudioError("截图时网页样图已变化")
+                }
+                let quality=await Task.detached(priority:.userInitiated){ QualityCheck.scan(shot,minimum:200) }.value
+                guard quality.passed else { throw StudioError(quality.problem ?? "网页样图不可读") }
+                return try await AtlasFrame.stored(label:visit?.title ?? (source.host ?? "公开网页"),image:shot)
+            }
+            if previous?.sameScreen(as:state) != true || previous?.media != state.media || !state.imagesReady || state.busy { stableSince = .now }
+            previous=state
+            try await Task.sleep(for:.milliseconds(125))
+        }
+        throw PageReadTimeout(stage:"等待网页样图解码",detail:lastProgress)
+    }
+
     private func settled<T:Equatable>(_ script:String,at source:URL,navigation:WKNavigation,
                                       stage:String,as type:T.Type) async throws -> T {
         defer { if active === navigation { active=nil } }
@@ -1309,6 +1408,13 @@ struct ResearchVisit {
                 if let value=raw as? T {
                     if previous==value {
                         if ContinuousClock.now-stableSince >= .milliseconds(300) {
+                            await display?.pointer.point(in:web,at:".b_algo h2 a,.result__a,article h1,main h1,article p,main p,h1",action:"读取网页")
+                            let frame=try await artwork(at:source,navigation:navigation)
+                            let confirmation=try await web.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.defaultClient)
+                            try Task.checkCancellation()
+                            guard active===navigation,web.url==source else { throw StudioError("网页已变化，请重新读取") }
+                            guard (confirmation as? T)==value else { previous=nil;stableSince = .now;continue }
+                            lastFrame=frame
                             updateVisit(.finished)
                             return value
                         }
@@ -1335,10 +1441,13 @@ struct ResearchVisit {
                                    stage:"等待第 "+String(page)+" 页公开搜索结果",as:[[String:String]].self)
         return PublicDiscovery.hits(rows,engine:engine)
     }
+    func focusResult(_ hit:ResearchHit) async {
+        await display?.pointer.point(in:web,at:"h2 a,.result__a,.result-link,[data-testid=result-title-a]",action:"打开来源",scrollIntoView:true,matching:hit.title)
+    }
     func read(_ url:URL) async throws -> ResearchPage {
         let (source,navigation)=try await load(url,domain:nil,title:"核对网页正文")
         let text=try await settled(PublicDiscovery.articleJS,at:source,navigation:navigation,stage:"等待公开网页正文",as:String.self)
-        return ResearchPage(url:source,text:text)
+        return ResearchPage(url:source,text:text,frame:lastFrame)
     }
 }
 

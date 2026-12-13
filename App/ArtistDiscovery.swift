@@ -219,6 +219,8 @@ struct StyleTrials {
 // Scope the cache and result IDs to one task. Never reuse the user's leisure-browser session.
 @MainActor final class ResearchSession {
     private let loader:ResearchLoading
+    private var queryImages=[String:AtlasFrame]()
+    private(set) var searchFrame:AtlasFrame?
     private var queries=[String:[ResearchHit]]()
     private var sources=[String:ResearchHit]()
     private var documents=[String:ResearchPage]()
@@ -235,6 +237,7 @@ struct StyleTrials {
         let key=prefix+String(page)
         try Task.checkCancellation()
         allProvidersUnavailable=false
+        searchFrame=queryImages[key]
         if let known=queries[key] { cacheHit=true;lastEngine=known.first?.engine ?? "";return known }
         cacheHit=false
         lastEngine=""
@@ -255,6 +258,11 @@ struct StyleTrials {
                 try Task.checkCancellation()
                 guard !found.isEmpty else { continue }
                 lastEngine=engine.rawValue
+                searchFrame=loader.lastFrame
+                if let frame=searchFrame {
+                    if queryImages.count>=6,let old=queryImages.keys.first { queryImages[old]=nil;queries[old]=nil }
+                    queryImages[key]=frame
+                }
                 queries[key]=found
                 for hit in found { sources[hit.id]=hit }
                 return found
@@ -283,6 +291,7 @@ struct StyleTrials {
         guard let item=sources[id] else { throw StudioError("请使用本轮可读取的搜索结果编号") }
         if let page=documents[id] { return page }
         do {
+            await loader.focusResult(item)
             let page=try await loader.read(item.url)
             try Task.checkCancellation()
             guard PublicDiscovery.allowed(page.url) else { throw StudioError("无法核对来源") }

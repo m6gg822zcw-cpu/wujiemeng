@@ -115,8 +115,9 @@ final class APIClient {
 
 extension UIImage {
     func modelDataURL(maxSide: CGFloat = 1536) throws -> String {
-        let ratio = min(1, maxSide / max(size.width, size.height))
-        let target = CGSize(width: max(1, size.width * ratio), height: max(1, size.height * ratio))
+        let w=size.width*scale, h=size.height*scale
+        let ratio=min(1,maxSide/max(w,h))
+        let target=CGSize(width:max(1,w*ratio),height:max(1,h*ratio))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let renderer = UIGraphicsImageRenderer(size: target, format: format)
@@ -138,6 +139,13 @@ enum ImageLoader {
         try Disk.prepare()
         try data.write(to: Disk.imageURL(name), options: [.atomic, .completeFileProtection])
         return (name,image)
+    }
+    static func pixelSize(_ url:URL)->CGSize? {
+        guard let source=CGImageSourceCreateWithURL(url as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary),
+              let fields=CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
+              let w=fields[kCGImagePropertyPixelWidth] as? Int,let h=fields[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let orientation=fields[kCGImagePropertyOrientation] as? Int ?? 1
+        return (5...8).contains(orientation) ? CGSize(width:h,height:w) : CGSize(width:w,height:h)
     }
     static func load(_ url: URL, limit: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }

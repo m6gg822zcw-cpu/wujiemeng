@@ -4,16 +4,6 @@ import UniformTypeIdentifiers
 import UIKit
 import WebKit
 
-enum Theme {
-    static let ink = Color(red: 0.90, green: 0.95, blue: 0.99)
-    static let cyan = Color(red: 0.38, green: 0.91, blue: 0.91)
-    static let violet = Color(red: 0.73, green: 0.69, blue: 1.0)
-    static let paper = Color(red: 0.045, green: 0.065, blue: 0.11)
-    static let panel = Color(red: 0.085, green: 0.12, blue: 0.18)
-    static let rim = Color(red: 0.17, green: 0.28, blue: 0.36)
-    static let action = LinearGradient(colors:[cyan,Color(red:0.55,green:0.75,blue:1)],startPoint:.leading,endPoint:.trailing)
-}
-
 struct SharePayload: Identifiable {
     let id = UUID()
     let items: [Any]
@@ -38,7 +28,7 @@ struct StudioView: View {
                 if store.tab == 1 || (agent.running && browser.requested) {
                     Group {
                         if let visit=browser.publicVisit {
-                            ResearchPane(visit:visit,canReturn:!store.busy,returnToAtlas:{ browser.attach() }) {
+                            ResearchPane(visit:visit,pointer:browser.pointer,canReturn:!store.busy,returnToAtlas:{ browser.attach() }) {
                                 leisure.open(visit.address.absoluteString)
                                 store.tab = 5
                             }
@@ -130,12 +120,8 @@ struct StudioView: View {
 
     private var topBar: some View {
         HStack(spacing: 12) {
-            Image("PainterCover").resizable().scaledToFill().frame(width: 45, height: 45)
-                .clipShape(RoundedRectangle(cornerRadius: 12)).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("无间梦境").font(.headline).foregroundStyle(Theme.ink)
-                Text(store.settings.naiModel == Settings.full5 ? "NAI  V5 FULL" : store.settings.naiModel).font(.caption2.monospaced()).tracking(1).foregroundStyle(Theme.violet)
-            }
+            Image(systemName:"moon.stars.fill").font(.title2).foregroundStyle(Theme.action).accessibilityHidden(true)
+            Text("无间梦境").font(.system(.title2,design:.serif,weight:.bold)).foregroundStyle(Theme.ink)
             Spacer()
             Button { showLogs = true } label: { Image(systemName: "list.bullet.rectangle").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }
                 .accessibilityLabel("操作记录").accessibilityIdentifier("history")
@@ -156,8 +142,8 @@ struct StudioView: View {
                 }
             } label: { Image(systemName: "slider.horizontal.3").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("设置").accessibilityIdentifier("settingsMenu")
         }
-        .padding(.horizontal, 20).padding(.vertical, 12)
-        .background(Theme.panel)
+        .padding(.horizontal, 20).padding(.vertical, 3)
+        .background(Theme.paper)
         .overlay(alignment:.bottom) { Rectangle().fill(Theme.rim).frame(height:1) }
     }
     private var runningBar: some View {
@@ -180,21 +166,22 @@ struct StudioView: View {
     }
     private var bottomBar: some View {
         HStack(spacing: 0) {
-            tab("工坊", icon: "sparkles", value: 0)
+            tab("工坊", icon: "sparkle", value: 0)
             tab("法典", icon: "globe.asia.australia", value: 1)
             tab("配方", icon: "slider.horizontal.3", value: 2)
             tab("画廊", icon: "photo.on.rectangle.angled", value: 3)
             tab("学习", icon:"brain",value:4)
             tab("浏览", icon:"safari",value:5)
-        }.padding(.top, 10).padding(.bottom, 8).background(Theme.panel)
+        }.padding(.vertical, 3).background(Theme.paper)
             .overlay(alignment:.top) { Rectangle().fill(Theme.rim).frame(height:1) }
     }
     private func tab(_ name: String, icon: String, value: Int) -> some View {
         Button { store.tab = value } label: {
             VStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 21, weight: .medium))
+                Capsule().fill(store.tab == value ? Theme.violet : Color.clear).frame(width:20,height:2)
+                Image(systemName: icon).font(.system(size: 19, weight: .medium))
                 Text(name).font(.caption.weight(store.tab == value ? .bold : .regular))
-            }.foregroundStyle(store.tab == value ? Theme.cyan : Color.secondary).frame(maxWidth: .infinity)
+            }.foregroundStyle(store.tab == value ? Theme.violet : Color.secondary).frame(maxWidth: .infinity,minHeight:44).contentShape(Rectangle())
         }.accessibilityLabel(name).accessibilityIdentifier("tab-\(value)")
     }
 }
@@ -213,119 +200,71 @@ struct Workbench: View {
     @State private var photoProblem:String?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(spacing: 16) {
-                    Image("PainterCover").resizable().aspectRatio(contentMode: .fit)
-                        .frame(width: 96, height: 96).clipShape(RoundedRectangle(cornerRadius: 18))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("画风工作台").font(.system(size: 28, weight: .bold, design: .rounded))
-                        Text("上传参考图，提取画师并组装配方。")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }.padding(14)
-                .background {
-                    ZStack {
-                        LinearGradient(colors:[Theme.panel,Theme.rim.opacity(0.5),Theme.paper],startPoint:.leading,endPoint:.trailing)
-                        Canvas { ctx,size in
-                            var grid = Path()
-                            for x in stride(from:0, through:size.width, by:20) { grid.move(to:.init(x:x,y:0));grid.addLine(to:.init(x:x,y:size.height)) }
-                            for y in stride(from:0, through:size.height, by:20) { grid.move(to:.init(x:0,y:y));grid.addLine(to:.init(x:size.width,y:y)) }
-                            ctx.stroke(grid,with:.color(Theme.cyan.opacity(0.07)),lineWidth:0.5)
-                        }
-                    }.clipShape(RoundedRectangle(cornerRadius:18))
-                }.overlay { RoundedRectangle(cornerRadius:18).stroke(Theme.rim,lineWidth:1).allowsHitTesting(false) }
-                Button { Diagnostics.shared.mark("选择参考图"); picking = true } label: {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 24).fill(Theme.panel)
-                        RoundedRectangle(cornerRadius: 24).strokeBorder(Theme.cyan.opacity(0.3), style: StrokeStyle(lineWidth: 1.5, dash: [6]))
-                        if let image = store.reference {
-                            Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 220)
-                                .padding(12).clipShape(RoundedRectangle(cornerRadius: 22))
-                        } else {
-                            VStack(spacing: 12) {
-                                Image(systemName: "photo.badge.plus").font(.system(size: 34, weight: .light))
-                                Text(loadingPhoto ? "正在读取图片…" : "上传参考图").font(.headline)
-                                Text("相册选择 · 原图内容交给当前模型分析").font(.caption).foregroundStyle(.secondary)
-                            }.foregroundStyle(Theme.cyan)
-                        }
-                    }.frame(height: 244)
-                }.disabled(store.busy || loadingPhoto)
-                .photosPicker(isPresented: $picking, selection: $selection, matching: .images)
+            VStack(alignment:.leading,spacing:15) {
+                DreamHeading(title:"反推工坊",detail:store.settings.naiLabel,expanded:true,animate:!store.busy)
+                Divider()
+                Button { Diagnostics.shared.mark("选择参考图"); picking=true } label: {
+                    HStack(spacing:14) {
+                        Text("参考图").font(.headline).foregroundStyle(Theme.ink)
+                        if let image=store.reference {
+                            Image(uiImage:image).resizable().scaledToFit().frame(maxWidth:132,maxHeight:96)
+                        } else { Image(systemName:"plus").foregroundStyle(Theme.violet) }
+                        Text(loadingPhoto ? "读取中…" : store.reference == nil ? "上传参考图" : "更换图片").font(.subheadline).foregroundStyle(.secondary)
+                        Spacer()
+                    }.frame(minHeight:54).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(store.busy || loadingPhoto)
+                    .photosPicker(isPresented:$picking,selection:$selection,matching:.images)
                 if store.reference != nil {
                     HStack {
-                        if let problem=photoProblem {
-                            Label(problem,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
-                        } else {
-                            Label("参考图已就绪", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.violet)
-                        }
-                        Spacer()
-                        Button("移除") { store.replaceReference(nil); selection = nil }.disabled(store.busy)
+                        Text(photoProblem ?? "参考图已就绪").foregroundStyle(photoProblem == nil ? Theme.cyan:.orange)
+                        Spacer(); Button("移除") { store.replaceReference(nil); selection=nil }.disabled(store.busy)
                     }.font(.caption)
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("这次，想调出什么画风？", systemImage: "pencil.tip").font(.headline)
-                    TextEditor(text: $store.goal).frame(minHeight: 100).scrollContentBackground(.hidden)
-                        .padding(10).background(Theme.panel, in: RoundedRectangle(cornerRadius: 18))
-                        .overlay(alignment: .topLeading) {
-                            if store.goal.isEmpty {
-                                Text("例如：参考这张图的细腻厚涂与冷暖光影，保留人物特征；在法典选画师，组装正负面串并测图。")
-                                    .font(.subheadline).foregroundStyle(.secondary).padding(18).allowsHitTesting(false)
-                            }
-                        }.disabled(store.busy)
-                }
-                if store.reference != nil {
-                    Button { showPrivateInference = true } label: { Label("服务器反推",systemImage:"server.rack") }
-                        .buttonStyle(.bordered).disabled(store.busy || loadingPhoto)
-                        .sheet(isPresented:$showPrivateInference) { InferenceResultView(agent:agent,store:store) }
-                }
-                if store.settings.inference?.preferences.enabled == true {
-                    LearningStrip(store:store,learning:store.learning)
-                } else {
-                    Button { store.tab=4 } label: { Label("持续学习 · 未开启",systemImage:"brain") }
-                        .foregroundStyle(.secondary).font(.subheadline)
-                }
-                Button { showEvolution=true } label: {
-                    HStack {
-                        Label("画风进化",systemImage:"slider.horizontal.3")
-                        Spacer()
-                        Text(store.settings.evo.allowsSearch ? "全网检索 · "+store.settings.evo.mode.title : "核验与经验库").font(.caption)
-                        Image(systemName:"chevron.right").font(.caption)
-                    }.padding(14).background(Theme.panel,in:RoundedRectangle(cornerRadius:16))
-                }.foregroundStyle(Theme.cyan).disabled(store.busy)
-                .sheet(isPresented:$showEvolution) {
-                    NavigationStack {
-                        EvolutionView(store:store,learning:store.learning)
-                            .toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成"){showEvolution=false} } }
-                    }
-                }
-                Button { showDan=true } label: {
-                    HStack {
-                        Image(systemName:"photo.stack")
-                        Text("D 站画师与 TAG").fontWeight(.semibold)
-                        Spacer()
-                        Text(store.settings.dOptions.strict ? "严格筛选" : "标准筛选").font(.caption)
-                        Image(systemName:"chevron.right").font(.caption)
-                    }.padding(14).background(Theme.panel,in:RoundedRectangle(cornerRadius:16))
-                }.foregroundStyle(Theme.cyan).disabled(store.busy)
-                .sheet(isPresented:$showDan) { DanSheet(store:store) }
-                Button { showDistiller = true } label: {
-                    Label("画风蒸馏器 · " + store.settings.naiLabel, systemImage: "paintpalette")
-                }.buttonStyle(.bordered).disabled(store.busy)
-                .sheet(isPresented: $showDistiller) { HuaPiBrowser(store: store, agent: agent) }
-                if store.reference != nil {
-                    if agent.discoveryRevision == store.referenceRevision && !agent.discoverySummary.isEmpty {
-                        Label(agent.discoverySummary,systemImage:"list.bullet.magnifyingglass").font(.footnote).textSelection(.enabled)
-                    } else {
-                        Text("独立反推先检索画师，再组装并实测。继续优化会沿用当前配方。").font(.footnote).foregroundStyle(.secondary)
-                    }
+                Divider()
+                HStack(alignment:.firstTextBaseline,spacing:15) {
+                    Text("画风描述").font(.headline)
+                    TextField("希望得到的画风或目标效果…",text:$store.goal,axis:.vertical)
+                        .lineLimit(2...6).font(.body).disabled(store.busy)
+                }.padding(.vertical,5)
+                Divider()
+                HStack {
+                    Text("出图尺寸").font(.subheadline)
+                    Spacer()
+                    Menu {
+                        Button("允许配方调整尺寸") { store.settings.fixedOutputSize=false }
+                        Button("竖幅高清 · 1024 × 1536") { selectSize(1024,1536) }
+                        Button("横幅高清 · 1536 × 1024") { selectSize(1536,1024) }
+                        Button("方形高清 · 1280 × 1280") { selectSize(1280,1280) }
+                        Button("标准竖幅 · 832 × 1216") { selectSize(832,1216) }
+                    } label: { Label("\(store.settings.width) × \(store.settings.height)",systemImage:"aspectratio").font(.subheadline.monospacedDigit()) }
+                    .accessibilityIdentifier("generationSize").disabled(store.busy)
                 }
                 Button { agent.start() } label: {
-                    Label("独立反推新配方", systemImage: "sparkles")
-                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 17)
-                        .background(Theme.action, in: RoundedRectangle(cornerRadius: 15)).foregroundStyle(Theme.paper)
-                }.disabled(store.busy || loadingPhoto || (store.reference == nil && store.goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    HStack { Text("开始反推"); Image(systemName:"arrow.right") }
+                        .font(.headline).frame(maxWidth:.infinity,minHeight:50)
+                        .background(Theme.action,in:Capsule()).foregroundStyle(Theme.paper)
+                }.buttonStyle(.plain).disabled(store.busy || loadingPhoto || (store.reference==nil && store.goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
+                if agent.discoveryRevision == store.referenceRevision, !agent.discoverySummary.isEmpty {
+                    Text(agent.discoverySummary).font(.footnote).textSelection(.enabled)
+                }
+                Divider()
+                VStack(spacing:0) {
+                    if store.reference != nil {
+                        DreamEntry(title:"服务器反推",symbol:"server.rack") { showPrivateInference=true }
+                            .disabled(store.busy || loadingPhoto)
+                            .sheet(isPresented:$showPrivateInference) { InferenceResultView(agent:agent,store:store) }
+                    }
+                    DreamEntry(title:"画风进化",symbol:"slider.horizontal.3",value:store.settings.evo.mode.title) { showEvolution=true }
+                        .disabled(store.busy).sheet(isPresented:$showEvolution) {
+                            NavigationStack { EvolutionView(store:store,learning:store.learning).toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成"){showEvolution=false} } } }
+                        }
+                    DreamEntry(title:"D 站画师与 TAG",symbol:"photo.stack") { showDan=true }
+                        .disabled(store.busy).sheet(isPresented:$showDan) { DanSheet(store:store) }
+                    DreamEntry(title:"画风蒸馏器",symbol:"paintpalette") { showDistiller=true }
+                        .disabled(store.busy).sheet(isPresented:$showDistiller) { HuaPiBrowser(store:store,agent:agent) }
+                    if store.settings.inference?.preferences.enabled == true { LearningStrip(store:store,learning:store.learning) }
+                    else { DreamEntry(title:"持续学习",symbol:"brain",value:"未开启") { store.tab=4 } }
+                }
                 if let current = store.recipe {
                     Button { agent.start(optimizingCurrent:true) } label: {
                         Label("继续优化 · " + current.name,systemImage:"slider.horizontal.3")
@@ -358,7 +297,7 @@ struct Workbench: View {
                         Text(store.proofLabel(recipe)).font(.caption.bold()).foregroundStyle(Theme.cyan)
                         Text(recipe.analysis.isEmpty ? "配方已保存，可以测图。" : recipe.analysis)
                             .font(.subheadline).foregroundStyle(.secondary)
-                    }.padding(18).background(Theme.panel, in: RoundedRectangle(cornerRadius: 20))
+                    }.padding(.vertical,12).overlay(alignment:.top){ Divider() }
                 }
                 HStack(spacing: 12) {
                     stat("画师", store.state.artists.count)
@@ -395,11 +334,16 @@ struct Workbench: View {
             }
         }
     }
+    private func selectSize(_ width:Int,_ height:Int) {
+        var settings=store.settings
+        settings.width=width; settings.height=height; settings.fixedOutputSize=true
+        store.settings=settings
+    }
     private func stat(_ title: String, _ value: Int) -> some View {
         VStack(spacing: 5) {
             Text("\(value)").font(.title2.monospacedDigit().weight(.semibold)).foregroundStyle(Theme.ink)
             Text(title).font(.caption).foregroundStyle(.secondary)
-        }.frame(maxWidth: .infinity).padding(15).background(Theme.panel, in: RoundedRectangle(cornerRadius: 18))
+        }.frame(maxWidth: .infinity).padding(.vertical,8)
     }
 }
 
@@ -411,12 +355,14 @@ private struct ResearchWebView: UIViewRepresentable {
 
 private struct ResearchPane: View {
     let visit: ResearchVisit
+    let pointer: PagePointer
     let canReturn: Bool
     let returnToAtlas: () -> Void
     let openManually: () -> Void
 
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
+            DreamHeading(title:"画师检索").padding(.horizontal,16)
             VStack(alignment:.leading,spacing:6) {
                 Text(visit.title).font(.subheadline.weight(.semibold)).lineLimit(2)
                 Text(visit.address.absoluteString).font(.caption).foregroundStyle(.secondary)
@@ -425,6 +371,7 @@ private struct ResearchPane: View {
                     switch visit.phase {
                     case .connecting: ProgressView("正在连接网站")
                     case .reading: ProgressView("正在读取页面")
+                    case .images(let ready,let total): ProgressView("样图解码 \(ready)/\(total)")
                     case .finished: Label("网页已读取",systemImage:"checkmark.circle")
                     case .failed(let message): Text(message).foregroundStyle(.red)
                     case .stopped: Text("网页读取已停止")
@@ -435,6 +382,7 @@ private struct ResearchPane: View {
                 }.font(.caption)
             }.padding(12)
             ResearchWebView(page:visit.webView)
+                .overlay { AgentPointerOverlay(pointer:pointer,view:visit.webView) }
                 .id(ObjectIdentifier(visit.webView)).opacity(visit.committed ? 1 : 0)
                 .accessibilityHidden(!visit.committed)
                 .allowsHitTesting(visit.committed)
@@ -457,13 +405,14 @@ struct BrowserPane: View {
     @State private var extractionError = ""
     var body: some View {
         VStack(spacing: 0) {
+            DreamHeading(title:"画师检索").padding(.horizontal,16)
             HStack {
                 Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
                 TextField(Settings.atlas, text: $address)
                     .font(.subheadline).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .keyboardType(.URL).onSubmit { open() }
                 Button { open() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("打开或刷新")
-            }.padding(12).background(Theme.panel, in: RoundedRectangle(cornerRadius: 14))
+            }.padding(.vertical,5).overlay(alignment:.bottom){ Divider() }
                 .padding(.horizontal, 14).padding(.top, 10).disabled(store.busy)
             HStack {
                 Button { browser.webView.goBack() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("网页后退")
@@ -505,9 +454,9 @@ struct BrowserPane: View {
                         } catch { store.notice = error.localizedDescription }
                     }
                 }.font(.subheadline.weight(.semibold))
-            }.padding(14).disabled(store.busy)
+            }.padding(.horizontal,14).frame(minHeight:40).disabled(store.busy)
             if !browser.waitingStage.isEmpty {
-                ProgressView(browser.waitingStage).font(.caption).padding(8)
+                ProgressView(browser.imageProgress.isEmpty ? browser.waitingStage : browser.imageProgress).font(.caption).padding(8)
             } else if browser.loading { ProgressView().padding(8) }
             if !browser.error.isEmpty {
                 Text(browser.error).font(.caption).foregroundStyle(.red).padding(8)
@@ -517,10 +466,10 @@ struct BrowserPane: View {
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
                 NativeBrowser(browser: browser)
+                    .overlay { AgentPointerOverlay(pointer:browser.pointer,view:browser.webView) }
                     .background(Theme.panel).clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
             }
-            Text("模型与手动浏览共用此页面 · 登录或验证可在这里完成")
-                .font(.caption).foregroundStyle(.secondary).padding(8)
+
         }
         .onAppear {
             if address.isEmpty { address = browser.hasPage ? browser.url : store.settings.codexURL }
@@ -669,7 +618,7 @@ struct RecipePane: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
                 HStack {
-                    Text("画师配方").font(.title2.bold())
+                    DreamHeading(title:"画师配方")
                     Spacer()
                     Button("画师库 · \(store.state.artists.count)") { showLibrary = true }.font(.subheadline)
                 }
@@ -756,7 +705,7 @@ struct RecipePane: View {
                                 share = SharePayload(items: ["正面：\n\(positive)\n\n负面：\n\(recipe.negative)"])
                             } label: { Image(systemName: "square.and.arrow.up") }.accessibilityLabel("分享提示词")
                         }.font(.caption)
-                    }.padding(18).background(Theme.panel, in: RoundedRectangle(cornerRadius: 22))
+                    }.padding(.vertical,12).overlay(alignment:.top){ Divider() }
                     }
                 }
             }.padding(20).frame(maxWidth: 900).frame(maxWidth: .infinity)
@@ -863,11 +812,37 @@ struct ArtistLibrary: View {
     }
 }
 
+private struct OriginalActions:View {
+    let test:TestImage
+    let open:()->Void
+    @State private var size:CGSize?
+    var body:some View {
+        HStack {
+            if let size { Text("\(Int(size.width)) × \(Int(size.height))").font(.caption.monospacedDigit()) }
+            Spacer()
+            Button(action:open) { Label("查看原图",systemImage:"eye") }
+            ShareLink(item:Disk.imageURL(test.file)) { Label("导出原图",systemImage:"square.and.arrow.up") }
+        }.font(.caption).frame(minHeight:44).task(id:test.file) {
+            let url=Disk.imageURL(test.file)
+            let pixels=await Task.detached(priority:.utility){ ImageLoader.pixelSize(url) }.value
+            if !Task.isCancelled { size=pixels }
+        }
+    }
+}
+
 private actor GalleryDecoder {
     static let shared = GalleryDecoder()
+    private let thumbnails:NSCache<NSString,UIImage> = {
+        let cache=NSCache<NSString,UIImage>();cache.totalCostLimit=20*1024*1024;cache.countLimit=60;return cache
+    }()
     func read(_ name: String, _ limit: Int) -> UIImage? {
         guard !Task.isCancelled else { return nil }
-        return autoreleasepool { ImageLoader.load(Disk.imageURL(name), limit: limit) }
+        let url=Disk.imageURL(name), key=(name+"|"+String(limit)) as NSString
+        guard FileManager.default.fileExists(atPath:url.path) else { thumbnails.removeObject(forKey:key); return nil }
+        if let image=thumbnails.object(forKey:key) { return image }
+        let image=autoreleasepool { ImageLoader.load(url,limit:limit) }
+        if limit<=1120, let image,let cg=image.cgImage { thumbnails.setObject(image,forKey:key,cost:cg.height*cg.bytesPerRow) }
+        return image
     }
 }
 struct GalleryImage: View {
@@ -881,7 +856,8 @@ struct GalleryImage: View {
             else if missing { Text("本机图片缺失").font(.caption).foregroundStyle(.secondary) }
             else { Color.secondary.opacity(0.08).aspectRatio(0.72, contentMode: .fit) }
         }
-        .task(id: name) {
+        .task(id: name+"|"+String(limit)) {
+            image=nil; missing=false
             let decoded = await GalleryDecoder.shared.read(name, limit)
             if !Task.isCancelled { image = decoded; missing = decoded == nil }
         }
@@ -894,13 +870,21 @@ struct GalleryPane: View {
     @Binding var share: SharePayload?
     @State private var batch = BatchSelection()
     @State private var selected: TestImage?
+    @State private var original: TestImage?
+    @State private var detailOriginal=false
     @State private var confirmDelete = false
     @State private var deleteError = ""
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text("测图画廊").font(.title2.bold())
-                Text("相同 seed 对比配方，每张图保留完整参数。").font(.subheadline).foregroundStyle(.secondary)
+                DreamHeading(title:"成图",detail:store.state.images.isEmpty ? nil : "\(store.state.images.count) 张作品")
+                if let latest=store.state.images.first, !batch.active {
+                    Button { selected=latest } label: {
+                        GalleryImage(name:latest.file,limit:1120).frame(maxWidth:.infinity,maxHeight:400)
+                    }.buttonStyle(.plain).accessibilityLabel("查看最近成图")
+                    OriginalActions(test:latest) { original=latest }
+                    Divider()
+                }
                 if !store.state.images.isEmpty {
                     BatchControls(noun: "张原图", items: store.state.images.map(\.id), selection: $batch, withdraw: { try store.learning.revokeImages($0) }) {
                         try await store.deleteSelection(images: $0)
@@ -910,7 +894,7 @@ struct GalleryPane: View {
                     ContentUnavailableView("还没有测图", systemImage: "photo.artframe", description: Text("先制作一份配方，再点击单张测图。"))
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 14)], spacing: 14) {
-                    ForEach(store.state.images) { test in
+                    ForEach(batch.active ? store.state.images[...] : store.state.images.dropFirst()) { test in
                         Button {
                             if batch.active { batch.toggle(test.id) } else { selected = test }
                         } label: {
@@ -931,11 +915,13 @@ struct GalleryPane: View {
                     }
                 }
             }.padding(20).frame(maxWidth: 1100).frame(maxWidth: .infinity)
-        }.sheet(item: $selected) { test in
+        }.fullScreenCover(item:$original) { test in originalViewer(test) { original=nil } }
+        .sheet(item: $selected) { test in
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        GalleryImage(name: test.file, limit: 1536)
+                        GalleryImage(name: test.file, limit: 1280)
+                        OriginalActions(test:test) { detailOriginal=true }
                         Text(test.recipe.name).font(.title3.bold())
                         Text("\(test.settings.width) × \(test.settings.height) · \(test.settings.steps) steps · CFG \(test.settings.scale, specifier: "%.1f")")
                             .font(.caption).foregroundStyle(.secondary)
@@ -952,9 +938,6 @@ struct GalleryPane: View {
                         Text(test.prompt).font(.subheadline.monospaced()).textSelection(.enabled)
                         Text("负面").font(.headline)
                         Text(test.negative).font(.subheadline.monospaced()).textSelection(.enabled)
-                        ShareLink(item: Disk.imageURL(test.file)) {
-                            Label("保存或分享原图", systemImage: "square.and.arrow.up")
-                        }
                         Button("删除这张图片", role: .destructive) { confirmDelete = true }.disabled(store.busy)
                         if !deleteError.isEmpty { Text(deleteError).foregroundStyle(.red) }
                         Button("使用这张图的配方") {
@@ -968,7 +951,8 @@ struct GalleryPane: View {
                             } catch { store.notice = error.localizedDescription }
                         }.disabled(store.busy)
                     }.padding(20)
-                }.onAppear { deleteError = "" }
+                }.fullScreenCover(isPresented:$detailOriginal) { originalViewer(test) { detailOriginal=false } }
+                .onAppear { deleteError = "" }
                 .alert("删除测图和本机原图？", isPresented: $confirmDelete) {
                     Button("同时撤回评价",role:.destructive) {
                         do { try store.learning.revokeImages([test.id]); try store.deleteImage(test.id); selected=nil }
@@ -984,6 +968,13 @@ struct GalleryPane: View {
             }
         }
     }
+    private func originalViewer(_ test:TestImage,close:@escaping ()->Void)->some View {
+        NavigationStack {
+            OriginalImagePreview(url:Disk.imageURL(test.file)).navigationTitle("原图").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement:.confirmationAction){ Button("完成",action:close) } }
+        }
+    }
+
 }
 
 struct LogsPane: View {

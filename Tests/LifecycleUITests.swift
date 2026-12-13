@@ -122,3 +122,20 @@ final class LifecycleUITests: XCTestCase {
         XCTAssertFalse(app.switches["独立反推时自动查同图"].exists)
     }
 }
+
+extension LifecycleUITests {
+    @MainActor func testDreamWorkbenchAndResolutionControl() throws {
+        let app=XCUIApplication()
+        app.launchArguments=["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        app.launch();defer { app.terminate() }
+        XCTAssertTrue(app.staticTexts["反推工坊"].waitForExistence(timeout:20))
+        let start=app.buttons["开始反推"]
+        XCTAssertTrue(start.waitForExistence(timeout:8))
+        let picture=XCTAttachment(screenshot:app.screenshot());picture.name="DreamWorkbench";picture.lifetime = .keepAlways;add(picture)
+        let size=app.buttons["generationSize"]
+        XCTAssertTrue(size.waitForExistence(timeout:8));size.tap()
+        let portrait=app.buttons["竖幅高清 · 1024 × 1536"]
+        XCTAssertTrue(portrait.waitForExistence(timeout:8));portrait.tap()
+        XCTAssertTrue(size.label.contains("1024"))
+    }
+}

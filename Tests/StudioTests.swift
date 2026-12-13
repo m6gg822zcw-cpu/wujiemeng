@@ -3077,13 +3077,13 @@ extension AtlasTests {
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(held, forURLScheme:"atlas-fixture")
         let browser = BrowserEngine(configuration:{ config })
-        defer { browser.releasePage() }
-        browser.webView.frame = CGRect(x:0,y:0,width:390,height:700)
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true; browser.releasePage() }
         browser.webView.loadHTMLString("""
         <select id='codexSelect'><option>v5</option></select><input id='search'>
         <article class='card'><h3 class='card-title'>ink</h3><p class='card-tags'>artist:ink</p></article>
         <img src='atlas-fixture://local/slow-thumbnail'>
-        """,baseURL:URL(string:"atlas-fixture://local/"))
+        """,baseURL:nil)
         for _ in 0..<100 where !held.waiting || !browser.hasPage { try await Task.sleep(for:.milliseconds(50)) }
         XCTAssertTrue(held.waiting)
         XCTAssertTrue(browser.webView.isLoading)
@@ -3165,3 +3165,56 @@ extension AtlasTests {
     }
 }
 #endif
+
+extension AtlasTests {
+    @MainActor private func visibleWindow(_ view:WKWebView) throws -> UIWindow {
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window=UIWindow(windowScene:scene)
+        let controller=UIViewController(); window.rootViewController=controller;window.isHidden=false
+        controller.view.addSubview(view);view.frame=controller.view.bounds;controller.view.layoutIfNeeded()
+        return window
+    }
+
+    @MainActor func testBrokenArtworkCannotBecomeAViewedScreenOrArtist() async throws {
+        let browser=try await fixture("""
+        <input id='search' value='watercolor'><article class='card'><h3 class='card-title'>watercolor</h3>
+        <p class='card-tags'>artist:not_seen</p><img width='260' height='200' src='data:image/png;base64,AAAA'></article>
+        """)
+        let window=try visibleWindow(browser.webView); defer { window.isHidden=true }
+        browser.readinessTimeout = .seconds(2)
+        let source=try XCTUnwrap(Settings().artistSources.first { $0.id=="quicktag" })
+        let result=try await browser.scanAtlas(source,topics:[PaintTerm("watercolor","watercolor")],model:Settings.full5,views:2,images:true)
+        XCTAssertEqual(result.screens,0); XCTAssertEqual(result.count,0)
+        XCTAssertTrue(result.leads.isEmpty);XCTAssertTrue(result.frames.isEmpty)
+        XCTAssertTrue(result.notices.contains { $0.contains("未取得图像") })
+        XCTAssertThrowsError(try browser.evidence(for:"artist:not_seen"))
+    }
+    @MainActor func testVisualReadSendsPixelsDespiteTextAndPointerTargetsActualElement() async throws {
+        let browser=BrowserEngine(),store=StudioStore()
+        let agent=AgentEngine(store:store,browser:browser)
+        let window=try visibleWindow(browser.webView);defer { window.isHidden=true }
+        let image=try XCTUnwrap(qualityFixture().pngData()).base64EncodedString()
+        let html="<meta name='viewport' content='width=device-width,initial-scale=1'><main><input id='find' style='position:absolute;top:30px;left:32px;width:140px;height:32px'><p style='margin-top:90px'>artist:cloud</p><figure><img width='260' height='240' src='data:image/png;base64,"+image+"'></figure></main>"
+        let address="https://example.org/model-gallery"
+        browser.webView.loadHTMLString(html,baseURL:URL(string:address));try await waitForFixture(browser,at:address)
+        browser.pointer.enabled=true
+        await browser.pointer.point(in:browser.webView,at:"#find",action:"输入检索词")
+        let pointer=try XCTUnwrap(browser.pointer.target)
+        let raw=try await browser.webView.evaluateJavaScript("const r=document.querySelector('#find').getBoundingClientRect();[(r.left+r.width/2)/visualViewport.width,(r.top+r.height/2)/visualViewport.height]")
+        let coords=try XCTUnwrap(raw as? [Double]);XCTAssertEqual(Double(pointer.x),coords[0],accuracy:0.01);XCTAssertEqual(Double(pointer.y),coords[1],accuracy:0.01)
+        let page=try await agent.execute("read_page",args:["include_image":false],settings:Settings())
+        XCTAssertNotNil(page.image);XCTAssertEqual(page.payload["screenshotStatus"] as? String,"available")
+        XCTAssertEqual(page.payload["visibleImageCount"] as? Int,1)
+        browser.pointer.enabled=false;XCTAssertNil(browser.pointer.target)
+    }
+    func testHDOriginalExportsBytesAndRealPixelDimensions() throws {
+        let format=UIGraphicsImageRendererFormat();format.scale=1
+        let image=UIGraphicsImageRenderer(size:CGSize(width:1024,height:1536),format:format).image { c in UIColor.systemIndigo.setFill();c.fill(CGRect(x:0,y:0,width:1024,height:1536)) }
+        let data=try XCTUnwrap(image.pngData())
+        let (name,preview)=try ImageLoader.saveGenerated(data)
+        let url=Disk.imageURL(name);defer { try? FileManager.default.removeItem(at:url) }
+        XCTAssertEqual(try Data(contentsOf:url),data)
+        XCTAssertEqual(ImageLoader.pixelSize(url),CGSize(width:1024,height:1536))
+        XCTAssertLessThan(preview.size.height,1536)
+    }
+}
