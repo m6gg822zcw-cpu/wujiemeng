@@ -1064,7 +1064,7 @@ import Combine
         }
         stage = "已保存测图 · 服务器正在对比原图"
         do {
-            let report = try await InferenceClient.compareDetails(reference: original, generated: image, connection: cfg)
+            let report = try await InferenceClient.compareDetails(reference: original, generated: image, connection: cfg, fusionDepth:comparisonDepth(base))
             guard revision == store.referenceRevision, cfg == store.settings.inference,
                   s.naiModel == store.settings.naiModel else { return (test,image) }
             let summary=report.summary
@@ -1115,7 +1115,7 @@ import Combine
         if let cfg=base.inference, cfg.compares, cfg==store.settings.inference {
             stage="测图已保存 · 私有服务器对比中"
             do {
-                let report=try await InferenceClient.compareDetails(reference:original,generated:image,connection:cfg)
+                let report=try await InferenceClient.compareDetails(reference:original,generated:image,connection:cfg,fusionDepth:comparisonDepth(base))
                 guard revision==store.referenceRevision, cfg==store.settings.inference else { throw CancellationError() }
                 test.comparison=report
                 test.serverReview=report.summary
@@ -1793,6 +1793,10 @@ extension AgentEngine {
 }
 
 extension AgentEngine {
+    private func comparisonDepth(_ s:Settings)->Int {
+        guard s.inference==store.settings.inference,store.inferenceReport?.fusion?.contract=="fusion-v1" else { return 0 }
+        return s.evo.depth
+    }
     private func fusionStore(_ s:Settings)->UUID? {
         guard s.evo.syncFusion==true,let cfg=s.inference,cfg==store.settings.inference,
               store.settings.evo.syncFusion==true,cfg.preferences.sync,store.learning.enabled,!store.learning.skip else { return nil }

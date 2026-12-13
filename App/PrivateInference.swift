@@ -165,7 +165,7 @@ enum InferenceClient {
         try await compareDetails(reference:reference,generated:generated,connection:connection).summary
     }
 
-    static func compareDetails(reference: UIImage, generated: UIImage, connection: InferenceConnection) async throws -> Comparison {
+    static func compareDetails(reference: UIImage, generated: UIImage, connection: InferenceConnection, fusionDepth:Int=0) async throws -> Comparison {
         let boundary = "WJ-" + UUID().uuidString
         var body = Data()
         for (name, image) in [("reference", reference), ("generated", generated)] {
@@ -177,7 +177,8 @@ enum InferenceClient {
             body.append(Data("\r\n".utf8))
         }
         body.append(Data("--\(boundary)--\r\n".utf8))
-        let data = try await request(connection, .load(connection), path:"api/compare", query:[URLQueryItem(name:"fusion_depth",value:"1")], body:body,
+        let query = fusionDepth>0 ? [URLQueryItem(name:"fusion_depth",value:String(min(3,fusionDepth)))] : []
+        let data = try await request(connection, .load(connection), path:"api/compare", query:query, body:body,
                                      contentType:"multipart/form-data; boundary=" + boundary)
         var result = try JSONDecoder().decode(Comparison.self, from:data)
         guard !result.summary.isEmpty else { throw StudioError("服务器没有返回对比结果") }
