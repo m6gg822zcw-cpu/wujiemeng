@@ -334,7 +334,8 @@ import Combine
           const prompt=clean(card.querySelector('.card-tags')).slice(0,900);
           const btn=card.querySelector('.card-detail-btn')||card.querySelector('.zoom-btn');
           const id=btn?mark(btn,'查看详情 '+title):'';
-          cards.push({title:title.slice(0,130),prompt,detailID:id});
+          const r=card.getBoundingClientRect();
+          cards.push({title:title.slice(0,130),prompt,detailID:id,onScreen:r.bottom>0 && r.top<innerHeight && r.right>0 && r.left<innerWidth});
           readArtists(prompt);
           if(prompt.includes('::')&&artistStrings.length<8)artistStrings.push(prompt);
         }
@@ -497,11 +498,62 @@ extension BrowserEngine {
             }
             return result
         }
-        guard source.id=="quicktag",webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典页面不可用") }
+        let scan=try await scanAtlas(source,topics:terms,model:model,views:Exploration.standard.atlasViews,images:false)
+        return scan.leads
+    }
+}
+
+struct AtlasFrame {
+    let label:String
+    let image:UIImage
+}
+
+struct AtlasScan {
+    var leads=[ArtistLead]()
+    var frames=[AtlasFrame]()
+    var count=0
+    var screens=0
+}
+
+extension BrowserEngine {
+    // Start each topic from its own empty scroll position, including nested scrollers.
+    private func advanceAtlas(_ index:Int,total:Int) async throws -> Bool {
+        let moved=try await javascript("""
+        const cards=Array.from(document.querySelectorAll('article.card')).filter(c=>c.getBoundingClientRect().height>0);
+        if(!cards.length)return false;
+        let box=cards[0].parentElement;
+        while(box && box!==document.body && !(box.scrollHeight>box.clientHeight+2 && /auto|scroll/.test(getComputedStyle(box).overflowY))) box=box.parentElement;
+        if(!box || box===document.body)box=document.scrollingElement;
+        if(!box)return false;
+        const before=box.scrollTop, max=Math.max(0,box.scrollHeight-box.clientHeight);
+        if(index===0) {
+          box.scrollTo({top:0,behavior:'instant'});
+          return true;
+        }
+        if(before>=max-2) {
+          const next=document.querySelector('a[rel="next"],button[aria-label="下一页"],button[aria-label="Next page"],.pagination button.next');
+          if(!next||next.disabled||next.getAttribute('aria-disabled')==='true')return false;
+          if(next.href && new URL(next.href,location.href).origin!==location.origin)return false;
+          next.click();
+          return true;
+        }
+        const delta=Math.max(1,box.clientHeight*.92);
+        const dest=Math.max(before+delta,max*index/Math.max(1,total-1));
+        box.scrollTo({top:Math.min(max,dest),behavior:'instant'});
+        return true;
+        """,arguments:["index":index,"total":total])
+        return moved as? Bool == true
+    }
+
+    func scanAtlas(_ source:ArtistSource,topics:[PaintTerm],model:String,views:Int,images:Bool) async throws -> AtlasScan {
+        var scan=AtlasScan()
+        guard source.id=="quicktag", webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典页面不可用") }
         let page=try await snapshot()
         let book=ArtistPool.preferredBook(page["books"] as? [String] ?? [],model:model)
         if let book,book != page["book"] as? String { try await selectCodex(book) }
-        for t in terms {
+        var keys=Set<String>()
+        var streams=[[ArtistLead]]()
+        for t in topics {
             try Task.checkCancellation()
             let ok=try await javascript("""
             if(location.hostname!=='novelai.quicktagcloud.com')return false;
@@ -513,21 +565,44 @@ extension BrowserEngine {
             """,arguments:["term":t.search])
             guard ok as? Bool==true else { throw StudioError("法典搜索框暂不可读") }
             try await Task.sleep(nanoseconds:700_000_000)
-            let data=try await snapshot()
-            guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
-            let label=data["book"] as? String ?? ""
-            if let book,!label.contains(book) { continue }
-            for card in data["cards"] as? [[String:Any]] ?? [] {
-                let title=card["title"] as? String ?? ""
-                let prompt=card["prompt"] as? String ?? ""
-                guard t.matches(title+" "+prompt) else { continue }
-                let detail=(book==nil ? "待核对底模 · ":"")+label+" · "+title+" · "+t.search
-                result += ArtistLead.positive(prompt).prefix(6).compactMap {
-                    ArtistLead($0,channel:.atlas,source:source.url,focus:t.label,evidence:detail)
+            var seen=Set<String>(),seenViews=Set<String>(),lane=[ArtistLead]()
+            for i in 0..<views {
+                try Task.checkCancellation()
+                let advanced=try await advanceAtlas(i,total:views)
+                if !advanced && i>0 { break }
+                try await Task.sleep(nanoseconds:i==0 ? 200_000_000:600_000_000)
+                guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
+                let data=try await snapshot()
+                let label=data["book"] as? String ?? ""
+                if let book,!label.contains(book) { break }
+                let cards=data["cards"] as? [[String:Any]] ?? []
+                let visible=cards.filter { $0["onScreen"] as? Bool==true }
+                let signature=visible.map { ($0["title"] as? String ?? "")+"|"+($0["prompt"] as? String ?? "") }.joined(separator:"\n")
+                if !signature.isEmpty && !seenViews.insert(signature).inserted { break }
+                scan.screens+=1
+                for card in cards {
+                    let title=card["title"] as? String ?? ""
+                    let prompt=card["prompt"] as? String ?? ""
+                    guard seen.insert(title+"\n"+prompt).inserted else { continue }
+                    scan.count+=1
+                    guard t.matches(title+" "+prompt) else { continue }
+                    let detail=(book==nil ? "待核对底模 · ":"")+label+" · "+title+" · "+t.search
+                    for tag in ArtistLead.positive(prompt).prefix(8) {
+                        if let lead=ArtistLead(tag,channel:.atlas,source:source.url,focus:t.label,evidence:detail) {
+                            lane.append(lead)
+                        }
+                    }
+                }
+                if images,!visible.isEmpty,let shot=try? await screenshot(),QualityCheck.scan(shot,minimum:200).passed {
+                    let titles=visible.prefix(5).compactMap { $0["title"] as? String }.joined(separator:"、")
+                    let caption=t.label+" · 第 \(i+1) 屏 · "+String(titles.prefix(90))
+                    scan.frames.append(AtlasFrame(label:caption,image:shot))
                 }
             }
+            streams.append(lane)
         }
-        return result
+        scan.leads=DiscoveryOrder.interleave(streams).filter { keys.insert($0.key).inserted }
+        return scan
     }
 }
 
@@ -535,12 +610,22 @@ extension BrowserEngine {
 enum ResearchProvider:String,CaseIterable,Codable {
     case automatic="自动切换", bing="必应", duck="DuckDuckGo"
     var order:[Self] { self == .automatic ? [.bing,.duck]:[self] }
-    func url(_ query:String)->URL? {
+    func url(_ query:String,page:Int=1)->URL? {
+        guard (1...100).contains(page) else { return nil }
         var parts=URLComponents()
         parts.scheme="https"
         parts.host=self == .duck ? "html.duckduckgo.com":"www.bing.com"
         parts.path=self == .duck ? "/html/":"/search"
         parts.queryItems=[URLQueryItem(name:"q",value:query)]
+        if page>1 {
+            if self == .duck {
+                let offset=30*(page-1)
+                parts.queryItems?.append(URLQueryItem(name:"s",value:String(offset)))
+                parts.queryItems?.append(URLQueryItem(name:"dc",value:String(offset+1)))
+            } else {
+                parts.queryItems?.append(URLQueryItem(name:"first",value:String(10*(page-1)+1)))
+            }
+        }
         let encoded=parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B")
         parts.percentEncodedQuery=encoded
         return parts.url
@@ -607,7 +692,7 @@ enum PublicDiscovery {
             guard let url=target(row["url"] ?? ""),let title=row["title"], !title.isEmpty,
                   seen.insert(ArtistSource.addressKey(url.absoluteString)).inserted else { continue }
             result.append(ResearchHit(title:String(title.prefix(120)),url:url,snippet:String((row["snippet"] ?? "").prefix(220)),engine:engine.rawValue))
-            if result.count==8 { break }
+            if result.count==30 { break }
         }
         return result
     }
@@ -655,7 +740,15 @@ struct ResearchPage {
 
 @MainActor protocol ResearchLoading {
     func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit]
+    func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit]
     func read(_ url:URL) async throws -> ResearchPage
+}
+
+extension ResearchLoading {
+    func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit] {
+        if page==1 { return try await results(query,engine:engine) }
+        return []
+    }
 }
 
 @MainActor final class PublicReader:NSObject,ResearchLoading,WKNavigationDelegate {
@@ -719,7 +812,10 @@ struct ResearchPage {
         throw StudioError("公开网页超时或无法读取")
     }
     func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
-        guard let url=engine.url(query) else { return [] }
+        try await results(query,engine:engine,page:1)
+    }
+    func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit] {
+        guard let url=engine.url(query,page:page) else { return [] }
         _=try await load(url,domain:engine == .duck ? "duckduckgo.com":"bing.com")
         let raw=try await web.callAsyncJavaScript(PublicDiscovery.resultsJS,arguments:[:],in:nil,contentWorld:.defaultClient)
         return PublicDiscovery.hits(raw as? [[String:String]] ?? [],engine:engine)

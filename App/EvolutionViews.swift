@@ -21,7 +21,9 @@ struct EvolutionView:View {
                 Picker("检索深度",selection:$store.settings.evo.mode) {
                     ForEach(Exploration.allCases,id:\.self) { level in Text(level.title).tag(level) }
                 }.pickerStyle(.segmented)
-                Text("每批最多 \(store.settings.evo.verifyCount) 位画师 × 每位 \(mode.samples) 张去重样图").font(.headline)
+                Text("每批最多 \(store.settings.evo.verifyCount) 位画师，每位最多 \(mode.samples) 张去重样图").font(.headline)
+                Text("每位画师、每种画风分开查。每个词最多查看 \(mode.pageDepth) 页搜索结果、\(mode.atlasViews) 屏法典。D 站跨页选图，页数不足时分散取样。操作记录可查实际读取页数和样图数量。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Text("按首张参考图核验。向 D 站查询候选名，将原图和筛过的作品发给所选复盘模型。未选复盘接口时使用主模型。评分格式有误时会复核一次，补搜和测图会增加请求，可能计费。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if store.settings.evo.cross && !store.settings.dOptions.enabled {
@@ -279,7 +281,7 @@ private struct DiscoveryControls:View {
         } header: {
             Text("全网搜索与实测优化")
         } footer: {
-            Text("搜索和对比会增加任务用时。模型调用和自动测图受下方预算约束。")
+            Text("多页检索需要更多时间，附带样图可能增加模型费用。模型调用和自动测图受下方预算约束。")
         }
         .disabled(store.busy)
     }

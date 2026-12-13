@@ -92,13 +92,14 @@ struct DanSample:Identifiable {
     let image:UIImage
     let quality:QualityCheck
     var verdict:Int?=nil
+    var page=1
     var id:Int { post.id }
     var evidence:String {
         let q=verdict.map{" · 视觉复核 \($0)/100"} ?? ""
         return "Danbooru #\(id) · \(post.artist) · \(post.image_width)×\(post.image_height) · 站内分 \(post.score) · 细节检测通过"+q
     }
     var summary:[String:Any] {
-        var row:[String:Any]=["post_id":id,"artist":post.artist,"source":post.link,"general":Array(post.general.prefix(48)),
+        var row:[String:Any]=["post_id":id,"page":page,"artist":post.artist,"source":post.link,"general":Array(post.general.prefix(48)),
                               "characters":post.characters,"dimensions":"\(post.image_width)×\(post.image_height)",
                               "site_score":post.score,"favorites":post.fav_count,"pixel_check":"passed"]
         if let verdict { row["visual_quality"]=verdict }
@@ -109,11 +110,13 @@ struct DanSample:Identifiable {
 struct DanResults {
     var tags=[DanTag]()
     var samples=[DanSample]()
+    var pagesRead=[Int]()
+    var nextPage:Int?
     var scanned=0
     var rejected=0
     var unavailable=0
     var summary:String {
-        "返回 \(samples.count) 张 · 已检查 \(scanned) 条 · 排除 \(rejected) 条 · 预览不可用 \(unavailable) 条"
+        "读 \(pagesRead.count) 页 · 返回 \(samples.count) 张 · 已检查 \(scanned) 条 · 排除 \(rejected) 条 · 预览不可用 \(unavailable) 条"
     }
 }
 
@@ -186,7 +189,7 @@ actor PublicDanTransport:DanTransport {
 }
 
 struct DanAPI {
-    static let userAgent="WujieAtelier/2.5.1 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
+    static let userAgent="WujieAtelier/2.6.1 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
     let transport:DanTransport
     init(transport:DanTransport=PublicDanTransport.shared) { self.transport=transport }
     static let host="danbooru.donmai.us"
@@ -215,7 +218,8 @@ struct DanAPI {
         guard validWord(name) else { throw StudioError("请使用单个画师名或 TAG，不支持网址和搜索指令") }
         return name
     }
-    static func endpoint(_ raw:String,kind:DanKind,options:DanPreferences,recent:Bool=false) throws -> URL {
+    static func endpoint(_ raw:String,kind:DanKind,options:DanPreferences,recent:Bool=false,page:Int=1) throws -> URL {
+        guard (1...1000).contains(page) else { throw StudioError("页码无效") }
         let word=try word(raw)
         var path=URLComponents()
         path.scheme="https"; path.host=host
@@ -227,12 +231,14 @@ struct DanAPI {
             pairs=[("search[name_matches]",word+"*"),("search[category]",String(kind.category)),("search[order]","count"),("limit","16")]
         }
         path.queryItems=pairs.map { URLQueryItem(name:$0.0,value:$0.1) }
+        if page>1 { path.queryItems?.append(URLQueryItem(name:"page",value:String(page))) }
         path.percentEncodedQuery=path.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B")
         guard let url=path.url else {throw StudioError("D 站检索词无效")}
         return url
     }
-    func search(_ raw:String,kind:DanKind,options:DanPreferences,limit:Int = 3,exactArtist:Bool = false,recent:Bool=false) async throws -> DanResults {
-        let url=try Self.endpoint(raw,kind:kind,options:options,recent:recent)
+    func search(_ raw:String,kind:DanKind,options:DanPreferences,limit:Int = 3,exactArtist:Bool = false,recent:Bool=false,
+                startPage:Int=1,pages:Int=1,excluding:Set<Int> = [],referenceHash:UInt64?=nil) async throws -> DanResults {
+        let url=try Self.endpoint(raw,kind:kind,options:options,recent:recent,page:startPage)
         let bytes=try await transport.get(url,image:false)
         try Task.checkCancellation()
         var results=DanResults()
@@ -246,17 +252,49 @@ struct DanAPI {
             }.prefix(12))
             return results
         }
-        guard let rows=try? decoder.decode([DanPost].self,from:bytes) else {throw StudioError("D 站作品响应格式不符，未使用这些样本。")}
-        var sources=Set<String>(), ids=Set<Int>(), attempts=0
-        for post in rows.prefix(40) {
+        // Collect metadata first. Round-robin across pages and spread within each page
+        // before paying to fetch images. Short pages and repeated pages terminate traversal.
+        var candidates=[[(DanPost,URL,Int)]]()
+        var ids=Set<Int>(),sources=Set<String>()
+        var payload=bytes
+        let target=max(1,min(limit,5))
+        for page in startPage..<(startPage+min(5,max(1,pages))) {
             try Task.checkCancellation()
-            if results.samples.count>=max(1,min(limit,5)) || attempts>=min(10,max(6,limit*2)) { break }
-            results.scanned+=1
-            guard post.fits(options), !exactArtist || PromptBuilder.artistKey(post.artist)==PromptBuilder.artistKey(raw),let url=post.sampleURL,
-                  ids.insert(post.id).inserted, sources.insert(post.md5 ?? url.absoluteString).inserted else {
-                results.rejected+=1
-                continue
+            if page>startPage {
+                do {
+                    let address=try Self.endpoint(raw,kind:kind,options:options,recent:recent,page:page)
+                    payload=try await transport.get(address,image:false)
+                } catch is CancellationError { throw CancellationError() }
+                catch let e as StudioError where e.message.contains("限流") { throw e }
+                catch { try Task.checkCancellation();break }
             }
+            guard let rows=try? decoder.decode([DanPost].self,from:payload) else {
+                if page>startPage { break }
+                throw StudioError("D 站作品响应格式不符，未使用这些样本。")
+            }
+            let previous=ids.count
+            var lane=[(DanPost,URL,Int)]()
+            for post in rows.prefix(40) {
+                results.scanned+=1
+                guard ids.insert(post.id).inserted,!excluding.contains(post.id),post.fits(options),
+                      !exactArtist || PromptBuilder.artistKey(post.artist)==PromptBuilder.artistKey(raw),
+                      let url=post.sampleURL,sources.insert(post.md5 ?? url.absoluteString).inserted else {
+                    results.rejected+=1
+                    continue
+                }
+                lane.append((post,url,page))
+            }
+            results.nextPage=nil
+            if ids.count==previous { break }
+            results.pagesRead.append(page)
+            if !lane.isEmpty { candidates.append(DiscoveryOrder.spread(lane)) }
+            if rows.count<40 || page>=1000 { break }
+            results.nextPage=page+1
+        }
+        var attempts=0
+        for (post,url,page) in DiscoveryOrder.interleave(candidates) {
+            try Task.checkCancellation()
+            if results.samples.count>=target || attempts>=max(9,4*target) { break }
             attempts+=1
             let data:Data
             do { data=try await transport.get(url,image:true) }
@@ -265,11 +303,12 @@ struct DanAPI {
             catch { results.unavailable+=1; continue }
             try Task.checkCancellation()
             guard let (image,quality)=QualityCheck.sample(data,strict:options.strict),
+                  referenceHash.map({ ($0 ^ quality.fingerprint).nonzeroBitCount>4 }) ?? true,
                   !results.samples.contains(where:{ ($0.quality.fingerprint ^ quality.fingerprint).nonzeroBitCount<=4 }) else {
                 results.rejected+=1
                 continue
             }
-            results.samples.append(DanSample(post:post,image:image,quality:quality))
+            results.samples.append(DanSample(post:post,image:image,quality:quality,page:page))
         }
         try Task.checkCancellation()
         return results

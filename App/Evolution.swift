@@ -4,7 +4,9 @@ enum Exploration: String, Codable, CaseIterable {
     case eco, standard, maximum
     var title:String { switch self { case .eco:return "节省"; case .standard:return "标准"; case .maximum:return "精细" } }
     var count:Int { switch self { case .eco:return 3; case .standard:return 6; case .maximum:return 10 } }
-    var samples:Int { switch self { case .eco:return 1; case .standard:return 3; case .maximum:return 5 } }
+    var samples:Int { switch self { case .eco:return 3; case .standard:return 4; case .maximum:return 5 } }
+    var pageDepth:Int { switch self { case .eco:return 2; case .standard:return 3; case .maximum:return 5 } }
+    var atlasViews:Int { switch self { case .eco:return 3; case .standard:return 5; case .maximum:return 8 } }
 }
 struct EvolutionOptions: Codable, Equatable {
     var cross=false

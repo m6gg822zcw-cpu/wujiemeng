@@ -228,17 +228,23 @@ struct StyleTrials {
     private(set) var cacheHit=false
     init(loader:ResearchLoading) { self.loader=loader }
 
-    func search(_ text:String,provider:ResearchProvider) async throws -> [ResearchHit] {
+    func search(_ text:String,provider:ResearchProvider,page:Int=1) async throws -> [ResearchHit] {
+        guard (1...100).contains(page) else { throw StudioError("搜索页码无效") }
         guard let query=PublicDiscovery.query(text) else { throw StudioError("请输入简短的公开画风或画师关键词，不含网址、密钥、个人信息或整段提示词") }
-        let key=provider.rawValue+"|"+query.lowercased()
+        let prefix=provider.rawValue+"|"+query.lowercased()+"|"
+        let key=prefix+String(page)
         try Task.checkCancellation()
         if let known=queries[key] { cacheHit=true;lastEngine=known.first?.engine ?? "";return known }
         cacheHit=false
         lastEngine=""
-        for engine in provider.order {
+        let prior=Set(queries.filter { $0.key.hasPrefix(prefix) && $0.key != key }.values.flatMap { $0.map(\.id) })
+        let firstEngine=queries[prefix+"1"]?.first?.engine
+        let engines=provider.order.sorted { a,b in a.rawValue==firstEngine && b.rawValue != firstEngine }
+        for engine in engines {
             if provider == .automatic && (failures[engine] ?? 0)>=2 { continue }
             do {
-                let found=try await loader.results(query,engine:engine)
+                let raw=try await loader.results(query,engine:engine,page:page)
+                let found=raw.filter { !prior.contains($0.id) }
                 try Task.checkCancellation()
                 guard !found.isEmpty else { continue }
                 failures[engine]=0
@@ -271,5 +277,80 @@ struct StyleTrials {
             unavailable.insert(id)
             throw StudioError("该网页无法直接读取，请换其他结果")
         }
+    }
+}
+
+enum DiscoveryOrder {
+    static func interleave<T>(_ lists:[[T]])->[T] {
+        var result=[T]()
+        for i in 0..<(lists.map(\.count).max() ?? 0) {
+            for lane in lists where lane.indices.contains(i) { result.append(lane[i]) }
+        }
+        return result
+    }
+    static func spread<T>(_ list:[T])->[T] {
+        guard list.count>2 else { return list }
+        var indexes=[Int](),seen=Set<Int>()
+        for index in [0,list.count/2,list.count-1,list.count/4,3*list.count/4]+Array(list.indices) {
+            if seen.insert(index).inserted { indexes.append(index) }
+        }
+        return indexes.map { list[$0] }
+    }
+}
+
+// Expand lists before any transport sees them. A person's full name and an established
+// multiword style such as "thin lineart" must survive the split.
+enum SearchSubjects {
+    static func split(_ input:String,known:Set<String> = [])->[String] {
+        var raw=String(input.prefix(1600))
+        func replace(_ pattern:String,_ replacement:String) {
+            raw=raw.replacingOccurrences(of:pattern,with:replacement,options:.regularExpression)
+        }
+        replace(#"(?i)(?:[+-]?\d*\.?\d+\s*::\s*)?artist\s*[:：]\s*"#,",")
+        replace(#"(?i)\s+(?:and|or|vs\.?|x)\s+|[、,，;；|／/\n&＆×＋]+|\s*\+\s*(?=[\p{L}\p{N}_])"#,",")
+        replace(#"(?<=[\p{Han}])(?:以及|和|与|及|或)(?=[\p{Han}])"#,",")
+        replace(#"(?<=\s)(?:和|与|以及|或)(?=\s)"#,",")
+        replace(#"(^|[ ,])[-+]?\d*\.?\d+::"#,"$1")
+        replace(#"::|[{}\[\]]"#,"")
+        var output=[String](),seen=Set<String>()
+        func append(_ s:String) {
+            let key=PromptBuilder.artistKey(s)
+            if !key.isEmpty,seen.insert(key).inserted { output.append(s) }
+        }
+        for field in raw.split(separator:",") {
+            let value=field.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
+            guard !value.isEmpty else { continue }
+            let key=PromptBuilder.artistKey(value)
+            if known.contains(key) || FusionNames.known.contains(key) { append(value);continue }
+            let styles=PaintTerm.terms([value])
+            let unique=styles.filter { term in
+                !styles.contains(where:{ other in
+                    other.label != term.label && (other.search.contains(term.search) || other.label.contains(term.label))
+                })
+            }
+            let pieces=value.split(separator:" ").map(String.init)
+            var names=[String]()
+            var i=0
+            while i<pieces.count {
+                var end=min(pieces.count,i+5)
+                var matched=false
+                while end>i {
+                    let word=pieces[i..<end].joined(separator:" ")
+                    let norm=PromptBuilder.artistKey(word)
+                    if known.contains(norm) || (norm.count>=3 && FusionNames.known.contains(norm)) {
+                        names.append(word);i=end;matched=true;break
+                    }
+                    end-=1
+                }
+                if !matched { i+=1 }
+            }
+            if names.count>=2 || (!names.isEmpty && !unique.isEmpty && !names.contains(where:{PaintTerm.terms([$0]).count>0})) {
+                for name in names { append(name) }
+                for t in unique { append(t.search) }
+            } else if unique.count>=2 {
+                for t in unique { append(value.contains(t.label) ? t.label:t.search) }
+            } else { append(value) }
+        }
+        return output
     }
 }

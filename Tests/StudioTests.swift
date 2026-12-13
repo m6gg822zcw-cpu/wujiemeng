@@ -1653,7 +1653,8 @@ final class EvolutionTests:XCTestCase {
     func testModeSizesAndDisabledD() {
         var s=Settings()
         s.evo.cross=true
-        XCTAssertEqual(Exploration.allCases.map(\.samples),[1,3,5])
+        XCTAssertEqual(Exploration.allCases.map(\.samples),[3,4,5])
+        XCTAssertEqual(Exploration.allCases.map(\.pageDepth),[2,3,5])
         XCTAssertEqual(Exploration.allCases.map(\.count),[3,6,10])
         s.evo.mode = .maximum
         XCTAssertEqual(s.candidateCount,10)
@@ -2515,3 +2516,201 @@ extension PublicResearchTests {
     }
 }
 #endif
+
+private actor PagedDanTransport:DanTransport {
+    let pages:[Data]
+    let pixels:Data
+    var queries=[String]()
+    var numbers=[Int]()
+    init(pages:[Data],pixels:Data) { self.pages=pages;self.pixels=pixels }
+    func get(_ url:URL,image:Bool) async throws -> Data {
+        if image {
+            guard DanAPI.validCDN(url) else { throw StudioError("unexpected address") }
+            return pixels
+        }
+        let fields=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
+        let page=Int(fields.first { $0.name=="page" }?.value ?? "1") ?? 1
+        queries.append(fields.first { $0.name=="tags" }?.value ?? "")
+        numbers.append(page)
+        return pages.indices.contains(page-1) ? pages[page-1]:Data("[]".utf8)
+    }
+}
+
+extension DanbooruQualityTests {
+    fileprivate func laterPages() throws -> PagedDanTransport {
+        let first=(1...40).map { row($0,["is_deleted":true]) }
+        let second=(41...80).map { row($0,["rating":"s"]) }
+        let third=[row(81),row(82)]
+        let payload=try [first,second,third].map { try JSONSerialization.data(withJSONObject:$0) }
+        return PagedDanTransport(pages:payload,pixels:try XCTUnwrap(qualityFixture().pngData()))
+    }
+    func testThirdPageAndShortLastPage() async throws {
+        let source=try laterPages()
+        let api=DanAPI(transport:source)
+        let result=try await api.search("artist:sample_artist",kind:.posts,options:DanPreferences(),limit:4,
+                                       exactArtist:true,pages:5)
+        XCTAssertEqual(result.pagesRead,[1,2,3])
+        XCTAssertEqual(result.samples.map(\.id),[81])
+        XCTAssertEqual(result.samples.map(\.page),[3])
+        XCTAssertEqual(result.scanned,82)
+        XCTAssertNil(result.nextPage)
+        let numbers=await source.numbers
+        XCTAssertEqual(numbers,[1,2,3])
+        let queries=await source.queries
+        XCTAssertTrue(queries.allSatisfy { $0.hasPrefix("sample_artist rating:g ") })
+        let order=DiscoveryOrder.interleave([[1,2,3],[41,42,43],[81,82,83]])
+        XCTAssertEqual(Array(order.prefix(4)),[1,41,81,2])
+        XCTAssertEqual(Array(DiscoveryOrder.spread(Array(1...40)).prefix(3)),[1,21,40])
+    }
+    func testRepeatedPageCannotLoop() async throws {
+        let body=try JSONSerialization.data(withJSONObject:(1...40).map { row($0,["is_deleted":true]) })
+        let transport=PagedDanTransport(pages:[body,body,body],pixels:Data())
+        let api=DanAPI(transport:transport)
+        let batch=try await api.search("watercolor",kind:.posts,options:DanPreferences(),pages:5)
+        XCTAssertTrue(batch.samples.isEmpty)
+        XCTAssertEqual(batch.pagesRead,[1])
+        XCTAssertNil(batch.nextPage)
+        let numbers=await transport.numbers
+        XCTAssertEqual(numbers,[1,2])
+    }
+
+    @MainActor func testMultiArtistPostsNeverRequireCollaboration() async throws {
+        let store=StudioStore()
+        let old=store.settings
+        defer { store.settings=old }
+        store.settings=Settings()
+        let transport=try laterPages()
+        let engine=AgentEngine(store:store,browser:BrowserEngine(),dan:DanAPI(transport:transport))
+        let args:[String:Any]=["subjects":["sample_artist","myung yi","nixeu"],"kind":"posts","exact_artist":true]
+        let result=try await engine.execute("search_danbooru",args:args,settings:store.settings)
+        let queries=await transport.queries
+        let tags=queries.compactMap { $0.split(separator:" ").first.map(String.init) }
+        XCTAssertEqual(Set(tags),Set(["sample_artist","myung_yi","nixeu"]))
+        XCTAssertEqual(result.danSamples.map(\.id),[81])
+        XCTAssertEqual((result.payload["independent_results"] as? [[String:Any]])?.count,3)
+    }
+}
+
+@MainActor private final class PagedResearchLoader:ResearchLoading {
+    var requests=[String]()
+    func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
+        try await results(query,engine:engine,page:1)
+    }
+    func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit] {
+        requests.append(query)
+        return [ResearchHit(title:"source",url:URL(string:"https://example.org/page\(page)")!,snippet:"",engine:engine.rawValue)]
+    }
+    func read(_ url:URL) async throws -> ResearchPage {
+        ResearchPage(url:url,text:"artist:ink_demo")
+    }
+}
+
+extension PublicResearchTests {
+    func testSeparateSubjectsRetainFullArtistNamesAndPhrases() {
+        XCTAssertEqual(SearchSubjects.split("1.25::artist:myung yi::, artist:nixeu，artist:ciloranko"),["myung yi","nixeu","ciloranko"])
+        XCTAssertEqual(SearchSubjects.split("artist:custom_a artist:custom_b artist:custom_c"),["custom_a","custom_b","custom_c"])
+        XCTAssertEqual(SearchSubjects.split("nixeu myung yi ciloranko"),["nixeu","myung yi","ciloranko"])
+        XCTAssertEqual(SearchSubjects.split("薄塗り、厚涂；水彩 + 逆光"),["薄塗り","厚涂","水彩","逆光"])
+        XCTAssertEqual(Set(SearchSubjects.split("厚涂 水彩 逆光")),Set(["厚涂","水彩","逆光"]))
+        XCTAssertEqual(SearchSubjects.split("thin lineart, soft lighting, thin_lineart"),["thin lineart","soft lighting"])
+        XCTAssertEqual(SearchSubjects.split("1.25::artist:author_93::"),["author_93"])
+    }
+    @MainActor func testIndependentWebQueriesAndPagination() async throws {
+        let store=StudioStore()
+        let old=store.settings
+        defer { store.settings=old }
+        store.settings=Settings()
+        let loader=PagedResearchLoader()
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),researchLoader:loader)
+        let response=try await agent.execute("search_web",args:["query":"artist:nixeu, artist:myung yi, artist:ciloranko"],settings:store.settings)
+        XCTAssertEqual(loader.requests,["nixeu","myung yi","ciloranko"])
+        XCTAssertEqual((response.payload["independent_results"] as? [[String:Any]])?.count,3)
+        _=try await agent.execute("search_web",args:["subjects":["厚涂","水彩","逆光"]],settings:store.settings)
+        XCTAssertEqual(Array(loader.requests.suffix(3)),["厚涂","水彩","逆光"])
+        let next=try await agent.execute("search_web",args:["subjects":["厚涂"],"page":2],settings:store.settings)
+        let found=try XCTUnwrap(next.payload["results"] as? [[String:String]])
+        XCTAssertEqual(found.first?["url"],"https://example.org/page2")
+        XCTAssertTrue(ResearchProvider.bing.url("ink",page:2)?.absoluteString.contains("first=11")==true)
+        XCTAssertTrue(ResearchProvider.duck.url("ink",page:2)?.absoluteString.contains("s=30")==true)
+    }
+    @MainActor func testQuickAtlasDiscoversCardBeyondFirstWindow() async throws {
+        let browser=BrowserEngine()
+        let view=browser.webView
+        view.frame=CGRect(x:0,y:0,width:390,height:700)
+        let cards=(1...70).map { n in
+            "<article class='card' style='height:180px'><div class='card-title'>watercolor \(n)</div><div class='card-tags'>artist:ink_\(n)</div></article>"
+        }.joined()
+        let page="""
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <input type="search" id="search"><select id="codexSelect"><option>v5</option></select>
+        <span id="codexBtnText">v5</span>
+        <div style="height:560px;overflow-y:scroll">\(cards)</div>
+        """
+        view.loadHTMLString(page,baseURL:URL(string:Settings.atlas))
+        try await waitForFixture(browser,at:Settings.atlas)
+        let source=try XCTUnwrap(Settings().artistSources.first { $0.id=="quicktag" })
+        let scan=try await browser.scanAtlas(source,topics:PaintTerm.terms(["水彩"]),model:Settings.full5,views:3,images:false)
+        XCTAssertGreaterThanOrEqual(scan.screens,2)
+        XCTAssertTrue(scan.leads.contains { $0.tag=="artist:ink_70" })
+        XCTAssertTrue(scan.leads.contains { $0.tag=="artist:ink_1" })
+        XCTAssertEqual(Set(scan.leads.map(\.key)).count,scan.leads.count)
+    }
+}
+
+extension DanbooruQualityTests {
+    @MainActor func testThirdPageImageAndNumberReachNextModelRequest() async throws {
+        let store=StudioStore()
+        let old=store.settings,goal=store.goal,choice=store.currentRecipeID
+        defer { store.settings=old;store.goal=goal;store.currentRecipeID=choice;MockProtocol.handler=nil }
+        var settings=Settings()
+        settings.model="test-page-three"
+        settings.maxRounds=2
+        settings.useModelCache=false
+        settings.automaticParameters=false
+        store.settings=settings
+        store.goal="watercolor"
+        let transport=try laterPages()
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),
+                              dan:DanAPI(transport:transport),readKey:{_ in "fixture"})
+        var sent=false,count=0
+        MockProtocol.handler={ request in
+            count+=1
+            let fn:String,args:[String:Any]
+            if count==1 {
+                fn="search_danbooru"
+                args=["subjects":["sample_artist"],"kind":"posts","exact_artist":true]
+            } else {
+                var data=request.httpBody
+                if data==nil,let stream=request.httpBodyStream {
+                    stream.open(); defer {stream.close()}
+                    var buffer=[UInt8](repeating:0,count:8192),result=Data()
+                    while true {
+                        let n=stream.read(&buffer,maxLength:buffer.count)
+                        if n<=0 { break }
+                        result.append(contentsOf:buffer.prefix(n))
+                    }
+                    data=result
+                }
+                let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(data)) as? [String:Any])
+                let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+                let rows=messages.flatMap { $0["content"] as? [[String:Any]] ?? [] }
+                let legend=rows.compactMap { $0["text"] as? String }.joined(separator:" ")
+                let urls=rows.compactMap { ($0["image_url"] as? [String:String])?["url"] }
+                sent=legend.contains("#81") && legend.contains("第 3 页") && urls.contains { $0.hasPrefix("data:image/") }
+                fn="save_artist"
+                args=["source":"danbooru","post_id":81,"tag":"artist:sample_artist","defect_free":true,"note":"线条清晰","quality_score":95]
+            }
+            let text=String(decoding:try JSONSerialization.data(withJSONObject:args),as:UTF8.self)
+            let call:[String:Any]=["id":UUID().uuidString,"type":"function","function":["name":fn,"arguments":text]]
+            let message:[String:Any]=["role":"assistant","tool_calls":[call]]
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":message]]]))
+        }
+        agent.start()
+        defer { agent.stop() }
+        for _ in 0..<200 where agent.running { try await Task.sleep(nanoseconds:50_000_000) }
+        XCTAssertEqual(count,2,store.notice)
+        XCTAssertTrue(sent,"Later-page image missing from visual input")
+    }
+}
