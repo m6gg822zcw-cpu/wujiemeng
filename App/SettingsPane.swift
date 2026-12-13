@@ -46,6 +46,12 @@ struct SettingsPane: View {
                 } header: { Text("主模型 · 检索与组装") }
 
                 Section("检索与学习") {
+                    NavigationLink { DanSearchView(store:store) } label: {
+                        Label("D 站画师与 TAG",systemImage:"photo.stack")
+                    }
+                    NavigationLink { Form { DanControls(store:store) }.navigationTitle("画质与来源") } label: {
+                        Label("画质与来源",systemImage:"checkmark.shield")
+                    }
                     NavigationLink { NAICatalogView(store:store) } label: {
                         Label("NAI 本地资料库",systemImage:"books.vertical")
                     }

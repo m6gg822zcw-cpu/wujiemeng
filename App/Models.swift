@@ -27,6 +27,7 @@ struct Settings: Codable, Equatable {
     var useModelCache: Bool?
     var parallelAnalysis: Bool?
     var visualAPI: ReviewProfile?
+    var danbooru: DanPreferences?
     var visualChoice: VisualChoice?
     var automaticParameters: Bool?
     var naiModel = Settings.full5
@@ -129,6 +130,9 @@ struct TestImage: Codable, Identifiable {
     var review = ""
     var serverReview: String? = nil
     var visualLesson: VisualLesson?
+    var qualityHold: String?
+    var qualityChecked: Bool?
+    var usableForAnalysis: Bool { qualityChecked == true && qualityHold == nil }
     var visualStatus: String?
     var comparison: InferenceClient.Comparison?
     var origin: LearningOrigin?

@@ -184,6 +184,8 @@ struct Workbench: View {
     @State private var sceneDescription = ""
     @State private var showDistiller = false
     @State private var showPrivateInference = false
+    @State private var showDan=false
+    @State private var photoProblem:String?
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -228,7 +230,11 @@ struct Workbench: View {
                 .photosPicker(isPresented: $picking, selection: $selection, matching: .images)
                 if store.reference != nil {
                     HStack {
-                        Label("参考图已就绪", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.violet)
+                        if let problem=photoProblem {
+                            Label(problem,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                        } else {
+                            Label("参考图已就绪", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.violet)
+                        }
                         Spacer()
                         Button("移除") { store.replaceReference(nil); selection = nil }.disabled(store.busy)
                     }.font(.caption)
@@ -255,6 +261,16 @@ struct Workbench: View {
                     Button { store.tab=4 } label: { Label("持续学习 · 未开启",systemImage:"brain") }
                         .foregroundStyle(.secondary).font(.subheadline)
                 }
+                Button { showDan=true } label: {
+                    HStack {
+                        Image(systemName:"photo.stack")
+                        Text("D 站画师与 TAG").fontWeight(.semibold)
+                        Spacer()
+                        Text(store.settings.dOptions.strict ? "严格筛选" : "标准筛选").font(.caption)
+                        Image(systemName:"chevron.right").font(.caption)
+                    }.padding(14).background(Theme.panel,in:RoundedRectangle(cornerRadius:16))
+                }.foregroundStyle(Theme.cyan).disabled(store.busy)
+                .sheet(isPresented:$showDan) { DanSheet(store:store) }
                 Button { showDistiller = true } label: {
                     Label("画风蒸馏器 · " + store.settings.naiLabel, systemImage: "paintpalette")
                 }.buttonStyle(.bordered).disabled(store.busy)
@@ -304,6 +320,12 @@ struct Workbench: View {
                 }
             }.padding(20).frame(maxWidth: 820)
                 .frame(maxWidth: .infinity)
+        }
+        .task(id:store.referenceRevision) {
+            photoProblem=nil
+            guard let current=store.reference else { return }
+            let checked=await Task.detached(priority:.utility) { QualityCheck.scan(current) }.value
+            if !Task.isCancelled { photoProblem=checked.problem }
         }
         .task(id: selection) {
             guard let item = selection else { return }

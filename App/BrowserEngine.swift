@@ -85,6 +85,11 @@ import Combine
             error = "仅支持 HTTPS 网页"
             return
         }
+        if DanAPI.isDan(navigationAction.request.url) {
+            decisionHandler(.cancel)
+            error="请从工作台的 D 站入口检索，样图需要先做质量检查"
+            return
+        }
         decisionHandler(.allow)
     }
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -96,6 +101,7 @@ import Combine
     func navigate(_ value: String) async throws {
         guard let u = URL(string: value), u.scheme == "https", u.host != nil,
               u.user == nil, u.password == nil else { throw StudioError("法典网址须为 HTTPS") }
+        guard !DanAPI.isDan(u) else { throw StudioError("D 站请使用带质检的专用检索") }
         attach()
         generation &+= 1
         let epoch = generation

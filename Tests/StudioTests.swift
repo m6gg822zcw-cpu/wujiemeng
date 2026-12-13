@@ -650,9 +650,7 @@ extension PanelAndSelectionTests {
         store.state.images = [priorImage]
         store.goal = "PREVIOUS-IMAGE-GOAL"
         UserDefaults.standard.set(store.goal,forKey:"studio.lastAnalysisGoal")
-        let newRef = UIGraphicsImageRenderer(size:CGSize(width:8,height:8)).image { ctx in
-            UIColor.cyan.setFill(); ctx.fill(CGRect(x:0,y:0,width:8,height:8))
-        }
+        let newRef = qualityFixture()
         store.replaceReference(newRef)
         XCTAssertNil(store.currentRecipeID)
         XCTAssertEqual(store.goal,"")
@@ -1322,6 +1320,7 @@ final class VisualCatalogTests:XCTestCase {
         var test=TestImage(file:"sample",recipe:recipe,prompt:"",negative:"",seed:14,settings:s)
         test.styleTags=["soft_light","fine_line"]
         test.visualLesson=lesson
+        test.qualityChecked=true
         let decoded=try JSONDecoder().decode(TestImage.self,from:JSONEncoder().encode(test))
         func selected(_ baseline:Recipe?, _ tags:[String], _ skip:Bool=false) -> Int {
             VisualLesson.relevant([decoded],settings:s,baseline:baseline,artists:[artist],styles:tags,skip:skip).count
@@ -1358,11 +1357,11 @@ final class VisualCatalogTests:XCTestCase {
         XCTAssertTrue(s.reviewTextOnly)
         XCTAssertThrowsError(try s.visualChoice?.resolve(s,read:{ $0=="model" ? "primary" : "" }))
         store.settings=s
-        store.replaceReference(UIGraphicsImageRenderer(size:CGSize(width:20,height:30)).image { _ in })
+        store.replaceReference(qualityFixture())
         let artist=try store.addArtist(tag:"review-test",source:"https://example.org",evidence:"review-test",note:"")
         let recipe=Recipe(name:"review",artists:[ArtistWeight(id:artist.id,weight:1.0)],scene:"sky",style:"watercolor",negative:"",analysis:"")
         try store.addRecipe(recipe)
-        let archive=try Data(contentsOf:XCTUnwrap(Bundle(for:Self.self).url(forResource:"deflated",withExtension:"zip")))
+        let archive=try XCTUnwrap(qualityFixture().pngData())
         let lesson=VisualLesson(strengths:"通透",weaknesses:"偏暗",next:"减轻阴影",issue:"heavy_light")
         let conf=URLSessionConfiguration.ephemeral
         conf.protocolClasses=[MockProtocol.self]
@@ -1387,7 +1386,7 @@ final class VisualCatalogTests:XCTestCase {
                 let parts=try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
                 XCTAssertEqual(parts.filter { $0["type"] as? String=="image_url" }.count,2)
                 XCTAssertNil(body["tools"])
-                return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":lesson.summary]]]]))
+                return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":lesson.summary.dropLast().description+",\"quality\":\"pass\"}"]]]]))
             }
             XCTAssertEqual(host,"primary.example")
             XCTAssertEqual(request.value(forHTTPHeaderField:"Authorization"),"Bearer main")
@@ -1423,4 +1422,183 @@ final class VisualCatalogTests:XCTestCase {
         XCTAssertTrue(preserved.visualStatus?.contains("测图已保存")==true)
         try store.deleteImage(preserved.id)
     }
+}
+
+private func qualityFixture(flat:Bool=false) -> UIImage {
+    let format=UIGraphicsImageRendererFormat()
+    format.scale=1
+    return UIGraphicsImageRenderer(size:CGSize(width:720,height:540),format:format).image { ctx in
+        UIColor.white.setFill()
+        ctx.fill(CGRect(x:0,y:0,width:720,height:540))
+        if !flat {
+            UIColor.black.setFill()
+            for i in 0..<18 {
+                ctx.fill(CGRect(x:40*i,y:i*4,width:16,height:370))
+            }
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x:40,y:430,width:620,height:56))
+        }
+    }
+}
+
+private struct DanFixtureTransport:DanTransport {
+    let payload:Data
+    let pixels:Data
+    func get(_ url:URL,image:Bool) async throws -> Data {
+        if image {
+            guard DanAPI.validCDN(url) else { throw StudioError("invalid CDN") }
+            return pixels
+        }
+        guard DanAPI.validEndpoint(url) else { throw StudioError("invalid API") }
+        return payload
+    }
+}
+
+final class DanbooruQualityTests:XCTestCase {
+    private func row(_ id:Int,_ attrs:[String:Any]=[:]) -> [String:Any] {
+        var base:[String:Any]=["id":id,"image_width":1300,"image_height":1600,"score":56,"fav_count":80,
+            "rating":"g","file_ext":"png","tag_string_artist":"sample_artist","tag_string_general":"lineart cloud sky",
+            "tag_string_character":"someone","tag_string_meta":"highres","is_deleted":false,"is_flagged":false,
+            "is_pending":false,"is_banned":false,"md5":"item\(id)",
+            "large_file_url":"https://cdn.donmai.us/sample/ab/ef/sample-1234\(id).jpg"]
+        for (k,v) in attrs { base[k]=v }
+        return base
+    }
+    private func source(_ rows:[[String:Any]],flat:Bool=false) throws -> DanAPI {
+        let response=try JSONSerialization.data(withJSONObject:rows)
+        let pixels=try XCTUnwrap(qualityFixture(flat:flat).pngData())
+        return DanAPI(transport:DanFixtureTransport(payload:response,pixels:pixels))
+    }
+    func testFixedDestinationAndQuery() throws {
+        let url=try DanAPI.endpoint("artist:A B",kind:.posts,options:DanPreferences())
+        XCTAssertTrue(DanAPI.validEndpoint(url))
+        let items=try XCTUnwrap(URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems)
+        let tags=try XCTUnwrap(items.first(where:{$0.name=="tags"})?.value)
+        XCTAssertTrue(tags.contains("a_b rating:g status:active"))
+        XCTAssertFalse(url.absoluteString.contains("api_key"))
+        for term in ["x rating:e","~x","-x","*","x&login=user","https://example.org","a\nb","x,y"] {
+            XCTAssertThrowsError(try DanAPI.word(term),term)
+        }
+        for raw in ["http://cdn.donmai.us/ab/cd/4.jpg","https://cdn.donmai.us.other.org/original/ab/cd/4.jpg",
+                    "https://cdn.donmai.us/original/ab/cd/4.jpg?key=2","https://cdn.donmai.us:5001/ab/cd/4.jpg"] {
+            XCTAssertFalse(DanAPI.validCDN(try XCTUnwrap(URL(string:raw))))
+        }
+        XCTAssertTrue(DanAPI.validCDN(try XCTUnwrap(URL(string:"https://cdn.donmai.us/720x720/ab/cd/1234.webp"))))
+    }
+    func testCredentialFreeCategoryFiltering() async throws {
+        let rows:[[String:Any]]=[["name":"example_artist","category":1,"is_deprecated":false,"post_count":12],
+                                 ["name":"example_sky","category":0,"is_deprecated":false,"post_count":25],
+                                 ["name":"example_old","category":1,"is_deprecated":true,"post_count":120]]
+        let api=try source(rows)
+        let found=try await api.search("example",kind:.artist,options:DanPreferences())
+        XCTAssertEqual(found.tags.map(\.name),["example_artist"])
+        XCTAssertTrue(found.samples.isEmpty)
+    }
+    func testFailClosedAndPerceptualDedup() async throws {
+        let bad:[[String:Any]]=[["rating":"s"],["is_deleted":true],["is_pending":true],["is_banned":true],
+                                 ["is_flagged":true],["image_width":320],["score":0],["file_ext":"mp4"],
+                                 ["tag_string_meta":"jpeg_artifacts"],["tag_string_general":"sky ai_generated"],
+                                 ["tag_string_artist":"one two"],["tag_string_artist":"artist_request"],
+                                 ["large_file_url":"https://wrong.example.org/a.jpg"]]
+        let samples=bad.enumerated().map { row($0.offset+1,$0.element) }+[row(80),row(81)]
+        let api=try source(samples)
+        let found=try await api.search("lineart",kind:.posts,options:DanPreferences())
+        XCTAssertEqual(found.samples.map(\.id),[80])
+        XCTAssertEqual(found.rejected,bad.count+1)
+        let item=try XCTUnwrap(found.samples.first)
+        XCTAssertTrue(item.post.general.contains("cloud"))
+        let blank=try source([row(3)],flat:true)
+        let blocked=try await blank.search("lineart",kind:.posts,options:DanPreferences())
+        XCTAssertTrue(blocked.samples.isEmpty)
+        XCTAssertFalse(QualityCheck.scan(qualityFixture(flat:true)).passed)
+        XCTAssertNil(QualityCheck.sample(Data("not an image".utf8),strict:false))
+    }
+    func testQualityVerdictNeedsAllIDsAndNoDefect() throws {
+        let a=#"{"post_id":1,"clarity":88,"structure":92,"finish":90,"severe_defect":false}"#
+        let b=#"{"post_id":2,"clarity":99,"structure":99,"finish":99,"severe_defect":true}"#
+        let c=#"{"post_id":3,"clarity":49,"structure":98,"finish":94,"severe_defect":false}"#
+        let response="[ \(a),\(b),\(c) ]"
+        XCTAssertEqual(try DanVerdict.evaluate(response,ids:[1,2,3],minimum:75),[1:88])
+        XCTAssertThrowsError(try DanVerdict.evaluate(response,ids:[1,2,4],minimum:75))
+        XCTAssertThrowsError(try DanVerdict.evaluate("[\(a),\(a)]",ids:[1,2],minimum:75))
+        XCTAssertThrowsError(try DanVerdict.evaluate("[]",ids:[1],minimum:75))
+        let lesson=VisualLesson(strengths:"颜色",weaknesses:"明暗",next:"减淡阴影",issue:"heavy_light")
+        XCTAssertThrowsError(try VisualLesson.screened(lesson.summary))
+        for verdict in ["reject","unsure"] {
+            let rejected=String(lesson.summary.dropLast())+",\"quality\":\"\(verdict)\"}"
+            XCTAssertThrowsError(try VisualLesson.screened(rejected))
+        }
+    }
+    @MainActor func testArtistOnlyFromReviewedPostAndNextRound() async throws {
+        let store=StudioStore()
+        let old=store.settings
+        defer { store.settings=old }
+        store.settings=Settings()
+        let engine=AgentEngine(store:store,browser:BrowserEngine(),dan:try source([row(100)]))
+        let found=try await engine.execute("search_danbooru",args:["kind":"posts","query":"lineart"],settings:store.settings)
+        XCTAssertEqual(found.danSamples.count,1)
+        let good:[String:Any]=["source":"danbooru","post_id":100,"tag":"artist:sample_artist",
+                               "defect_free":true,"note":"线条完整、构图清晰","quality_score":90]
+        do { _=try await engine.execute("save_artist",args:good,settings:store.settings);XCTFail("No opportunity to view image") } catch {}
+        engine.rounds=1
+        for override:[String:Any] in [["post_id":99],["tag":"artist:other"],["quality_score":40],["defect_free":false]] {
+            do {
+                _=try await engine.execute("save_artist",args:good.merging(override){ _,new in new },settings:store.settings)
+                XCTFail("Invalid quality proof")
+            } catch {}
+        }
+        XCTAssertTrue(store.state.artists.isEmpty)
+        let saved=try await engine.execute("save_artist",args:good,settings:store.settings)
+        XCTAssertEqual(saved.payload["source"] as? String,"https://danbooru.donmai.us/posts/100")
+        XCTAssertEqual(saved.payload["suggestedWeight"] as? Double,1)
+        var preferences=DanPreferences()
+        preferences.enabled=false
+        store.settings.danbooru=preferences
+        do {
+            _=try await engine.execute("search_danbooru",args:["kind":"tag","query":"sky"],settings:store.settings)
+            XCTFail("disabled connector executed")
+        } catch {}
+    }
+    @MainActor func testFlatReferenceBlockedBeforeRequest() async throws {
+        let store=StudioStore()
+        let old=store.settings, oldGoal=store.goal, oldID=store.currentRecipeID
+        defer { store.settings=old; store.goal=oldGoal; store.currentRecipeID=oldID; store.replaceReference(nil); MockProtocol.handler=nil }
+        store.settings=Settings()
+        store.settings.model="fixture"
+        store.goal="watercolor"
+        store.replaceReference(qualityFixture(flat:true))
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        MockProtocol.requests=0
+        MockProtocol.handler={_ in XCTFail("invalid image uploaded");return (500,Data())}
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),readKey:{ _ in "fixture" })
+        agent.start()
+        for _ in 0..<100 where agent.running {try await Task.sleep(nanoseconds:30_000_000)}
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(MockProtocol.requests,0)
+        XCTAssertTrue(store.notice.contains("质量检查"))
+        await store.flush()
+    }
+
+    // Public read-only probe on an iOS simulator. Always separate from local contract tests.
+    // An external service being unavailable is reported explicitly and is not a fixture pass.
+    #if targetEnvironment(simulator)
+    func testDanbooruPublicReadProbe() async throws {
+        let api=DanAPI()
+        do {
+            let terms=try await api.search("scenery",kind:.tag,options:DanPreferences())
+            print("DAN_PROBE tag count \(terms.tags.count)")
+            let found=try await api.search("scenery",kind:.posts,options:DanPreferences())
+            print("DAN_PROBE posts \(found.scanned), accepted \(found.samples.count), rejected \(found.rejected), unavailable \(found.unavailable)")
+            if terms.tags.isEmpty || found.samples.isEmpty {throw XCTSkip("No eligible public samples")}
+            XCTAssertTrue(found.samples.allSatisfy { $0.post.rating=="g" && $0.quality.passed })
+        } catch let error as StudioError {
+            print("DAN_PROBE API \(error.message)")
+            throw XCTSkip("Public host or endpoint unavailable")
+        } catch let error as URLError {
+            print("DAN_PROBE URL error \(error.code.rawValue)")
+            throw XCTSkip("No external connection")
+        }
+    }
+    #endif
 }

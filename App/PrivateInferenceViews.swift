@@ -229,6 +229,9 @@ struct InferenceResultView: View {
         task = Task {
             defer { task = nil }
             do {
+                try await QualityCheck.validate([image])
+                try Task.checkCancellation()
+                guard revision==store.referenceRevision else { return }
                 let result = try await InferenceClient.predict(image,model:model,connection:cfg,top:top,threshold:threshold)
                 try Task.checkCancellation()
                 guard revision == store.referenceRevision, cfg == store.settings.inference, model == store.settings.naiModel else { return }

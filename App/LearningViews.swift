@@ -303,13 +303,13 @@ struct GalleryLearning: View {
     private var candidates:[TestImage] {
         guard let source=test.origin, !source.optedOut else { return [] }
         return store.state.images.filter { sample in
-            sample.id != test.id && sample.origin?.task == source.task && sample.origin?.group==source.group &&
+            sample.qualityHold == nil && sample.id != test.id && sample.origin?.task == source.task && sample.origin?.group==source.group &&
             sample.settings.naiModel==test.settings.naiModel && sample.snapshot != nil && sample.origin?.optedOut==false
         }.sorted { abs($0.createdAt.timeIntervalSince(test.createdAt)) < abs($1.createdAt.timeIntervalSince(test.createdAt)) }
     }
     var body:some View {
         VStack(alignment:.leading,spacing:10) {
-            if let source=test.origin, test.snapshot != nil {
+            if test.qualityHold == nil, let source=test.origin, test.snapshot != nil {
                 if source.optedOut { Text("此任务已选择不用记忆。") }
                 else if learning.enabled && test.settings.naiModel==store.settings.naiModel {
                     Text("实测评价").font(.headline)
