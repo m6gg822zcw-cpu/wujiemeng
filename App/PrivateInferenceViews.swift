@@ -159,6 +159,7 @@ struct InferenceSettingsView: View {
 }
 
 struct InferenceResultView: View {
+    @ObservedObject var agent: AgentEngine
     @ObservedObject var store: StudioStore
     @State private var task: Task<Void,Never>?
     @State private var top = 10
@@ -186,13 +187,18 @@ struct InferenceResultView: View {
                     Section("本机学习") { LearningStrip(store:store,learning:store.learning) }
                 }
                 if let r = report {
+                    Section("多源画师检索") {
+                        Button("按画风检索并组装画师串") { dismiss(); agent.start() }
+                            .disabled(store.busy || task != nil || store.reference == nil)
+                        Text("使用本次反推标签查找更多候选，结合当前目标重新组装。检索范围可在画风进化中调整。").font(.footnote)
+                    }
                     if let list=r.artist_candidates { Text("服务器候选 \(list.count) 位 · 可在工坊交叉核验").font(.caption) }
                     if let plan = r.pipeline {
                         Section(plan.mode == "tipo" ? "TIPO-500M · NAI 提示词" : "主模型精修前 · 候选串") {
                             Text(plan.prompt).font(.callout).textSelection(.enabled)
                             Text(plan.note).font(.footnote).foregroundStyle(.secondary)
                             Button("复制完整提示词") { UIPasteboard.general.string = plan.prompt; status = "已复制完整提示词" }
-                            Button("另存为可编辑配方") {
+                            Button("仅保存服务器草案（不查法典）") {
                                 do {
                                     let artists = try store.pipelineArtists(r)
                                     var draft = Recipe(name:"服务器反推", artists:artists, scene:plan.scene, style:"", negative:"", analysis:plan.note)

@@ -1,0 +1,223 @@
+import Foundation
+
+// Only these fixed terms can leave the app during automatic searches.
+struct PaintTerm {
+    let label,word:String
+    let aliases:[String]
+    init(_ label:String,_ word:String,_ aliases:[String]=[]) {
+        self.label=label; self.word=word; self.aliases=aliases
+    }
+    var search:String { word.replacingOccurrences(of:"_",with:" ").replacingOccurrences(of:" (medium)",with:"") }
+    static let all:[PaintTerm]=[
+        .init("厚涂","painting_(medium)",["厚塗","厚塗り","painterly"]),
+        .init("赛璐璐","cel_shading",["赛璐","セル塗り","cel shaded"]),
+        .init("半写实","semi-realistic",["半厚涂","semi realistic"]),
+        .init("水彩","watercolor_(medium)",["水彩画"]),
+        .init("油画","oil_painting_(medium)"),.init("水墨","ink_(medium)",["水墨画"]),
+        .init("线稿","lineart",["线条","line art"]),.init("细线","thin_lineart",["细腻线","细描"]),
+        .init("粗线","thick_lineart"),.init("平涂","flat_color",["平塗"]),
+        .init("写实","realistic",["写实风"]),.init("柔光","soft_lighting",["柔和光"]),
+        .init("光影","dramatic_lighting",["戏剧光"]),.init("逆光","backlighting",["backlit"]),.init("高对比","high_contrast"),
+        .init("低饱和","muted_color",["低彩度","desaturated"]),.init("鲜艳","vibrant_colors",["高饱和"]),
+        .init("粉彩","pastel_colors",["马卡龙"]),.init("黑白","monochrome"),
+        .init("素描","sketch",["草稿"]),.init("像素","pixel_art"),
+        .init("漫画","comic",["manga"]),.init("复古","retro_artstyle"),
+        .init("Q版","chibi"),.init("光晕","bloom")
+    ]
+    func matches(_ raw:String)->Bool {
+        let clean=raw.lowercased().replacingOccurrences(of:"_",with:" ")
+        return ([label,search]+aliases).contains { v in
+            let term=v.lowercased()
+            if term.unicodeScalars.contains(where:{ !$0.isASCII }) { return clean.contains(term) }
+            return clean.range(of:"(?<![a-z-])"+NSRegularExpression.escapedPattern(for:term)+"(?![a-z])",options:.regularExpression) != nil
+        }
+    }
+    static func terms(_ fields:[String])->[Self] {
+        var items=[Self]()
+        for raw in fields {
+            let name=LearningRules.label(raw)
+            for term in all where !items.contains(where:{$0.word==term.word}) {
+                if term.label=="写实" && (raw.contains("半写实") || name=="半写实") { continue }
+                if term.matches(raw) || term.label==name { items.append(term) }
+                if items.count==4 { return items }
+            }
+        }
+        return items
+    }
+    static func plan(_ raw:String)->[Self] {
+        guard let labels=try? JSONDecoder().decode([String].self,from:Data(raw.utf8)) else { return [] }
+        return terms(labels.filter { x in all.contains(where:{$0.label==x}) })
+    }
+}
+
+struct ArtistLead {
+    enum Channel:String,CaseIterable {
+        case atlas="法典",community="社区",local="本机",dan="D 站近期作品",trace="同图线索",server="识图候选"
+    }
+    let tag,source,focus,evidence:String
+    let channel:Channel
+    var key:String { PromptBuilder.artistKey(tag) }
+    init?(_ raw:String,channel:Channel,source:String,focus:String,evidence:String) {
+        guard let name=try? DanAPI.word(raw), !DanPost.noAuthor.contains(name),
+              let valid=try? PromptBuilder.validTag("artist:"+name), !source.isEmpty else { return nil }
+        self.tag=valid; self.channel=channel; self.source=source
+        self.focus=String(focus.prefix(60)); self.evidence=String(evidence.prefix(180))
+    }
+    static func positive(_ raw:String)->[String] {
+        var names=[String]()
+        let pattern=#"(?i)(?:^|[,\n，])\s*(?:([+-]?\d*\.?\d+)\s*::\s*)?artist:\s*([^:,，\n]+)(?=\s*(?:::|,|，|\n|$))"#
+        guard let regex=try? NSRegularExpression(pattern:pattern) else { return [] }
+        let data=raw as NSString
+        for m in regex.matches(in:raw,range:NSRange(location:0,length:data.length)) {
+            if m.range(at:1).location != NSNotFound, (Double(data.substring(with:m.range(at:1))) ?? 0)<=0 { continue }
+            guard let word=try? DanAPI.word(data.substring(with:m.range(at:2))), !DanPost.noAuthor.contains(word) else { continue }
+            names.append("artist:"+word)
+        }
+        return names
+    }
+}
+
+struct ArtistPool {
+    typealias Channel=ArtistLead.Channel
+    var lanes=[Channel:[ArtistLead]]()
+    var serverNames:Set<String> { Set((lanes[.server] ?? []).map(\.key)) }
+    mutating func add(_ lead:ArtistLead?) {
+        guard let v=lead,lanes[v.channel]?.contains(where:{$0.key==v.key}) != true else { return }
+        lanes[v.channel,default:[]].append(v)
+    }
+    func shortlist(_ count:Int,allowDan:Bool)->[ArtistLead] {
+        let known=serverNames
+        let channels:[Channel]=allowDan ? [.atlas,.dan,.community,.local]:[.atlas,.community,.local]
+        var external=[ArtistLead](),seen=Set<String>(),out=[ArtistLead]()
+        if allowDan,let matched=lanes[.trace]?.first { out.append(matched); seen.insert(matched.key) }
+        let lists=channels.map { c in (lanes[c] ?? []).filter { !known.contains($0.key) } }
+        for i in 0..<(lists.map(\.count).max() ?? 0) {
+            for lane in lists where lane.indices.contains(i) {
+                if seen.insert(lane[i].key).inserted { external.append(lane[i]) }
+            }
+        }
+        var candidates=(lanes[.server] ?? []).filter { seen.insert($0.key).inserted }
+        while out.count<count && (!external.isEmpty || !candidates.isEmpty) {
+            if !external.isEmpty { out.append(external.removeFirst()) }
+            if !candidates.isEmpty { out.append(candidates.removeFirst()) }
+            if !external.isEmpty { out.append(external.removeFirst()) }
+        }
+        return Array(out.prefix(count))
+    }
+    static func preferredBook(_ books:[String],model:String)->String? {
+        let version=model==Settings.full5 ? "5" : model.contains("-4-5-") ? "4.5" : model.contains("-4-") ? "4" : ""
+        guard !version.isEmpty else { return nil }
+        let compatible=books.filter { raw in
+            let label=raw.lowercased()
+            let pattern="(?<![0-9.])"+NSRegularExpression.escapedPattern(for:version)+"(?![0-9.])"
+            return label.range(of:pattern,options:.regularExpression) != nil &&
+                !label.contains(model.contains("curated") ? "full":"curated")
+        }
+        return compatible.first(where:{$0.contains("画师")}) ?? compatible.first
+    }
+    static func local(_ terms:[PaintTerm],model:String)->[ArtistLead] {
+        var result=[ArtistLead]()
+        let library=try? HuaPiLibrary.bundled.get()
+        for t in terms {
+            let records=NAICatalog.shared.find(t.label,model:model,type:"artist",limit:6)
+            result += records.filter{ t.matches($0.alias) }.compactMap {
+                ArtistLead($0.tag,channel:.local,source:$0.source,focus:t.label,evidence:$0.alias+" · "+$0.basis(model))
+            }
+            if let lib=library {
+                result += lib.artists.filter { $0.tag.lowercased().hasPrefix("artist:") && t.matches($0.group+$0.note) }.prefix(5).compactMap {
+                    ArtistLead($0.tag,channel:.local,source:lib.source,focus:t.label,evidence:$0.group+" · "+$0.note)
+                }
+            }
+        }
+        return result
+    }
+
+    static func community(_ raw:String,source:ArtistSource,terms:[PaintTerm],model:String)->[ArtistLead] {
+        let v5=model==Settings.full5
+        guard (v5 && source.id=="mix-v5") || (model.hasPrefix("nai-diffusion-4-5-") && source.id=="mix-v45") else { return [] }
+        let fence=String(repeating:"\u{60}",count:3)
+        var out=[ArtistLead]()
+        for group in raw.components(separatedBy:"\n## ").dropFirst() {
+            let title=String(group.prefix(while:{$0 != "\n"}))
+            if !v5 && !title.lowercased().contains(model.contains("curated") ? "curated":"full") { continue }
+            if !v5 && title.contains("单画师") {
+                for line in group.components(separatedBy:"\n") where line.hasPrefix("|") {
+                    let cells=line.components(separatedBy:"|")
+                    guard cells.count>=4,let t=terms.first(where:{$0.matches(cells[2])}) else { continue }
+                    let raw=cells[1].replacingOccurrences(of:"\u{60}",with:"")
+                    out += ArtistLead.positive(raw).compactMap {
+                        ArtistLead($0,channel:.community,source:source.url,focus:t.label,evidence:cells[2])
+                    }
+                }
+            }
+            let pieces=v5 ? [group]:Array(group.components(separatedBy:"\n### ").dropFirst())
+            for piece in pieces {
+                let blocks=piece.components(separatedBy:fence)
+                guard blocks.count>=3,!blocks[0].lowercased().contains("negative"),!blocks[0].contains("负面") else { continue }
+                let lines=piece.components(separatedBy:"\n")
+                let info=([lines.first ?? ""]+lines.filter{$0.contains("风格倾向") || $0.contains("特点")}).joined(separator:" ")
+                guard let term=terms.first(where:{$0.matches(info)}) else { continue }
+                out += ArtistLead.positive(blocks[1]).prefix(4).compactMap {
+                    ArtistLead($0,channel:.community,source:source.url,focus:term.label,evidence:info)
+                }
+                if out.count>=32 { break }
+            }
+        }
+        return out
+    }
+    static func fetchCommunity(_ source:ArtistSource,terms:[PaintTerm],model:String) async throws -> [ArtistLead] {
+        let file=source.id=="mix-v5" ? "v5-confirmed-artist-strings.md":"artist-strings.md"
+        let url=URL(string:"https://raw.githubusercontent.com/2332239652/novelai-assistant/master/"+file)!
+        let cfg=URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForResource=8
+        let session=URLSession(configuration:cfg,delegate:DanRedirectPolicy(),delegateQueue:nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (data,response)=try await session.data(from:url)
+        guard (response as? HTTPURLResponse)?.statusCode==200,data.count<1_000_000,
+              let raw=String(data:data,encoding:.utf8) else { throw StudioError("社区配方暂不可读") }
+        return community(raw,source:source,terms:terms,model:model)
+    }
+}
+
+struct StyleTrials {
+    var last:TestImage?
+    var submitted=Set<String>()
+    var repeatIssue=0
+    var requiresReplacement:Bool { repeatIssue>=2 }
+    var needsReview:Bool {
+        guard let last else { return false }
+        return last.visualLesson==nil && last.review.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+    }
+    func signature(_ recipe:Recipe)->String {
+        recipe.artists.map { $0.id.uuidString+"="+String(format:"%.2f",$0.weight) }.sorted().joined(separator:",")
+    }
+    func validate(_ recipe:Recipe) throws {
+        guard !submitted.contains(signature(recipe)) else { throw StudioError("画师和权重已经测过，已拦截重复请求") }
+        guard let base=last?.recipe else { return }
+        guard !needsReview else { throw StudioError("上张图尚未完成复盘") }
+        let old=base.artists,new=recipe.artists
+        if old.map(\.id)==new.map(\.id) {
+            guard !requiresReplacement else { throw StudioError("连续两次出现相同偏差，需要换一位画师或暂停") }
+            try AgentEngine.verifyStep(base,artists:new)
+        } else {
+            guard old.count==new.count,Set(new.map(\.id)).count==new.count else { throw StudioError("对比时请保持画师人数") }
+            var swaps=0
+            for (a,b) in zip(old,new) {
+                if a.id != b.id && a.locked != true { swaps+=1 }
+                else if a.id != b.id { throw StudioError("不能替换已锁定画师") }
+                guard abs(a.weight-b.weight)<0.005 else { throw StudioError("替换画师时请保持原权重") }
+            }
+            guard swaps==1 else { throw StudioError("每次只能原位替换一名画师") }
+        }
+    }
+    mutating func record(_ image:TestImage)->String? {
+        submitted.insert(signature(image.recipe))
+        let previous=last?.visualLesson?.issue
+        last=image
+        guard let issue=image.visualLesson?.issue else { repeatIssue=0; return nil }
+        if issue=="none" { return "复盘未发现需要调整的画风问题，结束自动测图" }
+        if issue=="content" { return "主要偏差在主体或构图，暂停画师调权" }
+        repeatIssue=previous==issue ? repeatIssue+1 : 1
+        return repeatIssue>=3 ? "相同画风问题连续出现三次，保留样图并暂停自动测图":nil
+    }
+}

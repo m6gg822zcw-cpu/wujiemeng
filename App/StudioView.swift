@@ -254,7 +254,7 @@ struct Workbench: View {
                 if store.reference != nil {
                     Button { showPrivateInference = true } label: { Label("服务器反推",systemImage:"server.rack") }
                         .buttonStyle(.bordered).disabled(store.busy || loadingPhoto)
-                        .sheet(isPresented:$showPrivateInference) { InferenceResultView(store:store) }
+                        .sheet(isPresented:$showPrivateInference) { InferenceResultView(agent:agent,store:store) }
                 }
                 if store.settings.inference?.preferences.enabled == true {
                     LearningStrip(store:store,learning:store.learning)
@@ -290,6 +290,13 @@ struct Workbench: View {
                     Label("画风蒸馏器 · " + store.settings.naiLabel, systemImage: "paintpalette")
                 }.buttonStyle(.bordered).disabled(store.busy)
                 .sheet(isPresented: $showDistiller) { HuaPiBrowser(store: store, agent: agent) }
+                if store.reference != nil && store.settings.inference != nil {
+                    if agent.discoveryRevision == store.referenceRevision && !agent.discoverySummary.isEmpty {
+                        Label(agent.discoverySummary,systemImage:"list.bullet.magnifyingglass").font(.footnote).textSelection(.enabled)
+                    } else {
+                        Text("使用服务器结果时，先按画风查资料，再独立选画师。继续优化会沿用当前配方。").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Button { agent.start() } label: {
                     Label("独立反推新配方", systemImage: "sparkles")
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 17)

@@ -1930,3 +1930,161 @@ extension DanbooruQualityTests {
         XCTAssertEqual(try DanPublicLevel.parse(archived,name:"someone"),.unavailable)
     }
 }
+
+final class DiscoveryTests:XCTestCase {
+    func testDiverseShortlistAndQualityBoundary() throws {
+        var pool=ArtistPool()
+        func add(_ name:String,_ channel:ArtistLead.Channel) {
+            pool.add(ArtistLead(name,channel:channel,source:"fixture",focus:"test",evidence:"test"))
+        }
+        for name in ["server_one","b","c","d","e","f"] { add(name,.server) }
+        add("artist:SERVER ONE",.atlas)
+        add("new_school",.atlas)
+        add("artist:new school",.local)
+        add("extra",.community)
+        add("recent",.dan)
+        add("match",.trace)
+        add("unknown_artist",.local)
+        let basic=pool.shortlist(6,allowDan:false)
+        XCTAssertEqual(basic[0].key,"new school")
+        XCTAssertEqual(Set(basic.map(\.key)).count,6)
+        XCTAssertFalse(basic.contains { [.dan,.trace].contains($0.channel) })
+        let verified=pool.shortlist(6,allowDan:true)
+        XCTAssertEqual(verified.first?.key,"match")
+        XCTAssertTrue(verified.contains { $0.key=="recent" })
+        XCTAssertTrue(verified.contains { $0.channel == .server })
+        XCTAssertTrue(verified.contains { $0.channel == .atlas })
+        let url=try DanAPI.endpoint("cel_shading",kind:.posts,options:DanPreferences(),recent:true)
+        let tags=try XCTUnwrap(URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first?.value)
+        XCTAssertTrue(tags.contains("rating:g status:active score:>="))
+        XCTAssertFalse(tags.contains("order:score"))
+    }
+
+    func testOnlyPublicStyleWordsAndPositiveMatchingSources() throws {
+        let terms=PaintTerm.plan(#"["厚涂","https://example.org","赛璐璐","artist:secret"]"#)
+        XCTAssertEqual(terms.map(\.label),["厚涂","赛璐璐"])
+        XCTAssertTrue(PaintTerm.terms(["artist:no_name","https://secret.example/"]).isEmpty)
+        XCTAssertFalse(ArtistPool.local(terms,model:Settings.full5).isEmpty)
+        let fence=String(repeating:"\u{60}",count:3)
+        let markdown="# Title\n## 风格 A\n"+fence+"\n1.2::artist:first::, artist:second, -1::artist:bad::\n"+fence+"\n| 风格倾向 | 厚涂 |\n"+fence+"\nartist:negative\n"+fence
+        let source=try XCTUnwrap(Settings().artistSources.first{$0.id=="mix-v5"})
+        let hits=ArtistPool.community(markdown,source:source,terms:terms,model:Settings.full5)
+        XCTAssertEqual(hits.map(\.tag),["artist:first","artist:second"])
+        XCTAssertTrue(ArtistPool.community(markdown,source:source,terms:terms,model:"nai-diffusion-4-5-full").isEmpty)
+        XCTAssertEqual(ArtistPool.preferredBook(["v4.5 Curated","v4.5 Full","V5 Full"],model:"nai-diffusion-4-5-full"),"v4.5 Full")
+        let meter=UsageMeter()
+        meter.reset(budget:2)
+        try meter.reserve(image:false,auxiliary:true,estimate:1)
+        XCTAssertEqual(meter.remaining,1)
+        let old=try JSONDecoder().decode(EvolutionOptions.self,from:Data(#"{"mode":"standard","budget":0,"cross":true,"track":false,"sync":true}"#.utf8))
+        XCTAssertTrue(old.cross)
+        XCTAssertNil(old.webDiscovery)
+    }
+
+    func testTrialsRequireReviewSingleControlledChangeAndStop() throws {
+        let a=ArtistWeight(id:UUID(),weight:1,locked:true)
+        let b=ArtistWeight(id:UUID(),weight:0.8)
+        var recipe=Recipe(name:"test",artists:[a,b],scene:"rain",style:"",negative:"",analysis:"")
+        var trials=StyleTrials()
+        var image=TestImage(file:"x",recipe:recipe,prompt:"",negative:"",seed:42,settings:Settings())
+        XCTAssertNil(trials.record(image))
+        var variant=recipe
+        variant.artists[1].weight=0.9
+        XCTAssertThrowsError(try trials.validate(variant))
+        image.visualLesson=VisualLesson(strengths:"a",weaknesses:"b",next:"c",issue:"flat_shading")
+        XCTAssertNil(trials.record(image))
+        recipe.id=UUID()
+        XCTAssertThrowsError(try trials.validate(recipe))
+        try trials.validate(variant)
+        image.recipe=variant
+        XCTAssertNil(trials.record(image))
+        XCTAssertTrue(trials.requiresReplacement)
+        variant.artists[1].weight=1
+        XCTAssertThrowsError(try trials.validate(variant))
+        variant=image.recipe
+        variant.artists[0].id=UUID()
+        XCTAssertThrowsError(try trials.validate(variant))
+        variant=image.recipe
+        variant.artists[1].id=UUID()
+        try trials.validate(variant)
+        image.recipe=variant
+        XCTAssertNotNil(trials.record(image))
+    }
+
+    @MainActor func testAutomaticQuickSearchSwitchesBookAndUsesInput() async throws {
+        let browser=BrowserEngine()
+        browser.webView.frame=CGRect(x:0,y:0,width:390,height:780)
+        let fixture="""
+        <select id="codexSelect" onchange="document.querySelector('#codexBtnText').textContent=this.selectedOptions[0].text"><option>v4.5</option><option>v5</option></select><span id="codexBtnText">v4.5</span>
+        <input type="search" id="search" oninput="document.querySelector('.card-title').textContent=this.value">
+        <article class="card"><h3 class="card-title">n/a</h3><div class="card-tags">1.2::artist:found::, artist:second</div></article>
+        <article class="card"><div class="card-title">other</div><div class="card-tags">artist:wrong</div></article>
+        """
+        browser.webView.loadHTMLString(fixture,baseURL:URL(string:Settings.atlas))
+        try await waitForFixture(browser,at:Settings.atlas)
+        let src=try XCTUnwrap(Settings().artistSources.first{$0.id=="quicktag"})
+        let hits=try await browser.searchAtlas(src,terms:PaintTerm.terms(["水彩"]),model:Settings.full5)
+        XCTAssertEqual(hits.map(\.tag),["artist:found","artist:second"])
+        XCTAssertTrue(hits.first?.evidence.contains("v5")==true)
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testServerPredictionsCannotReplaceIndependentSearchOrAutotestAlone() async throws {
+        for serverOnly in [false,true] {
+            let store=StudioStore()
+            let old=store.settings,goal=store.goal,selection=store.currentRecipeID
+            defer { store.settings=old; store.goal=goal; store.currentRecipeID=selection; MockProtocol.handler=nil }
+            var s=Settings()
+            s.inference=InferenceConnection()
+            s.danbooru=DanPreferences(enabled:false)
+            s.evo.webDiscovery=false
+            s.evo.planStyle=false
+            s.automaticParameters=false
+            s.model="fixture"
+            s.useModelCache=false
+            s.maxRounds=3
+            s.naiBase="https://example.org"
+            s.automatedTests=true
+            store.settings=s
+            store.replaceReference(qualityFixture())
+            store.goal="厚涂水彩"
+            let server=["one","two","three"].map { InferenceResult.Artist(tag:"artist:"+$0,evidence:"unused",source:"https://example.org",model_fit:"unknown",weight:4.9) }
+            store.inferenceReport=InferenceResult(pipeline:.init(mode:"tipo",scene:"rain",prompt:"DO-NOT-COPY-WEIGHTS",note:"hidden"),model:"fixture",revision:"1",target_nai_model:s.naiModel,request_id:"a",tags:[],artists:server,cache_hit:true)
+            var n=0
+            MockProtocol.handler={ request in
+                n+=1
+                if n>1 { return try self.reply("finish",["summary":"done"]) }
+                var data=request.httpBody
+                if data==nil,let stream=request.httpBodyStream {
+                    stream.open(); defer { stream.close() }
+                    var bytes=[UInt8](repeating:0,count:8192),result=Data()
+                    while true { let count=stream.read(&bytes,maxLength:bytes.count); if count<=0 { break }; result.append(contentsOf:bytes.prefix(count)) }
+                    data=result
+                }
+                let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(data)) as? [String:Any])
+                let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+                let first=try XCTUnwrap(messages[1]["content"] as? [[String:Any]])
+                let raw=try XCTUnwrap(first.first?["text"] as? String)
+                XCTAssertFalse(raw.contains("DO-NOT-COPY-WEIGHTS"))
+                let context=try XCTUnwrap(try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any])
+                let list=try XCTUnwrap(context["本轮候选"] as? [[String:Any]])
+                let extra=list.filter { $0["服务器名单外"] as? Bool==true }
+                let old=list.filter { $0["服务器名单外"] as? Bool==false }
+                XCTAssertFalse(extra.isEmpty)
+                XCTAssertEqual(old.count,3)
+                let chosen=serverOnly ? old : Array(extra.prefix(1))+Array(old.prefix(2))
+                return try self.reply("assemble_recipe",["name":"new","scene":"rain","artists":chosen.map { ["id":$0["id"] as? String ?? "","weight":1.1] as [String:Any] }])
+            }
+            let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),readKey:{_ in "fixture"})
+            agent.start()
+            for _ in 0..<250 where agent.running { try await Task.sleep(nanoseconds:50_000_000) }
+            XCTAssertFalse(agent.running)
+            XCTAssertEqual(store.recipe?.artists.count,3,store.notice)
+            XCTAssertEqual(store.state.artists.count,3)
+            XCTAssertEqual(agent.attempts,0)
+            XCTAssertEqual(n,serverOnly ? 1:2)
+            XCTAssertEqual(store.recipe?.name.hasPrefix("待复核"),serverOnly)
+        }
+    }
+}

@@ -7,6 +7,13 @@ struct EvolutionView:View {
     private var mode:Exploration { store.settings.evo.mode }
     var body:some View {
         Form {
+            Section("多源画师检索") {
+                Toggle("自动查法典和社区画师串",isOn:Binding(get:{ store.settings.evo.webDiscovery ?? true },set:{ store.settings.evo.webDiscovery=$0 }))
+                Toggle("缺少画风词时先看图提词",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
+                Toggle("允许单画师定稿",isOn:Binding(get:{ store.settings.evo.solo ?? false },set:{ store.settings.evo.solo=$0 }))
+                Text("独立反推会查本机资料。联网检索只用预设画风词查法典，读取同代社区配方。启用 D 站后还会按风格查近期作品。同图授权单独管理。").font(.footnote).foregroundStyle(.secondary)
+                Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。默认选 3–5 位互补画师，证据不足时保留草案并暂停自动测图。").font(.footnote).foregroundStyle(.secondary)
+            }
             Section("画师交叉核验") {
                 Toggle("独立反推时自动核验",isOn:$store.settings.evo.cross)
                 Picker("检索深度",selection:$store.settings.evo.mode) {
@@ -22,7 +29,7 @@ struct EvolutionView:View {
                     ForEach(StyleMatch.axes.indices,id:\.self) { i in
                         LabeledContent(StyleMatch.axes[i],value:"\(StyleMatch.weights[i])%")
                     }
-                    Text("先排除严重缺陷及质量低于 \(store.settings.dOptions.minArt) 分的图。每项取中位数，综合分达到 65 的前五位交给主模型。样本不足时不补位。").font(.footnote)
+                    Text("先排除严重缺陷及质量低于 \(store.settings.dOptions.minArt) 分的图。每项取中位数，综合分达到 65 的前六位交给主模型。样本不足时不补位。").font(.footnote)
                 }
             }
             Section("调用预算") {

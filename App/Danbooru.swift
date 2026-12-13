@@ -186,7 +186,7 @@ actor PublicDanTransport:DanTransport {
 }
 
 struct DanAPI {
-    static let userAgent="WujieAtelier/2.3.2 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
+    static let userAgent="WujieAtelier/2.4.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
     let transport:DanTransport
     init(transport:DanTransport=PublicDanTransport.shared) { self.transport=transport }
     static let host="danbooru.donmai.us"
@@ -215,14 +215,14 @@ struct DanAPI {
         guard validWord(name) else { throw StudioError("请使用单个画师名或 TAG，不支持网址和搜索指令") }
         return name
     }
-    static func endpoint(_ raw:String,kind:DanKind,options:DanPreferences) throws -> URL {
+    static func endpoint(_ raw:String,kind:DanKind,options:DanPreferences,recent:Bool=false) throws -> URL {
         let word=try word(raw)
         var path=URLComponents()
         path.scheme="https"; path.host=host
         path.path=kind == .posts ? "/posts.json":"/tags.json"
         let pairs:[(String,String)]
         if kind == .posts {
-            pairs=[("tags","\(word) rating:g status:active score:>=\(options.minScore) order:score"),("limit","40")]
+            pairs=[("tags","\(word) rating:g status:active score:>=\(options.minScore)"+(recent ? "" : " order:score")),("limit","40")]
         } else {
             pairs=[("search[name_matches]",word+"*"),("search[category]",String(kind.category)),("search[order]","count"),("limit","16")]
         }
@@ -231,8 +231,8 @@ struct DanAPI {
         guard let url=path.url else {throw StudioError("D 站检索词无效")}
         return url
     }
-    func search(_ raw:String,kind:DanKind,options:DanPreferences,limit:Int = 3,exactArtist:Bool = false) async throws -> DanResults {
-        let url=try Self.endpoint(raw,kind:kind,options:options)
+    func search(_ raw:String,kind:DanKind,options:DanPreferences,limit:Int = 3,exactArtist:Bool = false,recent:Bool=false) async throws -> DanResults {
+        let url=try Self.endpoint(raw,kind:kind,options:options,recent:recent)
         let bytes=try await transport.get(url,image:false)
         try Task.checkCancellation()
         var results=DanResults()

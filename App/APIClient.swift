@@ -166,6 +166,10 @@ final class UsageMeter: @unchecked Sendable {
     private var primary=0, other=0, images=0, hits=0, estimate=0
     private var input=0, output=0, inputs=0, outputs=0
     private var budget=0
+    var remaining:Int {
+        lock.lock(); defer { lock.unlock() }
+        return budget<=0 ? Int.max : max(0,budget-primary-other)
+    }
     func reserve(image:Bool,auxiliary:Bool,estimate:Int) throws {
         lock.lock(); defer { lock.unlock() }
         guard image || budget<=0 || primary+other<budget else { throw StudioError("本次模型请求已达到自定义预算") }

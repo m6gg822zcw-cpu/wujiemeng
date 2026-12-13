@@ -98,7 +98,7 @@ import Combine
         return nil
     }
 
-    func navigate(_ value: String) async throws {
+    func navigate(_ value: String,polls:Int=120) async throws {
         guard let u = URL(string: value), u.scheme == "https", u.host != nil,
               u.user == nil, u.password == nil else { throw StudioError("法典网址须为 HTTPS") }
         guard !DanAPI.isDan(u) else { throw StudioError("D 站请使用带质检的专用检索") }
@@ -111,7 +111,7 @@ import Combine
         extractedURL = ""
         reloadUsed = false
         pendingNavigation = webView.load(URLRequest(url: u))
-        for _ in 0..<120 {
+        for _ in 0..<polls {
             try await Task.sleep(nanoseconds: 250_000_000)
             guard generation == epoch else { throw CancellationError() }
             if !loading {
@@ -477,4 +477,56 @@ struct NativeBrowser: UIViewRepresentable {
     let browser: BrowserEngine
     func makeUIView(context: Context) -> WKWebView { browser.webView }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+extension BrowserEngine {
+    // The ordinary snapshot query is only a hint on this site. Trigger its real search field.
+    func searchAtlas(_ source:ArtistSource,terms:[PaintTerm],model:String) async throws -> [ArtistLead] {
+        var result=[ArtistLead]()
+        if source.id=="custom" {
+            guard webView.url?.host==URL(string:source.url)?.host else { throw StudioError("法典已跳转") }
+            for t in terms {
+                let page=try await snapshot(query:t.label)
+                guard page["matched"] as? Bool==true else { continue }
+                for row in page["candidates"] as? [[String:Any]] ?? [] {
+                    guard let name=row["tag"] as? String,name.lowercased().hasPrefix("artist:"),
+                          let evidence=row["evidence"] as? String,t.matches(evidence),
+                          let lead=ArtistLead(name,channel:.atlas,source:source.url,focus:t.label,evidence:evidence) else { continue }
+                    result.append(lead)
+                }
+            }
+            return result
+        }
+        guard source.id=="quicktag",webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典页面不可用") }
+        let page=try await snapshot()
+        let book=ArtistPool.preferredBook(page["books"] as? [String] ?? [],model:model)
+        if let book,book != page["book"] as? String { try await selectCodex(book) }
+        for t in terms {
+            try Task.checkCancellation()
+            let ok=try await javascript("""
+            if(location.hostname!=='novelai.quicktagcloud.com')return false;
+            const e=document.querySelector('#search');
+            if(!(e instanceof HTMLInputElement)||!['text','search'].includes(e.type))return false;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,term);
+            for(const event of ['input','change'])e.dispatchEvent(new Event(event,{bubbles:true}));
+            return true;
+            """,arguments:["term":t.search])
+            guard ok as? Bool==true else { throw StudioError("法典搜索框暂不可读") }
+            try await Task.sleep(nanoseconds:700_000_000)
+            let data=try await snapshot()
+            guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
+            let label=data["book"] as? String ?? ""
+            if let book,!label.contains(book) { continue }
+            for card in data["cards"] as? [[String:Any]] ?? [] {
+                let title=card["title"] as? String ?? ""
+                let prompt=card["prompt"] as? String ?? ""
+                guard t.matches(title+" "+prompt) else { continue }
+                let detail=(book==nil ? "待核对底模 · ":"")+label+" · "+title+" · "+t.search
+                result += ArtistLead.positive(prompt).prefix(6).compactMap {
+                    ArtistLead($0,channel:.atlas,source:source.url,focus:t.label,evidence:detail)
+                }
+            }
+        }
+        return result
+    }
 }

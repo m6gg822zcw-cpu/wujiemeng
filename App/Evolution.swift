@@ -12,6 +12,9 @@ struct EvolutionOptions: Codable, Equatable {
     var sync=false
     var track=false
     var budget=0
+    var webDiscovery:Bool?
+    var planStyle:Bool?
+    var solo:Bool?
 }
 extension Settings {
     var evo:EvolutionOptions {
@@ -63,11 +66,11 @@ struct StyleMatch: Codable, Identifiable {
         Double(zip(scores,Self.weights).reduce(0) { $0 + $1.0 * $1.1 })/100
     }
     var detail:String { zip(Self.axes,scores).map { "\($0.0) \($0.1)" }.joined(separator:" · ") }
-    static func choose(_ matches:[Self])->[Self] {
+    static func choose(_ matches:[Self],limit:Int=5)->[Self] {
         var seen=Set<String>()
         return Array(matches.filter { $0.valid && $0.total>=65 }.sorted {
             $0.total==$1.total ? $0.artist<$1.artist : $0.total>$1.total
-        }.filter { seen.insert(PromptBuilder.artistKey($0.artist)).inserted }.prefix(5))
+        }.filter { seen.insert(PromptBuilder.artistKey($0.artist)).inserted }.prefix(limit))
     }
     struct Grade:Decodable {
         let post_id:Int
