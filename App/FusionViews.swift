@@ -13,7 +13,7 @@ struct FusionControls:View {
             Toggle("私有服务器区域分析",isOn:Binding(get:{store.settings.evo.regions ?? true},set:{store.settings.evo.regions=$0}))
             NavigationLink("画师别名与查证") { AliasEditor(store:store) }
             NavigationLink("十二维复盘与组合经验") { FusionJournal(store:store) }
-            NavigationLink("选择自动复盘接口") { VisualSettings(store:store) }
+            NavigationLink("选择自动复盘接口") { VisualSettings(store:store,primaryKey:Keychain.read("model")) }
             Text("人数是建议范围，证据不足会减少人数。精细检索配合深度或自由模式可核验 12 或 16 位。服务器按检索深度最多额外分析 1、2 或 3 个区域。").font(.footnote).foregroundStyle(.secondary)
             Text(store.settings.visualChoice==nil ? "尚未开启自动复盘。选择主模型或副 API 后可使用十二维比较和最佳配方回退。" : "同参考图、底模、场景、种子和生成参数下，用原图、历史最佳和本次结果对比。每次复盘最多发三张缩略图。").font(.footnote).foregroundStyle(.secondary)
             Toggle("同步融合经验到私有学习库",isOn:Binding(get:{store.settings.evo.syncFusion ?? false},set:{store.settings.evo.syncFusion=$0}))
