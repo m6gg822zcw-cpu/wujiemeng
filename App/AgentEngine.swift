@@ -390,6 +390,10 @@ import Combine
                         visuals.append(["type": "image_url", "image_url": ["url": try image.modelDataURL(maxSide: 1280)]])
                     }
                     done = done || result.done
+                    if result.payload["status"] as? String == "quality_hold" {
+                        stage="测图已保留 · 未通过质检"
+                        return
+                    }
                     if name == "save_artist", let tag = result.payload["tag"] as? String {
                         store.log("工具", "保存画师 · " + tag + " · 本轮已选 \(savedCandidates.count) 位")
                     } else if name == "open_source", let source = result.payload["selectedSource"] as? String {
@@ -791,7 +795,8 @@ import Combine
         let s = (base.automaticParameters ?? true) ? try recipe.parameters?.applying(to: base) ?? base : base
         let prompt = try PromptBuilder.build(recipe, library: store.state.artists)
         let revision = store.referenceRevision
-        let origin = frozen?.origin ?? store.learning.origin
+        let needsPair=base.visualChoice != nil || base.inference?.compares == true || base.inference?.preferences.enabled == true
+        let origin = frozen?.origin ?? (needsPair ? store.learning.origin : nil)
         let original: UIImage?
         if let frozen {
             guard let origin, let source=origin.files.first, let shot=frozen.snapshot, shot.controls_hash != nil,
@@ -802,7 +807,7 @@ import Combine
             let proposed=TestImage(file:"",recipe:recipe,prompt:prompt,negative:recipe.negative,seed:s.seed,settings:s)
             let changed=LearningShot.snapshot(proposed,origin:origin,library:store.state.artists)
             guard shot.comparable(changed) else { throw StudioError("实际请求有其他变化，已取消复测") }
-        } else { original=store.reference }
+        } else { original=needsPair ? store.reference : nil }
         guard revision == store.referenceRevision, s.naiModel == store.settings.naiModel,
               s.naiBase == store.settings.naiBase else { throw CancellationError() }
         let library=store.state.artists
@@ -1109,9 +1114,17 @@ import Combine
         task = Task {
             defer { closeUsage(); running = false; store.busy = false; task = nil }
             do {
-                if let reference=store.reference { try await QualityCheck.validate([reference]) }
+                // A text-only scene request must not depend on an unrelated restored reference.
+                let pluginReadsImage = !description.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
+                    store.extensions.contains { $0.enabled && $0.kind == .plugin && $0.hooks.contains(.tags) }
+                let usesReference = pluginReadsImage || settings.visualChoice != nil ||
+                    settings.inference?.compares == true || settings.inference?.preferences.enabled == true
+                if usesReference, let reference=store.reference {
+                    try await QualityCheck.validate([reference])
+                    guard revision==store.referenceRevision else { throw CancellationError() }
+                    try await store.learning.prepare([reference],settings:settings,fresh:false,parent:recipe.parentID)
+                }
                 guard revision==store.referenceRevision else { throw CancellationError() }
-                try await store.learning.prepare([store.reference].compactMap{$0},settings:settings,fresh:false,parent:recipe.parentID)
                 var shot = recipe
                 if !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     stage = "正在将描述转换为 TAG"

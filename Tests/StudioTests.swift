@@ -510,7 +510,11 @@ final class RecipeWorkflowTests: XCTestCase {
         let settingsStore = StudioStore()
         await settingsStore.restore()
         let originalSettings = settingsStore.settings
-        defer { settingsStore.settings = originalSettings; MockProtocol.handler = nil }
+        let originalReference=settingsStore.reference
+        defer { settingsStore.settings = originalSettings; settingsStore.replaceReference(originalReference); MockProtocol.handler = nil }
+        settingsStore.settings=Settings()
+        // Deliberately leave an unusable reference. This path submits text only.
+        settingsStore.replaceReference(UIGraphicsImageRenderer(size:CGSize(width:32,height:32)).image { _ in })
         settingsStore.settings.model = "test-model"
         settingsStore.settings.automaticParameters = true
         let artist = try settingsStore.addArtist(tag: "scene-test", source: "https://example.org", evidence: "scene-test", note: "")
@@ -539,6 +543,10 @@ final class RecipeWorkflowTests: XCTestCase {
         XCTAssertEqual(MockProtocol.requests, 2)
         let image = try XCTUnwrap(settingsStore.state.images.first(where: { $0.recipe.id == recipe.id }), settingsStore.notice)
         XCTAssertEqual(image.prompt, "1.20::artist:scene-test::, watercolor, night, snow")
+        XCTAssertNotNil(image.qualityHold,"Tiny fixture must never enter automatic learning")
+        XCTAssertFalse(image.usableForAnalysis)
+        XCTAssertNil(image.snapshot)
+        XCTAssertNil(image.visualLesson)
         engine.manualTest(description: "夜晚下雪")
         for _ in 0..<120 where engine.running { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertEqual(MockProtocol.requests, 3, "Repeated scene should send only the new NAI request")
@@ -972,6 +980,7 @@ final class ArtistSourceTests: XCTestCase {
         let engine = AgentEngine(store:StudioStore(),browser:browser)
         var s = Settings()
         s.codexURL = "https://example.org/sources"
+        browser.webView.frame=CGRect(x:0,y:0,width:390,height:780)
         browser.webView.loadHTMLString("<main>Watercolor<br>1.3::artist:alice::, 0.6::artist:bob::</main>",baseURL:URL(string:s.codexURL))
         try await waitForFixture(browser, at: s.codexURL)
         let result = try await engine.execute("open_source",args:["id":"custom","query":"watercolor"],settings:s)
@@ -1062,6 +1071,8 @@ final class PrivateInferenceTests: XCTestCase {
         store.inferenceReport = report
         store.replaceReference(image)
         XCTAssertNil(store.inferenceReport)
+        store.replaceReference(nil)
+        await store.flush()
         let service=LearningClient(connection:cfg)
         let key=try XCTUnwrap(catalog.learning?.store_id)
         let records=(1...3).map { learningFixture(key,$0) }
