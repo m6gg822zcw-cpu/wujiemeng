@@ -224,6 +224,32 @@ import Combine
         if cross && (!s.dOptions.enabled || s.inference==nil) {
             throw StudioError("交叉核验需要开启 D 站并配置私有反推，也可在画风进化中关闭此选项")
         }
+        var traceCandidate:String?
+        if baseline==nil,s.dOptions.enabled,s.dOptions==store.settings.dOptions,
+           let photo=store.reference,photo===references.first,
+           let grant=DanGrant.current(),grant.automatic {
+            stage="手机查询 D 站同图"
+            do {
+                let trace=try await store.traceReference(photo,account:grant,options:s.dOptions,automatic:true)
+                try Task.checkCancellation()
+                guard runRevision==store.referenceRevision else { throw CancellationError() }
+                store.log("D 站同图",trace.summary)
+                if let hit=trace.candidate {
+                    traceCandidate=hit.artist
+                    if !cross {
+                        context["D 站同图线索"]=["候选":hit.artist,"公开作品":hit.link,
+                            "要求":"仅为线索，使用 search_danbooru 检查该画师的其他作品并按原有质检规则核验，不能据此直接入库或决定权重。"]
+                    }
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                try Task.checkCancellation()
+                let reason=(error as? StudioError)?.message ?? "同图结果暂不可用。"
+                store.log("D 站同图",reason+" 继续原有反推。")
+            }
+        }
+        try Task.checkCancellation()
+        guard runRevision==store.referenceRevision else { throw CancellationError() }
         var identifiedImages=0
         if let cfg = s.inference, !references.isEmpty {
             let revision = store.referenceRevision
@@ -247,7 +273,7 @@ import Combine
                 guard let first=reports.first, let reference=references.first else {
                     throw StudioError("请先执行服务器反推，或开启独立反推自动调用服务器")
                 }
-                let best=try await verifyCandidates(first,reference:reference,settings:s)
+                let best=try await verifyCandidates(first,reference:reference,settings:s,traceCandidate:traceCandidate)
                 context["服务器标签"]=encodeString(reports.map(\.tags))
                 context["场景"]=reports.compactMap { $0.pipeline?.scene }
                 context["已核验候选"]=candidateContext(baseline:nil)
@@ -1364,14 +1390,11 @@ import Combine
 
 
 extension AgentEngine {
-    private func verifyCandidates(_ report:InferenceResult, reference:UIImage, settings s:Settings) async throws -> [StyleMatch] {
+    private func verifyCandidates(_ report:InferenceResult, reference:UIImage, settings s:Settings,traceCandidate:String?) async throws -> [StyleMatch] {
         let choice=s.visualChoice ?? VisualChoice(s,secondary:false)
         let (cfg,secret)=try choice.resolve(s,read:readKey)
-        var seen=Set<String>()
-        let list=(report.artist_candidates ?? report.artists).compactMap { row -> String? in
-            guard let word=try? DanAPI.word(row.tag), seen.insert(word).inserted else { return nil }
-            return "artist:"+word
-        }.prefix(s.candidateCount)
+        let list=DanTrace.ranked((report.artist_candidates ?? report.artists).map(\.tag),
+                                 first:traceCandidate,limit:s.candidateCount)
         guard !list.isEmpty else { throw StudioError("没有可核验的画师，检查服务器模型或关闭交叉核验后再试") }
         let original=try reference.modelDataURL(maxSide:1024)
         let fingerprint=QualityCheck.scan(reference).fingerprint

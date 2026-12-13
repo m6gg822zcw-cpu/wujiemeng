@@ -121,7 +121,7 @@ protocol DanTransport {
     func get(_ url:URL, image:Bool) async throws -> Data
 }
 
-private final class DanRedirectPolicy:NSObject,URLSessionTaskDelegate {
+final class DanRedirectPolicy:NSObject,URLSessionTaskDelegate {
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void) {
         completionHandler(nil)
@@ -156,7 +156,7 @@ actor PublicDanTransport:DanTransport {
         try await Task.sleep(until:turn,clock:.continuous)
         guard ContinuousClock.now>=retryAfter else { throw StudioError("D 站限流中，请稍后再试") }
         var req=URLRequest(url:url)
-        req.setValue("WujieAtelier/2.3.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)",forHTTPHeaderField:"User-Agent")
+        req.setValue(DanAPI.userAgent,forHTTPHeaderField:"User-Agent")
         req.setValue(image ? "image/jpeg,image/png,image/webp" : "application/json",forHTTPHeaderField:"Accept")
         let (bytes,res)=try await session.bytes(for:req)
         guard let http=res as? HTTPURLResponse else { throw StudioError("D 站没有返回有效响应") }
@@ -186,6 +186,7 @@ actor PublicDanTransport:DanTransport {
 }
 
 struct DanAPI {
+    static let userAgent="WujieAtelier/2.3.1 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
     let transport:DanTransport
     init(transport:DanTransport=PublicDanTransport.shared) { self.transport=transport }
     static let host="danbooru.donmai.us"

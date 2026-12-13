@@ -123,7 +123,8 @@ final class MockProtocol: URLProtocol {
             Self.requests += 1
             guard let handler = Self.handler else { throw StudioError("missing mock handler") }
             let (status, data) = try handler(request)
-            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let mime = request.url == DanGrant.endpoint ? ["Content-Type":"application/json"] : nil
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: mime)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
@@ -1734,5 +1735,116 @@ extension DanbooruQualityTests {
         XCTAssertEqual(batch.samples.map(\.id),[9])
         let other=try await api.search("artist:absent",kind:.posts,options:DanPreferences(),limit:5,exactArtist:true)
         XCTAssertTrue(other.samples.isEmpty)
+    }
+}
+
+extension DanbooruQualityTests {
+    private func accountFixture() throws -> DanGrant {
+        try DanGrant(username:"iphone_artist",token:"dbru_"+String(repeating:"X",count:38))
+    }
+    func testOfficialLoginAndIsolatedBoundRequest() throws {
+        let grant=try accountFixture()
+        XCTAssertFalse(grant.automatic)
+        let page=try XCTUnwrap(URLComponents(url:DanGrant.login,resolvingAgainstBaseURL:false))
+        XCTAssertEqual(page.host,"danbooru.donmai.us")
+        XCTAssertEqual(page.path,"/login")
+        let target=try XCTUnwrap(page.queryItems?.first?.value)
+        let form=try XCTUnwrap(URLComponents(string:target))
+        XCTAssertEqual(form.path,"/api_keys/new")
+        XCTAssertEqual(form.queryItems?.filter { $0.name=="api_key[permissions][]" }.compactMap(\.value),["iqdb_queries:create"])
+        let probe=grant.request(thumbnail:nil)
+        XCTAssertEqual(probe.httpMethod,"POST")
+        XCTAssertEqual(probe.url?.absoluteString,"https://danbooru.donmai.us/iqdb_queries.json")
+        XCTAssertFalse(DanAPI.validEndpoint(DanGrant.endpoint))
+        XCTAssertFalse(probe.httpShouldHandleCookies)
+        XCTAssertEqual(probe.httpBody,Data("search%5Blimit%5D=1".utf8))
+        let auth=try XCTUnwrap(probe.value(forHTTPHeaderField:"Authorization"))
+        XCTAssertEqual(auth,"Basic "+Data(("iphone_artist:dbru_"+String(repeating:"X",count:38)).utf8).base64EncodedString())
+        for url in [DanGrant.login,DanGrant.create,DanGrant.manage,DanGrant.endpoint] {
+            XCTAssertFalse(url.absoluteString.contains("iphone_artist"))
+            XCTAssertFalse(url.absoluteString.contains("dbru_"))
+        }
+        let preferences=String(decoding:try JSONEncoder().encode(Settings()),as:UTF8.self)
+        XCTAssertFalse(preferences.contains("iphone_artist"))
+        XCTAssertFalse(preferences.contains("dbru_"))
+    }
+    func testRejectBadAccountBeforeNetwork() throws {
+        for value in ["","a:b","a\nb","name@example.org"] {
+            XCTAssertThrowsError(try DanGrant(username:value,token:String(repeating:"a",count:32)))
+        }
+        for key in ["","123456","dbru_…1234","abc:def","https://example.com","dbru_"+String(repeating:"a",count:40)] {
+            XCTAssertThrowsError(try DanGrant(username:"sample",token:key))
+        }
+    }
+    func testIQDBPreviewAndBody() throws {
+        let jpeg=try DanTrace.thumbnail(qualityFixture())
+        let image=try XCTUnwrap(UIImage(data:jpeg)?.cgImage)
+        XCTAssertEqual(max(image.width,image.height),512)
+        let query=try accountFixture().request(thumbnail:jpeg)
+        let body=try XCTUnwrap(query.httpBody)
+        XCTAssertNotNil(body.range(of:Data("search[file]".utf8)))
+        XCTAssertNotNil(body.range(of:Data("search[limit]".utf8)))
+        XCTAssertNotNil(body.range(of:jpeg))
+        XCTAssertNil(body.range(of:Data("iphone_artist".utf8)))
+        XCTAssertEqual(query.url,DanGrant.endpoint)
+    }
+    func testIQDBCheckRejectsRedirectDenialAndUnexpectedResponse() async throws {
+        let grant=try accountFixture()
+        defer { MockProtocol.handler=nil }
+        MockProtocol.handler={ req in
+            XCTAssertEqual(req.url,DanGrant.endpoint)
+            XCTAssertNil(req.value(forHTTPHeaderField:"Cookie"))
+            return (200,Data("[]".utf8))
+        }
+        let ok=try await DanIQDB(protocols:[MockProtocol.self]).query(grant)
+        XCTAssertTrue(ok.isEmpty)
+        for code in [200,302,401,403,429,500] {
+            MockProtocol.handler={ _ in (code,Data("MUST-NOT-ECHO".utf8)) }
+            do {
+                _=try await DanIQDB(protocols:[MockProtocol.self]).query(grant)
+                XCTFail("invalid response accepted")
+            } catch {
+                XCTAssertFalse(error.localizedDescription.contains("MUST-NOT-ECHO"))
+                XCTAssertFalse(error.localizedDescription.contains("iphone_artist"))
+                XCTAssertFalse(error.localizedDescription.contains("dbru_"))
+            }
+        }
+    }
+    func testIQDBRejectsBadHitsAndCrossAccountReuse() throws {
+        for record in [["post_id":-1,"score":99],["post_id":5,"score":101],["post_id":1,"score":-1]] {
+            XCTAssertThrowsError(try JSONDecoder().decode(DanHit.self,from:JSONSerialization.data(withJSONObject:record)))
+        }
+        let mismatch:[String:Any]=["post_id":7,"score":95,"post":row(4)]
+        XCTAssertThrowsError(try JSONDecoder().decode(DanHit.self,from:JSONSerialization.data(withJSONObject:mismatch)))
+        let id=UUID(),revision=UUID(),options=DanPreferences()
+        let trace=DanTrace(account:id,revision:revision,options:options,matches:[
+            .init(id:1,artist:"artist:a",score:98),.init(id:2,artist:"artist:b",score:94)])
+        XCTAssertTrue(trace.conflict)
+        XCTAssertNil(trace.candidate)
+        XCTAssertTrue(trace.usable(id:id,revision:revision,options:options))
+        XCTAssertFalse(trace.usable(id:UUID(),revision:revision,options:options))
+        XCTAssertFalse(trace.usable(id:id,revision:UUID(),options:options))
+        XCTAssertFalse(trace.usable(id:id,revision:revision,options:DanPreferences(strict:true)))
+        let low=DanTrace(account:id,revision:revision,options:options,matches:[.init(id:1,artist:"artist:a",score:89)])
+        XCTAssertNil(low.candidate)
+    }
+    func testIQDBRequiresSimilarPixelsAndCleanSingleArtist() async throws {
+        let data:[[String:Any]]=[
+            ["post_id":1,"score":"96.5","post":row(1)],
+            ["post_id":2,"score":98,"post":row(2,["rating":"s"])],
+            ["post_id":3,"score":99,"post":row(3,["tag_string_artist":"artist1 artist2"])]]
+        let hits=try JSONDecoder().decode([DanHit].self,from:JSONSerialization.data(withJSONObject:data))
+        let transport=try source([]).transport
+        let options=DanPreferences()
+        let good=try await DanTrace.verify(hits,original:qualityFixture(),options:options,transport:transport)
+        XCTAssertEqual(good.map(\.id),[1])
+        let trace=DanTrace(account:UUID(),revision:UUID(),options:options,matches:good)
+        XCTAssertEqual(trace.candidate?.artist,"artist:sample_artist")
+        let bad=try await DanTrace.verify(hits,original:qualityFixture(flat:true),options:options,transport:transport)
+        XCTAssertTrue(bad.isEmpty)
+        let off=try await DanTrace.verify(hits,original:qualityFixture(),options:DanPreferences(enabled:false),transport:transport)
+        XCTAssertTrue(off.isEmpty)
+        let priority=DanTrace.ranked(["artist:x","artist:sample_artist","artist:y"],first:trace.candidate?.artist,limit:2)
+        XCTAssertEqual(priority,["artist:sample_artist","artist:x"])
     }
 }

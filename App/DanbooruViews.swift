@@ -25,7 +25,7 @@ struct DanControls:View {
             } else if store.settings.reviewTextOnly {
                 Text("主模型只收文字时，可查询标签。要自动选用 D 站画师，请开启单独复核。").font(.footnote).foregroundStyle(.orange)
             }
-            Text("手机只向 D 站发送单个检索词和固定筛选条件，不上传参考图。自动组装时，视觉主模型可看到通过筛选的样图。站内分和画质分均不用于计算权重。")
+            Text("普通检索只发送检索词和筛选条件。手动查同图或开启自动查同图时，会另发主参考图的缩略图。自动组装时，视觉主模型可看到通过筛选的样图。站内分和画质分均不用于计算权重。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
@@ -44,6 +44,11 @@ struct DanSearchView:View {
 
     var body:some View {
         List {
+            Section {
+                NavigationLink { DanAuthorizationView(store:store) } label: {
+                    Label("D 站登录与授权",systemImage:"person.crop.circle.badge.checkmark")
+                }
+            }
             Section {
                 Picker("检索类型",selection:$kind) {
                     ForEach(DanKind.allCases) { k in Text(k.title).tag(k) }

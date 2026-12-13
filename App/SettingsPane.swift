@@ -17,7 +17,12 @@ struct SettingsPane: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section { NavigationLink("私有反推服务器") { InferenceSettingsView(store: store) } }
+                Section {
+                    NavigationLink("私有反推服务器") { InferenceSettingsView(store: store) }
+                    NavigationLink { DanAuthorizationView(store:store) } label: {
+                        Label("D 站登录与授权",systemImage:"person.crop.circle.badge.checkmark")
+                    }
+                }
                 Section {
                     Text("模型接收参考图和网页截图，调用 App 工具完成任务。使用支持视觉与工具调用的 Chat Completions 兼容 API。")
                         .font(.subheadline).foregroundStyle(.secondary)

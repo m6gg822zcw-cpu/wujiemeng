@@ -21,7 +21,11 @@ enum Keychain {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service, kSecAttrAccount as String: key
         ]
-        if value.isEmpty { SecItemDelete(query as CFDictionary); return }
+        if value.isEmpty {
+            let result=SecItemDelete(query as CFDictionary)
+            guard result==errSecSuccess || result==errSecItemNotFound else { throw StudioError("无法从钥匙串移除授权") }
+            return
+        }
         let attributes: [String: Any] = [
             kSecValueData as String: Data(value.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -77,6 +81,9 @@ enum Disk {
         didSet {
             let changed = oldValue.naiModel != settings.naiModel || oldValue.model != settings.model ||
                 oldValue.inference?.credentialSlot != settings.inference?.credentialSlot
+            if changed || oldValue.inference != settings.inference || oldValue.dOptions != settings.dOptions {
+                danTrace=nil
+            }
             if changed || oldValue.inference != settings.inference {
                 inferenceReport = nil
                 referenceRevision = UUID()
@@ -99,7 +106,9 @@ enum Disk {
     }
     @Published private(set) var referenceRevision = UUID()
     @Published var inferenceReport: InferenceResult?
+    @Published var danTrace:DanTrace?
     func replaceReference(_ image: UIImage?) {
+        danTrace=nil
         referenceRevision = UUID()
         learning.reset()
         inferenceReport = nil
