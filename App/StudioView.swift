@@ -332,7 +332,7 @@ struct Workbench: View {
                     }.disabled(store.busy)
                 }
                 Text("生图模型  " + (store.settings.naiModel == Settings.full5 ? "NAI V5 Full" : store.settings.naiModel)).font(.subheadline.weight(.medium))
-                Text("运行时请保持 App 在前台。模型需支持识图与工具调用，密钥在连接设置中填写。")
+                Text("可在「浏览」页上网，请保持本 App 在前台。反推测图将由复盘模型或主模型看图评分。综合至少 90 分且各项不低于 75 分，首张达标或较最佳改善时定稿。")
                     .font(.caption).foregroundStyle(.secondary)
                 if let recipe = store.recipe {
                     VStack(alignment: .leading, spacing: 10) {

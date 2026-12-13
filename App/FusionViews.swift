@@ -15,7 +15,7 @@ struct FusionControls:View {
             NavigationLink("十二维复盘与组合经验") { FusionJournal(store:store) }
             NavigationLink("选择自动复盘接口") { VisualSettings(store:store,primaryKey:Keychain.read("model")) }
             Text("人数是建议范围，证据不足会减少人数。精细检索配合深度或自由模式可核验 12 或 16 位。服务器按检索深度最多额外分析 1、2 或 3 个区域。").font(.footnote).foregroundStyle(.secondary)
-            Text(store.settings.visualChoice==nil ? "尚未开启自动复盘。选择主模型或副 API 后可使用十二维比较和最佳配方回退。" : "同参考图、底模、场景、种子和生成参数下，用原图、历史最佳和本次结果对比。每次复盘最多发三张缩略图。").font(.footnote).foregroundStyle(.secondary)
+            Text(store.settings.visualChoice==nil ? "反推实测默认由主模型对比原图与测图。可另选副 API，普通单张测图的自动复盘当前关闭。" : "同参考图、底模、场景、种子和生成参数下，用原图、历史最佳和本次结果对比。每次复盘最多发三张缩略图。").font(.footnote).foregroundStyle(.secondary)
             Toggle("同步融合经验到私有学习库",isOn:Binding(get:{store.settings.evo.syncFusion ?? false},set:{store.settings.evo.syncFusion=$0}))
             Text("需已绑定并开启学习同步。只发送本次测试编号、底模、风格标签、画师权重和分数。服务器独立保留最近 512 条，关闭同步不删除旧记录。").font(.footnote).foregroundStyle(.secondary)
         }.disabled(store.busy)
@@ -133,7 +133,7 @@ struct FusionJournal:View {
     @State private var remote=[FusionTrial]()
     @State private var note=""
     private var images:[TestImage] {
-        store.state.images.filter { $0.settings.naiModel==store.settings.naiModel && $0.usableForAnalysis && $0.fusionReview?.valid==true && $0.origin?.optedOut != true }
+        store.state.images.filter { $0.settings.naiModel==store.settings.naiModel && $0.usableForAnalysis && $0.fusionReview?.valid==true && $0.origin?.optedOut != true && $0.excludeFromLearning != true }
     }
     var body:some View {
         List {

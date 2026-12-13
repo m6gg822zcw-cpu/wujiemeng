@@ -136,6 +136,7 @@ struct TestImage: Codable, Identifiable {
     var fusionReview:FusionReview?
     var comparisonKey:String?
     var proofReference:String?
+    var excludeFromLearning:Bool?
     var qualityHold: String?
     var qualityChecked: Bool?
     var usableForAnalysis: Bool { qualityChecked == true && qualityHold == nil }

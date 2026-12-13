@@ -2207,6 +2207,9 @@ final class FusionVersionTests:XCTestCase {
         XCTAssertEqual(run.stagnant,3)
         XCTAssertEqual(run.winner?.id,best)
         XCTAssertEqual(FusionReview.best(in:[trial,first],key:first.comparisonKey)?.id,best)
+        first.excludeFromLearning=true
+        XCTAssertNil(FusionReview.best(in:[trial,first],key:first.comparisonKey))
+        first.excludeFromLearning=false
         first.qualityHold="reject"
         XCTAssertNil(FusionReview.best(in:[trial,first],key:first.comparisonKey))
     }
@@ -2266,5 +2269,106 @@ final class ProofAndBrowserTests:XCTestCase {
             let url=try XCTUnwrap(engine.destination("猫 + 画画 & 视频"))
             XCTAssertEqual(URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first?.value,"猫 + 画画 & 视频")
         }
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testWrongDanIDsStillReachManualRenderAndCancelDoesNotPayAgain() async throws {
+        let store=StudioStore()
+        let old=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=old; store.goal=goal; store.currentRecipeID=selection; MockProtocol.handler=nil
+            for image in store.state.images { try? FileManager.default.removeItem(at:Disk.imageURL(image.file)) }
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.evo.cross=true
+        s.evo.planStyle=false
+        s.evo.webDiscovery=false
+        s.evo.mode = .eco
+        s.automaticParameters=false
+        s.useModelCache=false
+        s.maxRounds=4
+        s.inference=InferenceConnection()
+        s.naiBase="https://manual.example.org"
+        let reference=qualityFixture()
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        let other=UIGraphicsImageRenderer(size:reference.size,format:format).image { ctx in
+            reference.draw(at:.zero)
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x:260,y:10,width:180,height:460))
+        }
+        let png=try XCTUnwrap(other.pngData())
+        XCTAssertGreaterThan((QualityCheck.scan(reference).fingerprint ^ QualityCheck.scan(other).fingerprint).nonzeroBitCount,4)
+        store.settings=s
+        store.replaceReference(reference)
+        store.learning.skip=true
+        store.goal="厚涂与水彩"
+        let artists=["one","two","three"].map { InferenceResult.Artist(tag:"artist:"+$0,evidence:"",source:"fixture",model_fit:"unknown",weight:1) }
+        store.inferenceReport=InferenceResult(pipeline:nil,model:"fixture",revision:"1",target_nai_model:s.naiModel,request_id:"a",tags:[],artists:artists,cache_hit:true)
+        let row:[String:Any]=["id":99,"image_width":1300,"image_height":1600,"score":56,"fav_count":80,
+            "rating":"g","file_ext":"png","tag_string_artist":"one","tag_string_general":"lineart cloud sky",
+            "tag_string_character":"someone","tag_string_meta":"highres","is_deleted":false,"is_flagged":false,
+            "is_pending":false,"is_banned":false,"md5":"item99","large_file_url":"https://cdn.donmai.us/sample/ab/ef/sample-1234.jpg"]
+        let dan=DanAPI(transport:DanFixtureTransport(payload:try JSONSerialization.data(withJSONObject:[row]),pixels:png))
+        var grades=0,images=0,reviews=0
+        MockProtocol.handler={ request in
+            if request.url?.host=="manual.example.org" { images+=1; return (200,png) }
+            var data=request.httpBody
+            if data==nil,let stream=request.httpBodyStream {
+                stream.open(); defer { stream.close() }
+                var bytes=[UInt8](repeating:0,count:8192),result=Data()
+                while true { let count=stream.read(&bytes,maxLength:bytes.count); if count<=0 { break }; result.append(contentsOf:bytes.prefix(count)) }
+                data=result
+            }
+            let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(data)) as? [String:Any])
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            if body["tools"] != nil {
+                let parts=try XCTUnwrap(messages[1]["content"] as? [[String:Any]])
+                let raw=try XCTUnwrap(parts.first?["text"] as? String)
+                let context=try XCTUnwrap(try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any])
+                let list=try XCTUnwrap(context["本轮候选"] as? [[String:Any]])
+                XCTAssertFalse(list.contains { $0["样图已核验"] as? Bool==true })
+                let chosen=list.prefix(2).map { ["id":$0["id"] as? String ?? "","weight":1.1] as [String:Any] }
+                return try self.reply("assemble_recipe",["name":"draft","scene":"rain","artists":chosen])
+            }
+            let reply:String
+            if (messages.first?["content"] as? String)?.contains("post_id")==true {
+                grades+=1
+                reply=#"[{"post_id":100,"quality":96,"severe_defect":false,"scores":[90,90,90,90,90,90]}]"#
+            } else {
+                reviews+=1
+                reply=#"{"strengths":"明暗","weaknesses":"脸型","issue":"hard_edges","quality":"pass","next":"检查轮廓","scores":[53,73,76,77,75,76,76,75,75,75,75,75]}"#
+            }
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":reply]]]]))
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),dan:dan,readKey:{_ in "fixture"})
+        agent.start()
+        defer { agent.stop() }
+        for _ in 0..<200 where agent.running && agent.awaitingGeneration==nil { try await Task.sleep(nanoseconds:50_000_000) }
+        let token=try XCTUnwrap(agent.awaitingGeneration,store.notice+" "+agent.stage)
+        XCTAssertEqual(grades,2)
+        XCTAssertEqual(images,0)
+        XCTAssertFalse(store.proofLabel(try XCTUnwrap(store.recipe)).contains("最终配方"))
+        store.tab=5
+        agent.confirmGeneration(token)
+        for _ in 0..<200 where agent.running && agent.awaitingGeneration==nil { try await Task.sleep(nanoseconds:50_000_000) }
+        let token2=try XCTUnwrap(agent.awaitingGeneration,store.notice+" "+agent.stage)
+        agent.confirmGeneration(token)
+        XCTAssertEqual(agent.awaitingGeneration,token2)
+        XCTAssertNotEqual(token,token2)
+        XCTAssertEqual(store.tab,5)
+        XCTAssertEqual(images,1)
+        XCTAssertEqual(reviews,1)
+        agent.stop()
+        for _ in 0..<50 where agent.running { try await Task.sleep(nanoseconds:50_000_000) }
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(images,1)
+        XCTAssertNil(store.state.images.first?.proofReference)
+        XCTAssertEqual(store.state.images.first?.excludeFromLearning,true)
+        XCTAssertNil(store.state.images.first?.visualLesson)
+        store.replaceReference(nil)
+        await store.flush()
     }
 }

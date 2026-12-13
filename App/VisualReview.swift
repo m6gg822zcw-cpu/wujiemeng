@@ -150,7 +150,7 @@ struct VisualSettings: View {
         Form {
             Section {
                 Text("普通测图保存后发送参考图、当前图和同条件历史最佳图（如有）的缩略图给选定模型，每次一次请求。控制变量复测和「本次不使用记忆」跳过自动复盘。")
-                Text("测图不会因此重复生成。副 API 独立于并行分析，可单独使用。")
+                Text("参考图反推需实测定稿。未选复盘接口时，由主模型对比原图和测图。评分缺项会用同一张测图复核一次。关闭记忆后只做本轮对比，不作为学习经验。")
             }.font(.footnote).foregroundStyle(.secondary)
             Section("复盘方式") {
                 Button { store.settings.visualChoice=nil } label: { label("关闭",choice==nil) }

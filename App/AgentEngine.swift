@@ -460,9 +460,20 @@ import Combine
                 let functions=calls.compactMap { $0["function"] as? [String:Any] }
                 let identity=encodeString(["actions":functions,"candidates":savedCandidates.count,"progress":reviewedDraft != nil] as [String:Any])
                 if loop.stuck(ModelCache.digest(Data(identity.utf8))) {
-                    if assembledIDs.isEmpty && (!savedCandidates.isEmpty || reviewedDraft != nil) { try saveProgressAtLimit() }
-                    stage="连续重复且没有进展，已暂停"
-                    store.log("暂停",stage)
+                    if let photo=store.reference,assembledIDs.isEmpty,reviewedDraft==nil {
+                        let count=searched.count+assessed.count
+                        try await replenish(axis:"",hint:activeGoal,original:photo,settings:s)
+                        stageLeads(reserves.shortlist(reserves.size,allowDan:false))
+                        if searched.count+assessed.count>count {
+                            let extra=candidateContext(baseline:baseline)
+                            loop=LoopWatch()
+                            messages.append(["role":"user","content":"上一次操作重复，已改用其他检索词。优先从本轮有来源的候选中重新选择，按真实 ID 和数值权重调用 assemble_recipe。"+encodeString(["本轮候选":extra] as [String:Any])])
+                            continue
+                        }
+                    }
+                    if assembledIDs.isEmpty && (reviewedDraft != nil || (!research && !savedCandidates.isEmpty)) { try saveProgressAtLimit() }
+                    stage="补搜后仍未收到有效草案 · 未定稿"
+                    store.log("组装",stage)
                     return
                 }
             }
@@ -537,7 +548,8 @@ import Combine
                 } catch is CancellationError { throw CancellationError() }
                 catch {
                     if proving || (name == "generate_test" && attempts>0) {
-                        stage="已暂停自动测图，先检查记录与网关账单"
+                        if attempts>0 { store.log("未定稿","已发出的请求可能计费。未自动重发生图请求。") }
+                        stage="实测未完成 · 未定稿"
                         throw error
                     }
                     if name == "assemble_recipe" && (tuningBase != nil || lockedBase?.artists.contains(where:{$0.locked==true}) == true) {
@@ -1139,6 +1151,7 @@ import Combine
                                                    secondary:choice.secondary,server:test.comparison?.summary,
                                                    best:bestImage,bestID:prior?.id,repair:proving)
             guard current(), excluded==store.learning.skip else { throw CancellationError() }
+            test.excludeFromLearning = !useMemory
             if useMemory { test.visualLesson=lesson }
             if rating?.passes==true && (!proving || allowsSolo(base) || test.recipe.artists.count>=2) {
                 test.proofReference=referenceHash
@@ -1213,6 +1226,7 @@ import Combine
             store.state.images[i].fusionReview=test.fusionReview
             store.state.images[i].comparisonKey=test.comparisonKey
             store.state.images[i].proofReference=test.proofReference
+            store.state.images[i].excludeFromLearning=test.excludeFromLearning
             store.state.images[i].visualStatus=test.visualStatus
             store.state.images[i].styleTags=test.styleTags
             store.save()
@@ -1724,7 +1738,8 @@ extension AgentEngine {
             try await replenish(axis:"",hint:terms.map(\.label).joined(separator:" "),original:photo,settings:s)
         }
         if scoresByName.isEmpty || verifiedIDs.count<goal || !cross {
-            stageLeads(reserves.shortlist(max(16,s.evo.fusionMode.limit*2),allowDan:false))
+            let leads=reserves.shortlist(reserves.size,allowDan:false).filter { !excludedArtists.contains($0.key) }
+            stageLeads(Array(leads.prefix(max(16,s.evo.fusionMode.limit*2))))
         }
         if cross {
             context["画风核验"]=scoresByName.values.sorted { $0.total>$1.total }.map {
@@ -1909,7 +1924,7 @@ extension AgentEngine {
             discoverySummary+="\n补搜 "+names+" · "+counts.joined(separator:" · ")
         }
         if cross {
-            let pending=reserves.shortlist(reserves.size,allowDan:true).filter { !assessed.contains($0.key) }
+            let pending=reserves.shortlist(reserves.size,allowDan:true).filter { !assessed.contains($0.key) && !excludedArtists.contains($0.key) }
             if !pending.isEmpty {
                 _=try await verifyCandidates(Array(pending.prefix(s.evo.verifyCount)).map(\.tag),reference:original,settings:s)
             }
@@ -1993,7 +2008,10 @@ extension AgentEngine {
     private func proveRecipe(_ first:Recipe,original:UIImage,settings s:Settings) async throws -> String {
         try ensureRun(s)
         guard let reference=store.proofDigest else { return "未定稿 · 参考图无法校验" }
-        guard !readKey("nai").isEmpty else { return "草案已保存 · 请配置 NAI 密钥后实测" }
+        guard !readKey("nai").isEmpty else {
+            store.notice="草案已保存。请在连接与参数中填写 NAI 密钥，再点继续优化进行实测。"
+            return "草案已保存 · 请配置 NAI 密钥后实测"
+        }
         let review=s.visualChoice ?? VisualChoice(s,secondary:false)
         _=try review.resolve(s,read:readKey)
         let automatic=s.automatedTests && URL(string:s.naiBase)?.host?.lowercased() != "image.novelai.net"

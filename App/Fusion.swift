@@ -133,7 +133,7 @@ struct FusionReview:Codable,Equatable {
     static func best(in images:[TestImage],key:String?,excluding:UUID?=nil)->TestImage? {
         guard let key else { return nil }
         let history=images.filter { $0.id != excluding && $0.comparisonKey==key && $0.usableForAnalysis &&
-            $0.origin?.optedOut != true && $0.fusionReview?.valid==true }
+            $0.excludeFromLearning != true && $0.origin?.optedOut != true && $0.fusionReview?.valid==true }
         if let current=history.first,let r=current.fusionReview {
             if ["first","better"].contains(r.change) { return current }
             if let winner=history.first(where:{$0.id==r.bestID}) { return winner }
@@ -155,7 +155,7 @@ struct FusionTrial:Codable,Identifiable {
         styles.count<=14 && Set(styles).isSubset(of:LearningRules.styles)
     }
     init?(_ test:TestImage,library:[ArtistRecord]) {
-        guard test.usableForAnalysis, test.origin?.optedOut != true,let rating=test.fusionReview,rating.valid else { return nil }
+        guard test.usableForAnalysis, test.excludeFromLearning != true, test.origin?.optedOut != true,let rating=test.fusionReview,rating.valid else { return nil }
         id=test.id
         artists=LearnedArtist.resolve(test.recipe.artists,library:library)
         scores=rating.scores
