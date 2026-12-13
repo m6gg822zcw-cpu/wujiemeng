@@ -664,6 +664,7 @@ extension PanelAndSelectionTests {
         store.replaceReference(newRef)
         XCTAssertNil(store.currentRecipeID)
         XCTAssertEqual(store.goal,"")
+        store.settings.evo.publicSearch=false // Isolate panel fixtures from network discovery.
         store.settings.model = "lead-fixture"
         store.settings.naiModel = "nai-diffusion-4-5-curated"
         store.settings.useModelCache = false
@@ -2033,7 +2034,8 @@ final class DiscoveryTests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testGeneratedImageReviewReplacesOneArtistThenCertifiesOnlyPassingRecipe() async throws {
-        for serverOnly in [false,true] {
+        for (serverOnly,firstGrade,swaps) in [(false,60,1),(true,60,1),(true,35,3),(false,72,2),(true,84,1)] {
+            let web=FixtureResearchLoader()
             let store=StudioStore()
             let old=store.settings,goal=store.goal,selection=store.currentRecipeID
             defer { store.settings=old; store.goal=goal; store.currentRecipeID=selection; MockProtocol.handler=nil }
@@ -2041,6 +2043,8 @@ extension RecipeWorkflowTests {
             s.inference=InferenceConnection()
             s.danbooru=DanPreferences(enabled:false)
             s.evo.webDiscovery=false
+            s.evo.publicSearch=swaps>1
+            s.evo.adaptiveSwap=firstGrade != 60
             s.evo.planStyle=false
             s.automaticParameters=false
             s.model="fixture"
@@ -2066,8 +2070,8 @@ extension RecipeWorkflowTests {
                 if n>1 {
                     var payload:[String:Any]=["quality":"pass","strengths":"颜色","weaknesses":"线条","next":"检查细线","issue":"hard_edges"]
                     // First response lacks scores. Review the same PNG without paying for another render.
-                    if n>2 { payload["scores"]=[Int](repeating:generated==1 ? 60:95,count:12) }
-                    if generated==2 { payload["best_scores"]=[Int](repeating:60,count:12) }
+                    if n>2 { payload["scores"]=[Int](repeating:generated==1 ? firstGrade:95,count:12) }
+                    if generated==2 { payload["best_scores"]=[Int](repeating:firstGrade,count:12) }
                     let content=String(decoding:try JSONSerialization.data(withJSONObject:payload),as:UTF8.self)
                     return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":content]]]]))
                 }
@@ -2092,12 +2096,12 @@ extension RecipeWorkflowTests {
                 let chosen=serverOnly ? old : Array(extra.prefix(1))+Array(old.prefix(2))
                 return try self.reply("assemble_recipe",["name":"new","scene":"rain","artists":chosen.map { ["id":$0["id"] as? String ?? "","weight":1.1] as [String:Any] }])
             }
-            let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),readKey:{_ in "fixture"})
+            let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),researchLoader:web,readKey:{_ in "fixture"})
             agent.start()
             for _ in 0..<250 where agent.running { try await Task.sleep(nanoseconds:50_000_000) }
             XCTAssertFalse(agent.running)
             XCTAssertEqual(store.recipe?.artists.count,3,store.notice)
-            XCTAssertEqual(store.state.artists.count,4,agent.stage+" "+store.notice)
+            XCTAssertEqual(store.state.artists.count,3+swaps,agent.stage+" "+store.notice)
             XCTAssertEqual(agent.attempts,2,agent.stage+" "+store.notice)
             XCTAssertEqual(generated,2)
             XCTAssertEqual(n,4)
@@ -2108,7 +2112,11 @@ extension RecipeWorkflowTests {
             XCTAssertEqual(last.recipe.id,final.id)
             XCTAssertEqual(last.seed,first.seed)
             XCTAssertEqual(last.recipe.artists.map(\.weight),first.recipe.artists.map(\.weight))
-            XCTAssertEqual(zip(last.recipe.artists,first.recipe.artists).filter{$0.0.id != $0.1.id}.count,1)
+            XCTAssertEqual(zip(last.recipe.artists,first.recipe.artists).filter{$0.0.id != $0.1.id}.count,swaps)
+            XCTAssertEqual(web.readCount>0,swaps>1)
+            XCTAssertEqual(last.recipe.parentID,first.recipe.id)
+            XCTAssertEqual(last.recipe.scene,first.recipe.scene)
+            XCTAssertEqual(last.negative,first.negative)
             XCTAssertEqual(last.fusionReview?.bestID,first.id)
             XCTAssertTrue(store.state.logs.contains { $0.kind=="自动补搜" })
             XCTAssertTrue(store.proofLabel(final).contains("最终配方"),agent.stage)
@@ -2372,3 +2380,138 @@ extension RecipeWorkflowTests {
         await store.flush()
     }
 }
+
+@MainActor private final class FixtureResearchLoader:ResearchLoading {
+    var engines=[ResearchProvider]()
+    var readCount=0
+    func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
+        engines.append(engine)
+        if engine == .bing { throw StudioError("offline") }
+        return [ResearchHit(title:"paint",url:URL(string:"https://example.org/source")!,
+                            snippet:"artist:not_on_page",engine:engine.rawValue)]
+    }
+    func read(_ url:URL) async throws -> ResearchPage {
+        readCount+=1
+        let names=(1...10).map { "1.2::artist:studio_fixture_\($0)::" }
+        return ResearchPage(url:url,text:names.joined(separator:", ")+"\nnegative: artist:unwanted")
+    }
+}
+
+final class PublicResearchTests:XCTestCase {
+    func testAdaptiveScopeHonorsLocksAndBestScores() throws {
+        let row=["核心","辅助","氛围","辅助","细节"].enumerated().map {
+            ArtistWeight(id:UUID(),weight:1,locked:$0.offset==1,role:$0.element)
+        }
+        func plan(_ score:Int,stale:Int=0,enabled:Bool=true)->[Int] {
+            var v=Array(repeating:score,count:12)
+            v[1]=score-1
+            return ArtistRevision.plan(row,scores:v,fallback:"眼睛",stale:stale,adaptive:enabled).positions
+        }
+        XCTAssertEqual(plan(88),[4])
+        XCTAssertEqual(plan(72).count,2)
+        XCTAssertEqual(Set(plan(32)),Set([0,2,3,4]))
+        XCTAssertEqual(plan(82,stale:2).count,2)
+        XCTAssertEqual(plan(82,stale:4).count,4)
+        XCTAssertEqual(plan(32,enabled:false),[4])
+        XCTAssertTrue(ArtistRevision.plan([row[1]],scores:nil,fallback:"其他",stale:0,adaptive:true).positions.isEmpty)
+        let old=try JSONDecoder().decode(EvolutionOptions.self,from:Data(#"{"mode":"standard","budget":0,"cross":false,"track":false,"sync":false,"webDiscovery":false}"#.utf8))
+        XCTAssertFalse(old.allowsSearch)
+        XCTAssertTrue(EvolutionOptions().allowsSearch)
+    }
+
+    func testPublicQueryAndDestinationValidation() throws {
+        XCTAssertNotNil(PublicDiscovery.query("NovelAI V4.5 水彩 光沢 painterly"))
+        XCTAssertNotNil(PublicDiscovery.query("低饱和 透明感 イラスト"))
+        for q in ["sk-private","https://example.com","name@example.com","password key","secret token","line\nkey",String(repeating:"x",count:100)] {
+            XCTAssertNil(PublicDiscovery.query(q),q)
+        }
+        for s in ["file:///tmp/doc","http://example.org","https://127.0.0.1/x","https://[::1]","https://device.local/x","https://name:pwd@example.com","https://danbooru.donmai.us/posts/2","https://a.example.org/doc?token=private"] {
+            XCTAssertNil(PublicDiscovery.target(s),s)
+        }
+        let plain="https://example.org/atelier"
+        let encoded=Data(plain.utf8).base64EncodedString().replacingOccurrences(of:"=",with:"")
+        XCTAssertEqual(PublicDiscovery.target("https://www.bing.com/ck/a?u=a1"+encoded)?.absoluteString,plain)
+        let redirected="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fatelier"
+        XCTAssertEqual(PublicDiscovery.target(redirected)?.absoluteString,plain)
+        let rows=[["title":"a","url":plain],["title":"b","url":redirected],["title":"c","url":"https://localhost"]]
+        XCTAssertEqual(PublicDiscovery.hits(rows,engine:.duck).count,1)
+    }
+
+    @MainActor func testSearchResultDOMInReadOnlyWebView() async throws {
+        let config=WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript=false
+        config.websiteDataStore = .nonPersistent()
+        let view=WKWebView(frame:CGRect(x:0,y:0,width:320,height:640),configuration:config)
+        view.loadHTMLString("""
+        <ul><li class="b_algo"><h2><a href="https://example.org/a">Line Art</a></h2>
+        <div class="b_caption"><p>Thin lines</p></div></li></ul>
+        <div class="result"><a class="result__a" href="https://example.org/b">Painting</a>
+        <div class="result__snippet">Watercolor</div></div>
+        <script>document.body.innerHTML='';</script>
+        """,baseURL:URL(string:"https://www.bing.com/search"))
+        for _ in 0..<250 where view.isLoading || view.url==nil { try await Task.sleep(nanoseconds:100_000_000) }
+        let output=try await view.callAsyncJavaScript(PublicDiscovery.resultsJS,arguments:[:],in:nil,contentWorld:.defaultClient)
+        let rows=try XCTUnwrap(output as? [[String:String]])
+        let hits=PublicDiscovery.hits(rows,engine:.bing)
+        XCTAssertEqual(hits.map(\.title),["Line Art","Painting"])
+        XCTAssertEqual(hits.map(\.snippet),["Thin lines","Watercolor"])
+    }
+
+    @MainActor func testSearchFallbackSourceBindingAndToolCache() async throws {
+        let store=StudioStore()
+        let previous=store.settings
+        defer { store.settings=previous }
+        var settings=Settings()
+        settings.evo.publicSearch=true
+        store.settings=settings
+        let fixture=FixtureResearchLoader()
+        let engine=AgentEngine(store:store,browser:BrowserEngine(),researchLoader:fixture)
+        let q=["query":"watercolor イラスト"]
+        let raw=try await engine.execute("search_web",args:q,settings:settings)
+        let result=try XCTUnwrap((raw.payload["results"] as? [[String:String]])?.first)
+        let id=try XCTUnwrap(result["id"])
+        _=try await engine.execute("search_web",args:q,settings:settings)
+        XCTAssertEqual(fixture.engines,[.bing,.duck])
+        XCTAssertEqual(fixture.readCount,0)
+        do { _=try await engine.execute("read_web_result",args:["id":"fake"],settings:settings);XCTFail("invented ID") } catch {}
+        let read=try await engine.execute("read_web_result",args:["id":id],settings:settings)
+        _=try await engine.execute("read_web_result",args:["id":id],settings:settings)
+        XCTAssertEqual(fixture.readCount,1)
+        let list=try XCTUnwrap(read.payload["artists"] as? [[String:Any]])
+        XCTAssertEqual(list.count,10)
+        XCTAssertTrue(list.allSatisfy { ($0["tag"] as? String)?.hasPrefix("artist:studio_fixture_")==true })
+        XCTAssertTrue(list.allSatisfy { $0["source"] as? String=="https://example.org/source" })
+        XCTAssertTrue(store.state.artists.isEmpty)
+        let names=AgentEngine.tools.compactMap { ($0["function"] as? [String:Any])?["name"] as? String }
+        XCTAssertTrue(names.contains("search_web") && names.contains("read_web_result"))
+        store.settings.evo.publicSearch=false
+        do { _=try await engine.execute("search_web",args:q,settings:settings);XCTFail("disabled") } catch {}
+    }
+
+    func testSearchRejectsNegativeAndUnmarkedTags() throws {
+        let url=try XCTUnwrap(URL(string:"https://example.org/style"))
+        let excerpt="studios, -0.5::artist:bad::, 1.1::artist:good_name::, artist:good_name\nNegative prompt\nartist:ignore\nPositive: artist:another"
+        let rows=PublicDiscovery.artists(excerpt,url:url,focus:"线条")
+        XCTAssertEqual(rows.map(\.tag),["artist:good_name","artist:another"])
+    }
+}
+
+#if targetEnvironment(simulator)
+extension PublicResearchTests {
+    @MainActor func testPublicSearchAvailability() async throws {
+        // Independent of the deterministic contract tests. No accounts or application inputs.
+        let session=ResearchSession(loader:PublicReader())
+        let hits=try await session.search("watercolor illustration museum collection",provider:.automatic)
+        guard !hits.isEmpty else { throw XCTSkip("Both public engines returned no usable results on this simulator") }
+        for hit in hits.prefix(2) {
+            if let article=try? await session.article(hit.id) {
+                XCTAssertFalse(article.text.isEmpty)
+                XCTAssertTrue(PublicDiscovery.allowed(article.url))
+                print("Public search and source read:",hit.engine,article.url.host ?? "",hits.count)
+                return
+            }
+        }
+        throw XCTSkip("Search returned results but the sampled sites were unreadable on the runner")
+    }
+}
+#endif

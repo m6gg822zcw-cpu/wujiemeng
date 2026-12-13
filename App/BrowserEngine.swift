@@ -530,3 +530,204 @@ extension BrowserEngine {
         return result
     }
 }
+
+// Read-only public research runs outside both the user's browser and the interactive atlas.
+enum ResearchProvider:String,CaseIterable,Codable {
+    case automatic="自动切换", bing="必应", duck="DuckDuckGo"
+    var order:[Self] { self == .automatic ? [.bing,.duck]:[self] }
+    func url(_ query:String)->URL? {
+        var parts=URLComponents()
+        parts.scheme="https"
+        parts.host=self == .duck ? "html.duckduckgo.com":"www.bing.com"
+        parts.path=self == .duck ? "/html/":"/search"
+        parts.queryItems=[URLQueryItem(name:"q",value:query)]
+        let encoded=parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B")
+        parts.percentEncodedQuery=encoded
+        return parts.url
+    }
+}
+
+struct ResearchHit {
+    let title:String
+    let url:URL
+    let snippet:String
+    let engine:String
+    var id:String { String(ModelCache.digest(Data(url.absoluteString.utf8)).prefix(16)) }
+    var payload:[String:String] {
+        ["id":id,"title":title,"url":url.absoluteString,"snippet":snippet,"engine":engine]
+    }
+}
+
+enum PublicDiscovery {
+    static func query(_ raw:String)->String? {
+        guard raw.utf8.count<=300,raw.rangeOfCharacter(from:.controlCharacters)==nil else { return nil }
+        let q=raw.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
+        guard (2...96).contains(q.count),q.split(separator:" ").count<=14,
+              q.range(of:#"^[\p{L}\p{M}\p{N} ._+'()「」\-]+$"#,options:.regularExpression) != nil,
+              q.range(of:#"(?i)(?:\b(?:bearer|password|authorization|token|secret|api[ _-]?key)\b|sk[-_]|[a-z0-9_-]{30,}|[0-9]{8,}|密钥|口令|密码|https?[\s.]|www\.|\.[a-z]{2,}\b)"#,options:.regularExpression)==nil else { return nil }
+        return q
+    }
+    static func allowed(_ u:URL)->Bool {
+        guard u.scheme?.lowercased()=="https",u.user==nil,u.password==nil,u.port==nil || u.port==443,
+              u.absoluteString.utf8.count<=1600,let host=u.host?.lowercased(),!DanAPI.isDan(u),
+              host.range(of:#"^(?:[a-z0-9][a-z0-9\-]*\.)+[a-z][a-z0-9\-]*$"#,options:.regularExpression) != nil,
+              ![".local",".lan",".internal",".localhost",".home",".arpa",".onion",".invalid",".test"].contains(where:{host.hasSuffix($0)}),
+              u.absoluteString.range(of:#"(?i)[?&](?:key|sig|token|secret|access_token|auth|password|api_key|signature|x-amz-signature)="#,options:.regularExpression)==nil else { return false }
+        return true
+    }
+    static func target(_ link:String)->URL? {
+        guard link.utf8.count<=4096,var p=URLComponents(string:link),let h=p.host?.lowercased() else { return nil }
+        func belongs(_ name:String)->Bool { h==name || h.hasSuffix("."+name) }
+        var destination=p.url
+        if belongs("duckduckgo.com") {
+            guard let target=p.queryItems?.first(where:{$0.name=="uddg"})?.value else { return nil }
+            destination=URL(string:target)
+        } else if belongs("bing.com") {
+            guard p.path=="/ck/a",var field=p.queryItems?.first(where:{$0.name=="u"})?.value else { return nil }
+            if field.hasPrefix("a1") {
+                field=String(field.dropFirst(2)).replacingOccurrences(of:"-",with:"+").replacingOccurrences(of:"_",with:"/")
+                field+=String(repeating:"=",count:(4-field.count%4)%4)
+                guard let bytes=Data(base64Encoded:field),let decoded=String(data:bytes,encoding:.utf8) else { return nil }
+                field=decoded
+            }
+            destination=URL(string:field)
+        }
+        guard let url=destination,allowed(url),let resolved=URLComponents(url:url,resolvingAgainstBaseURL:false) else { return nil }
+        p=resolved
+        p.fragment=nil
+        if let items=p.queryItems {
+            let retained=items.filter { !$0.name.lowercased().hasPrefix("utm_") && !["fbclid","gclid"].contains($0.name) }
+            if items.count != retained.count { p.queryItems=retained.isEmpty ? nil:retained }
+        }
+        return p.url
+    }
+    static func hits(_ rows:[[String:String]],engine:ResearchProvider)->[ResearchHit] {
+        var seen=Set<String>(),result=[ResearchHit]()
+        for row in rows.prefix(35) {
+            guard let url=target(row["url"] ?? ""),let title=row["title"], !title.isEmpty,
+                  seen.insert(ArtistSource.addressKey(url.absoluteString)).inserted else { continue }
+            result.append(ResearchHit(title:String(title.prefix(120)),url:url,snippet:String((row["snippet"] ?? "").prefix(220)),engine:engine.rawValue))
+            if result.count==8 { break }
+        }
+        return result
+    }
+    // Search snippets never qualify as artist evidence. Read the destination first.
+    static func artists(_ text:String,url:URL,focus:String)->[ArtistLead] {
+        guard allowed(url) else { return [] }
+        var seen=Set<String>(),rows=[ArtistLead]()
+        let pattern=#"(?i)(?<![\p{L}\p{N}_])artist:\s*([\p{L}\p{N}_.+!~\-]+(?:[ _]?\([\p{L}\p{N}_ .\-]+\))?)"#
+        guard let re=try? NSRegularExpression(pattern:pattern) else { return [] }
+        var negative=false
+        for segment in text.prefix(48000).split(whereSeparator:{$0.isNewline}).prefix(1000) {
+            let line=String(segment.prefix(2000))
+            let lower=line.lowercased()
+            if lower.hasPrefix("positive") || lower.hasPrefix("正面") || lower.hasPrefix("正向") { negative=false }
+            if lower.contains("negative") || lower.contains("负向") || lower.contains("负面") || lower.contains("反向提示") { negative=true;continue }
+            guard !negative,lower.contains("artist:") else { continue }
+            let ns=line as NSString
+            for m in re.matches(in:line,range:NSRange(location:0,length:ns.length)) {
+                let before=ns.substring(to:m.range.location)
+                if before.range(of:#"-\s*\d+(?:\.\d+)?\s*::\s*$"#,options:.regularExpression) != nil { continue }
+                let name=ns.substring(with:m.range(at:1)).trimmingCharacters(in:CharacterSet(charactersIn:"."))
+                guard let lead=ArtistLead(name,channel:.web,source:url.absoluteString,focus:focus,
+                      evidence:"网页正文 · "+ns.substring(with:m.range)),seen.insert(lead.key).inserted else { continue }
+                rows.append(lead)
+                if rows.count>=16 { return rows }
+            }
+        }
+        return rows
+    }
+    static let resultsJS = #"""
+    const clean=(s,n)=>(s||'').replace(/\s+/g,' ').trim().slice(0,n);
+    const nodes=document.querySelectorAll('li.b_algo h2 a, .b_algo h2 a, #b_results h2 a, .result__a, .result-link, [data-testid="result-title-a"]');
+    return Array.from(nodes).slice(0,35).map(a=>{
+        let row=a.closest('.b_algo,.result,article,tr');
+        let note=row?.querySelector('.b_caption p,.b_lineclamp2,.result__snippet,[data-testid="result-snippet"]');
+        return {url:a.href||'',title:clean(a.textContent,120),snippet:clean(note?.textContent,220)};
+    });
+    """#
+}
+
+struct ResearchPage {
+    let url:URL
+    let text:String
+}
+
+@MainActor protocol ResearchLoading {
+    func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit]
+    func read(_ url:URL) async throws -> ResearchPage
+}
+
+@MainActor final class PublicReader:NSObject,ResearchLoading,WKNavigationDelegate {
+    private var loaded=false
+    private var failed=false
+    private var engineDomain:String?
+    private lazy var web:WKWebView = {
+        let c=WKWebViewConfiguration()
+        c.websiteDataStore = .nonPersistent()
+        c.defaultWebpagePreferences.allowsContentJavaScript=false
+        c.preferences.javaScriptCanOpenWindowsAutomatically=false
+        let w=WKWebView(frame:CGRect(x:0,y:0,width:1024,height:760),configuration:c)
+        w.navigationDelegate=self
+        return w
+    }()
+    private var active:WKNavigation?
+    private func canRead(_ url:URL)->Bool {
+        guard PublicDiscovery.allowed(url),let h=url.host?.lowercased() else { return false }
+        guard let domain=engineDomain else { return true }
+        return h==domain || h.hasSuffix("."+domain)
+    }
+    func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping (WKNavigationActionPolicy)->Void) {
+        guard action.targetFrame?.isMainFrame==true,action.request.httpMethod=="GET",
+              let u=action.request.url,canRead(u) else {
+            if action.targetFrame?.isMainFrame==true { failed=true }
+            decisionHandler(.cancel);return
+        }
+        decisionHandler(.allow)
+    }
+    func webView(_ webView:WKWebView,decidePolicyFor response:WKNavigationResponse,decisionHandler:@escaping (WKNavigationResponsePolicy)->Void) {
+        guard let r=response.response as? HTTPURLResponse,let u=r.url,canRead(u),(200...299).contains(r.statusCode),
+              r.expectedContentLength<4_000_000,
+              ["text/html","text/plain","text/markdown","application/xhtml+xml"].contains(r.mimeType ?? "") else {
+            if response.isForMainFrame { failed=true }
+            decisionHandler(.cancel);return
+        }
+        decisionHandler(.allow)
+    }
+    func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
+        if active===navigation { loaded=true }
+    }
+    func webView(_ webView:WKWebView,didFail navigation:WKNavigation!,withError error:Error) {
+        if active===navigation { failed=true }
+    }
+    func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
+        if active===navigation { failed=true }
+    }
+    func webViewWebContentProcessDidTerminate(_ webView:WKWebView) { failed=true }
+    private func load(_ url:URL,domain:String?) async throws -> URL {
+        try Task.checkCancellation()
+        engineDomain=domain
+        guard canRead(url) else { throw StudioError("仅支持公开 HTTPS 页面") }
+        loaded=false;failed=false
+        active=web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:7))
+        defer { active=nil;web.stopLoading() }
+        for _ in 0..<75 {
+            try await Task.sleep(nanoseconds:100_000_000)
+            if failed { break }
+            if loaded,let current=web.url,canRead(current) { return current }
+        }
+        throw StudioError("公开网页超时或无法读取")
+    }
+    func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
+        guard let url=engine.url(query) else { return [] }
+        _=try await load(url,domain:engine == .duck ? "duckduckgo.com":"bing.com")
+        let raw=try await web.callAsyncJavaScript(PublicDiscovery.resultsJS,arguments:[:],in:nil,contentWorld:.defaultClient)
+        return PublicDiscovery.hits(raw as? [[String:String]] ?? [],engine:engine)
+    }
+    func read(_ url:URL) async throws -> ResearchPage {
+        let source=try await load(url,domain:nil)
+        let body=try await web.callAsyncJavaScript("return (document.body?.innerText||'').slice(0,48000);",arguments:[:],in:nil,contentWorld:.defaultClient)
+        guard let text=body as? String, !text.isEmpty,web.url==source else { throw StudioError("网页正文不可读") }
+        return ResearchPage(url:source,text:text)
+    }
+}

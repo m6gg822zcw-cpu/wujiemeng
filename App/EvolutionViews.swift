@@ -8,11 +8,12 @@ struct EvolutionView:View {
     var body:some View {
         Form {
             FusionControls(store:store)
+            DiscoveryControls(store:store)
             Section("多源画师检索") {
                 Toggle("自动查法典和社区画师串",isOn:Binding(get:{ store.settings.evo.webDiscovery ?? true },set:{ store.settings.evo.webDiscovery=$0 }))
                 Toggle("缺少画风词时先看图提词",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
                 Toggle("允许单画师定稿",isOn:Binding(get:{ store.settings.evo.solo ?? false },set:{ store.settings.evo.solo=$0 }))
-                Text("独立反推会查本机资料。联网检索只用预设画风词查法典，读取同代社区配方。启用 D 站后还会按风格查近期作品。同图授权单独管理。").font(.footnote).foregroundStyle(.secondary)
+                Text("独立反推会查本机资料。法典检索按画风词查找同代社区配方，可与全网检索分别开关。启用 D 站后还会按风格查近期作品。同图授权单独管理。").font(.footnote).foregroundStyle(.secondary)
                 Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。按融合模式选择互补画师，未匹配时补搜其他来源并换画师。反推须实测达标才能定稿，未指定复盘模型时由主模型对比原图与测图。").font(.footnote).foregroundStyle(.secondary)
             }
             Section("画师交叉核验") {
@@ -243,5 +244,43 @@ struct ContributionPanel:View {
                 }
             }
         }
+    }
+}
+
+private struct DiscoveryControls:View {
+    @ObservedObject var store:StudioStore
+    private var options:EvolutionOptions { store.settings.evo }
+    var body:some View {
+        Section {
+            Toggle(isOn:Binding(get:{ options.allowsSearch },set:{ store.settings.evo.publicSearch=$0 })) {
+                Label("允许模型全网检索",systemImage:"globe.asia.australia")
+            }
+            if options.allowsSearch {
+                Picker("搜索引擎",selection:Binding(get:{ options.searchEngine ?? .automatic },set:{ store.settings.evo.searchEngine=$0 })) {
+                    ForEach(ResearchProvider.allCases,id:\.self) { provider in
+                        Text(provider.rawValue).tag(provider)
+                    }
+                }
+                Text("自动模式先查必应，无可读结果时再查 DuckDuckGo。手机会将公开关键词发送到搜索引擎，并读取结果网页。搜索不附带参考图和 API 密钥，相关网页摘要可能发送给主模型。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Toggle("按实测分数选择换人范围",isOn:Binding(get:{ options.adaptiveSwap ?? true },set:{ store.settings.evo.adaptiveSwap=$0 }))
+            if options.adaptiveSwap ?? true {
+                DisclosureGroup("低分时怎么换画师") {
+                    LabeledContent("低于 60 分",value:"重选全部未锁定画师")
+                    LabeledContent("60 至不足 78 分",value:"优先换约一半")
+                    LabeledContent("78 分及以上",value:"优先修正最弱项")
+                    Text("有三项低于 75 分或连续两次无改善会扩大替换范围。连续四次无改善且最佳分低于 85 时重选全组。按最佳配方判断，锁定画师和原位置权重保持不变。候选不足时只替换有来源的部分。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("每次替换一位未锁定画师，保留其余位置和原有权重。").font(.footnote).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("全网搜索与实测优化")
+        } footer: {
+            Text("搜索和对比会增加任务用时。模型调用和自动测图受下方预算约束。")
+        }
+        .disabled(store.busy)
     }
 }

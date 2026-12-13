@@ -98,16 +98,65 @@ enum Substitute {
         return Array(priority.filter { seen.insert($0.word).inserted }.prefix(2))
     }
 
-    static func position(_ artists:[ArtistWeight],axis:String,stale:Int)->Int? {
-        let role:String
+    static func role(_ axis:String)->String {
         switch axis {
-        case "面部","比例","线条":role="核心"
-        case "眼睛","头发","皮肤","材质":role="细节"
-        case "背景","光影","后期":role="氛围"
-        default:role="辅助"
+        case "面部","比例","线条":return "核心"
+        case "眼睛","头发","皮肤","材质":return "细节"
+        case "背景","光影","后期":return "氛围"
+        default:return "辅助"
         }
+    }
+    static func position(_ artists:[ArtistWeight],axis:String,stale:Int)->Int? {
+        let role=Self.role(axis)
         let eligible=artists.indices.filter { artists[$0].locked != true }
         let slots=eligible.filter{artists[$0].role==role}+eligible.filter{artists[$0].role != role}
         return slots.isEmpty ? nil:slots[(stale/2)%slots.count]
+    }
+}
+
+// Decide against the standing winner. A bad challenger must not erase a good baseline.
+struct ArtistRevision {
+    let positions:[Int]
+    let axes:[String]
+    let reason:String
+    static func plan(_ artists:[ArtistWeight],scores:[Int]?,fallback:String,stale:Int,adaptive:Bool)->Self {
+        let open=artists.indices.filter { artists[$0].locked != true }
+        guard let first=Substitute.position(artists,axis:fallback,stale:stale) else {
+            return Self(positions:[],axes:[],reason:"全部锁定")
+        }
+        guard adaptive,let values=scores,FusionReview.checked(values),open.count>1 else {
+            return Self(positions:[first],axes:[fallback],reason:"单项调整")
+        }
+        let total=FusionReview.total(values)
+        let weak=values.filter { $0<75 }.count
+        let rebuild=total<60 || (stale>=4 && total<85)
+        let group=total<78 || weak>=3 || stale>=2
+        let count=rebuild ? open.count : (group ? max(2,(open.count+1)/2) : 1)
+        let ranked=values.indices.sorted { a,b in values[a]==values[b] ? a<b : values[a]<values[b] }
+        var slots=[Int](),axes=[String]()
+        var seen=Set<String>()
+        for k in ranked {
+            let axis=StyleMatch.axes[k]
+            let role=Substitute.role(axis)
+            guard seen.insert(role).inserted else { continue }
+            let matching=open.filter { artists[$0].role==role && !slots.contains($0) }
+            if !matching.isEmpty {
+                slots.append(matching[(stale/2)%matching.count])
+                axes.append(axis)
+            } else if slots.isEmpty {
+                slots.append(first)
+                axes.append(axis)
+            }
+            if slots.count>=count { break }
+        }
+        let rest=open.filter { !slots.contains($0) }
+        for p in rest where slots.count<count {
+            let k=ranked.first { Substitute.role(StyleMatch.axes[$0])==artists[p].role } ?? ranked[slots.count % ranked.count]
+            slots.append(p)
+            axes.append(StyleMatch.axes[k])
+        }
+        let strategy=rebuild ? "整组重选":(group ? "分组替换":"单项调整")
+        let why=String(format:"%.1f 分",total)+" · "+String(weak)+" 项偏低 · 连续 "+String(stale)+" 次未改善"
+        return Self(positions:slots,axes:axes,reason:strategy+" · "+why)
     }
 }

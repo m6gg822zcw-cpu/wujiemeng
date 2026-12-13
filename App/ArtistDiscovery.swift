@@ -52,7 +52,7 @@ struct PaintTerm {
 
 struct ArtistLead {
     enum Channel:String,CaseIterable {
-        case atlas="法典",community="社区",local="本机",dan="D 站近期作品",trace="同图线索",server="识图候选"
+        case atlas="法典",community="社区",web="全网",local="本机",dan="D 站近期作品",trace="同图线索",server="识图候选"
     }
     let tag,source,focus,evidence:String
     let channel:Channel
@@ -82,7 +82,7 @@ struct ArtistPool {
     }
     func shortlist(_ count:Int,allowDan:Bool)->[ArtistLead] {
         let known=serverNames
-        let channels:[Channel]=allowDan ? [.atlas,.dan,.community,.local]:[.atlas,.community,.local]
+        let channels:[Channel]=allowDan ? [.atlas,.web,.dan,.community,.local]:[.atlas,.web,.community,.local]
         var external=[ArtistLead](),seen=Set<String>(),out=[ArtistLead]()
         if allowDan,let matched=lanes[.trace]?.first { out.append(matched); seen.insert(matched.key) }
         let lists=channels.map { c in (lanes[c] ?? []).filter { !known.contains($0.key) } }
@@ -213,5 +213,63 @@ struct StyleTrials {
         guard let issue=image.visualLesson?.issue else { repeatIssue=0; return nil }
         repeatIssue=previous==issue ? repeatIssue+1 : 1
         return nil
+    }
+}
+
+// Scope the cache and result IDs to one task. Never reuse the user's leisure-browser session.
+@MainActor final class ResearchSession {
+    private let loader:ResearchLoading
+    private var queries=[String:[ResearchHit]]()
+    private var sources=[String:ResearchHit]()
+    private var documents=[String:ResearchPage]()
+    private var unavailable=Set<String>()
+    private var failures=[ResearchProvider:Int]()
+    private(set) var lastEngine=""
+    private(set) var cacheHit=false
+    init(loader:ResearchLoading) { self.loader=loader }
+
+    func search(_ text:String,provider:ResearchProvider) async throws -> [ResearchHit] {
+        guard let query=PublicDiscovery.query(text) else { throw StudioError("请输入简短的公开画风或画师关键词，不含网址、密钥、个人信息或整段提示词") }
+        let key=provider.rawValue+"|"+query.lowercased()
+        try Task.checkCancellation()
+        if let known=queries[key] { cacheHit=true;lastEngine=known.first?.engine ?? "";return known }
+        cacheHit=false
+        lastEngine=""
+        for engine in provider.order {
+            if provider == .automatic && (failures[engine] ?? 0)>=2 { continue }
+            do {
+                let found=try await loader.results(query,engine:engine)
+                try Task.checkCancellation()
+                guard !found.isEmpty else { continue }
+                failures[engine]=0
+                lastEngine=engine.rawValue
+                queries[key]=found
+                for hit in found { sources[hit.id]=hit }
+                return found
+            } catch is CancellationError { throw CancellationError() }
+            catch { try Task.checkCancellation();failures[engine,default:0]+=1 }
+        }
+        // A network outage must not permanently lock out both providers for later model queries.
+        if provider.order.allSatisfy({ (failures[$0] ?? 0)>=2 }) { failures.removeAll() }
+        queries[key]=[]
+        return []
+    }
+    func article(_ id:String) async throws -> ResearchPage {
+        try Task.checkCancellation()
+        guard let item=sources[id], !unavailable.contains(id) else { throw StudioError("请使用本轮可读取的搜索结果编号") }
+        if let page=documents[id] { return page }
+        do {
+            let page=try await loader.read(item.url)
+            try Task.checkCancellation()
+            guard PublicDiscovery.allowed(page.url) else { throw StudioError("无法核对来源") }
+            if documents.count>=12,let key=documents.keys.first { documents[key]=nil }
+            documents[id]=page
+            return page
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            try Task.checkCancellation()
+            unavailable.insert(id)
+            throw StudioError("该网页无法直接读取，请换其他结果")
+        }
     }
 }

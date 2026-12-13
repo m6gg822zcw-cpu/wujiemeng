@@ -13,6 +13,10 @@ struct EvolutionOptions: Codable, Equatable {
     var track=false
     var budget=0
     var webDiscovery:Bool?
+    var publicSearch:Bool?
+    var searchEngine:ResearchProvider?
+    var adaptiveSwap:Bool?
+    var allowsSearch:Bool { publicSearch ?? webDiscovery ?? true }
     var planStyle:Bool?
     var solo:Bool?
     var blend:BlendMode?

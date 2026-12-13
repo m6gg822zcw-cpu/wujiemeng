@@ -277,7 +277,7 @@ struct Workbench: View {
                     HStack {
                         Label("画风进化",systemImage:"slider.horizontal.3")
                         Spacer()
-                        Text(store.settings.evo.cross ? store.settings.evo.mode.title+" · 已开启" : "核验与经验库").font(.caption)
+                        Text(store.settings.evo.allowsSearch ? "全网检索 · "+store.settings.evo.mode.title : "核验与经验库").font(.caption)
                         Image(systemName:"chevron.right").font(.caption)
                     }.padding(14).background(Theme.panel,in:RoundedRectangle(cornerRadius:16))
                 }.foregroundStyle(Theme.cyan).disabled(store.busy)
@@ -301,11 +301,11 @@ struct Workbench: View {
                     Label("画风蒸馏器 · " + store.settings.naiLabel, systemImage: "paintpalette")
                 }.buttonStyle(.bordered).disabled(store.busy)
                 .sheet(isPresented: $showDistiller) { HuaPiBrowser(store: store, agent: agent) }
-                if store.reference != nil && store.settings.inference != nil {
+                if store.reference != nil {
                     if agent.discoveryRevision == store.referenceRevision && !agent.discoverySummary.isEmpty {
                         Label(agent.discoverySummary,systemImage:"list.bullet.magnifyingglass").font(.footnote).textSelection(.enabled)
                     } else {
-                        Text("使用服务器结果时，先按画风查资料，再独立选画师。继续优化会沿用当前配方。").font(.footnote).foregroundStyle(.secondary)
+                        Text("独立反推先检索画师，再组装并实测。继续优化会沿用当前配方。").font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 Button { agent.start() } label: {
