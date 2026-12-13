@@ -4,11 +4,21 @@ import Combine
 
 @MainActor final class BrowserEngine: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     private var instance: WKWebView?
+    private let makeConfiguration: @MainActor () -> WKWebViewConfiguration
+    init(configuration: @escaping @MainActor () -> WKWebViewConfiguration = { WKWebViewConfiguration() }) {
+        makeConfiguration = configuration
+        super.init()
+    }
     @Published private(set) var requested = false
-    var hasPage: Bool { instance?.url != nil }
+    var hasPage: Bool { hasCurrentDocument }
+    func isShowing(_ source: ArtistSource) -> Bool {
+        guard hasCurrentDocument, navigationFailure.isEmpty, let location=instance?.url else { return false }
+        if source.id == "quicktag" { return location.host == URL(string:source.url)?.host }
+        return ArtistSource.addressKey(location.absoluteString) == ArtistSource.addressKey(source.url)
+    }
     var webView: WKWebView {
         if let instance { return instance }
-        let view = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let view = WKWebView(frame: .zero, configuration: makeConfiguration())
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -29,7 +39,7 @@ import Combine
         pendingContent = PageExpectation()
         evidenceMoment = nil
         extractedURL = ""
-        pendingNavigation = nil
+        if !hasCurrentDocument { pendingNavigation = nil }
         instance?.stopLoading()
         loading = false
     }
@@ -38,13 +48,39 @@ import Combine
         instance?.navigationDelegate = nil
         instance?.uiDelegate = nil
         instance = nil
+        committedNavigation = nil
+        navigationFailure = ""
         requested = false
+        publicVisit = nil
+        displayedReader = nil
+        url = ""
+        error = ""
+        title = "画师法典"
         pendingNavigation = nil
         extractedText = ""
         extractedURL = ""
         Diagnostics.shared.mark("释放法典视图")
     }
-    func attach() { if !requested { requested = true } }
+    var onFirstVisit: (() -> Void)?
+    @Published private(set) var publicVisit: ResearchVisit?
+    // Keep navigation policy active while the last research document is still on screen.
+    private var displayedReader: PublicReader?
+
+    private func announceVisit() {
+        if !requested { requested = true }
+        let reveal = onFirstVisit
+        onFirstVisit = nil
+        reveal?()
+    }
+    func attach() {
+        if publicVisit != nil { publicVisit = nil; displayedReader = nil }
+        announceVisit()
+    }
+    func showPublic(_ visit: ResearchVisit, reader: PublicReader) {
+        displayedReader = reader
+        publicVisit = visit
+        announceVisit()
+    }
     @Published var url = ""
     @Published var title = "画师法典"
     @Published var loading = false
@@ -54,10 +90,17 @@ import Combine
     private var extractedText = ""
     private var extractedURL = ""
     private var pendingNavigation: WKNavigation?
+    private var committedNavigation: WKNavigation?
+    private var navigationFailure = ""
+    private var hasCurrentDocument: Bool {
+        guard let committedNavigation else { return false }
+        return committedNavigation === pendingNavigation
+    }
     private var reloadUsed = false
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         loading = false
+        committedNavigation = nil
         extractedURL = ""
         extractedText = ""
         Diagnostics.shared.mark("网页进程退出")
@@ -65,16 +108,24 @@ import Combine
             reloadUsed = true
             pendingNavigation = webView.reload()
         } else {
-            error = "法典网页进程已退出，请点击刷新"
+            navigationFailure = "法典网页进程已退出，请点击刷新"
+            error = navigationFailure
         }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         pendingNavigation = navigation
+        committedNavigation = nil
+        navigationFailure = ""
         extractedURL = ""
         evidenceMoment = nil
         loading = true
         error = ""
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard pendingNavigation === navigation else { return }
+        committedNavigation = navigation
+        url = webView.url?.absoluteString ?? url
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard pendingNavigation === navigation else { return }
@@ -85,24 +136,34 @@ import Combine
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard pendingNavigation === navigation, (error as NSError).code != NSURLErrorCancelled else { return }
         loading = false
-        self.error = error.localizedDescription
+        navigationFailure = error.localizedDescription
+        self.error = navigationFailure
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard pendingNavigation === navigation, (error as NSError).code != NSURLErrorCancelled else { return }
         loading = false
-        self.error = error.localizedDescription
+        navigationFailure = error.localizedDescription
+        self.error = navigationFailure
     }
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let u = navigationAction.request.url, ["https", "about"].contains(u.scheme ?? "") else {
             decisionHandler(.cancel)
-            error = "仅支持 HTTPS 网页"
+            if navigationAction.targetFrame?.isMainFrame == true { error = "仅支持 HTTPS 网页" }
             return
         }
         if DanAPI.isDan(navigationAction.request.url) {
             decisionHandler(.cancel)
-            error="请从工作台的 D 站入口检索，样图需要先做质量检查"
+            if navigationAction.targetFrame?.isMainFrame == true { error="请从工作台的 D 站入口检索，样图需要先做质量检查" }
             return
+        }
+        decisionHandler(.allow)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame, let reply=response.response as? HTTPURLResponse, reply.statusCode >= 400 {
+            navigationFailure=(reply.url?.host ?? "网站")+" 返回 HTTP "+String(reply.statusCode)
+            error=navigationFailure
         }
         decisionHandler(.allow)
     }
@@ -120,25 +181,33 @@ import Combine
         generation &+= 1
         let epoch = generation
         Diagnostics.shared.mark("打开法典")
+        url = u.absoluteString
+        title = u.host ?? "画师法典"
+        committedNavigation = nil
+        navigationFailure = ""
         loading = true
         error = ""
         extractedURL = ""
         reloadUsed = false
         pendingContent = PageExpectation()
         evidenceMoment = nil
-        pendingNavigation = webView.load(URLRequest(url: u))
-        for _ in 0..<120 {
-            try await Task.sleep(nanoseconds: 250_000_000)
-            guard generation == epoch else { throw CancellationError() }
-            if !loading {
-                if !error.isEmpty { throw StudioError(error) }
-                try await settle("等待网页正文")
-                return
-            }
+        guard let navigation = webView.load(URLRequest(url: u)) else {
+            loading = false
+            error = "无法发起网页请求"
+            throw StudioError(error)
         }
-        webView.stopLoading()
-        loading = false
-        throw StudioError("法典加载超时，可在法典页手动重试或处理验证")
+        pendingNavigation = navigation
+        do {
+            _ = try await waitForPage(PageExpectation(change:.display),stage:"连接 "+(u.host ?? "法典"),
+                                      deadline:.now + .seconds(30))
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            guard generation == epoch else { throw CancellationError() }
+            // A committed page can still become usable after a slow resource or a DOM timeout.
+            if !hasCurrentDocument { webView.stopLoading(); loading = false }
+            self.error = error.localizedDescription
+            throw error
+        }
     }
 
     private func javascript(_ body: String, arguments: [String: Any] = [:]) async throws -> Any? {
@@ -147,6 +216,7 @@ import Combine
 
     func snapshot(query: String = "") async throws -> [String: Any] {
         guard hasPage else { throw StudioError("请先打开法典") }
+        attach()
         let end = ContinuousClock.now + readinessTimeout
         let epoch = generation
         var result: [String:Any]
@@ -157,7 +227,7 @@ import Combine
             }
             let after = try await moment()
             guard generation == epoch else { throw CancellationError() }
-            if !loading, after.ready, !after.busy, after.sameScreen(as:state) {
+            if hasCurrentDocument, after.ready, !after.busy, after.sameScreen(as:state) {
                 result = page
                 evidenceMoment = after
                 pendingContent = PageExpectation()
@@ -183,7 +253,7 @@ import Combine
     func screenshot() async throws -> UIImage {
         try Task.checkCancellation()
         let bounds = webView.bounds
-        guard webView.window != nil, !webView.isLoading, bounds.width >= 50, bounds.height >= 50,
+        guard webView.window != nil, hasCurrentDocument, bounds.width >= 50, bounds.height >= 50,
               bounds.width.isFinite, bounds.height.isFinite else { throw StudioError("法典页面尚未就绪") }
         let expected = evidenceMoment
         let epoch = generation
@@ -201,7 +271,7 @@ import Combine
         let after = try await moment(visual:true)
         try Task.checkCancellation()
         guard generation == epoch else { throw CancellationError() }
-        guard !loading, !after.busy, after.ready, after.imagesReady, after.sameScreen(as:state), after.media == state.media else {
+        guard hasCurrentDocument, !after.busy, after.ready, after.imagesReady, after.sameScreen(as:state), after.media == state.media else {
             throw StudioError("截图时样图已变化，请重新读取")
         }
         return captured
@@ -370,11 +440,12 @@ import Combine
         nodes.sort((a,b)=>Math.abs(a.getBoundingClientRect().top)-Math.abs(b.getBoundingClientRect().top));
         for(const card of nodes.slice(0,24)){
           const title=clean(card.querySelector('.card-title'));
-          const prompt=clean(card.querySelector('.card-tags')).slice(0,900);
+          const prompt=clean(card.querySelector('.card-tags')).slice(0,2400);
+          const path=clean(card.querySelector('.card-path'));
           const btn=card.querySelector('.card-detail-btn')||card.querySelector('.zoom-btn');
           const id=btn?mark(btn,'查看详情 '+title):'';
           const r=card.getBoundingClientRect();
-          cards.push({title:title.slice(0,130),prompt,detailID:id,onScreen:r.bottom>Math.max(0,clip.top) && r.top<Math.min(innerHeight,clip.bottom) && r.right>Math.max(0,clip.left) && r.left<Math.min(innerWidth,clip.right)});
+          cards.push({title:title.slice(0,130),prompt,path,detailID:id,onScreen:r.bottom>Math.max(0,clip.top) && r.top<Math.min(innerHeight,clip.bottom) && r.right>Math.max(0,clip.left) && r.left<Math.min(innerWidth,clip.right)});
           readArtists(prompt);
           if(prompt.includes('::')&&artistStrings.length<8)artistStrings.push(prompt);
         }
@@ -516,7 +587,7 @@ import Combine
 private struct PageMoment {
     let document, content, screen, query, book, empty, media, render, page, position: String
     let epoch: Int
-    let ready, busy, hasMatch, quick, imagesReady: Bool
+    let ready, displayable, busy, hasMatch, quick, imagesReady: Bool
 
     init(_ raw: [String:Any], epoch: Int) {
         self.epoch = epoch
@@ -532,6 +603,7 @@ private struct PageMoment {
         book = string("book")
         empty = string("empty")
         media = string("media")
+        displayable = flag("displayable")
         ready = flag("ready")
         busy = flag("busy")
         hasMatch = flag("hasMatch")
@@ -547,11 +619,15 @@ private struct PageMoment {
 
 struct PageReadTimeout: LocalizedError {
     let stage: String
-    var errorDescription: String? { "\(stage)等待超时，页面内容尚未确认" }
+    var detail: String? = nil
+    var errorDescription: String? {
+        let message = "\(stage)等待超时，页面内容尚未确认"
+        return detail.map { message+" · "+$0 } ?? message
+    }
 }
 
 private enum PageChange {
-    case content, search(String), page, scroll, manualScroll, book(String), detail
+    case display, content, search(String), page, scroll, manualScroll, book(String), detail
 }
 
 private struct PageExpectation {
@@ -564,13 +640,14 @@ private struct PageExpectation {
     }
 
     func accepts(_ now: PageMoment, sawLoading: Bool) -> Bool {
+        if case .display = change { return now.displayable }
         guard now.ready, !now.busy else { return false }
         guard let before else { return true }
         let newDocument = before.document != now.document
         let newContent = before.content != now.content || before.empty != now.empty
         let changed = newDocument || newContent
         switch change {
-        case .content: return true
+        case .display, .content: return true
         case .book(let name): return now.book == name && (before.book == name || changed || now.render != before.render || (sawLoading && !now.empty.isEmpty))
         case .page: return newContent || (!newDocument && before.page != now.page && before.render != now.render)
         case .detail: return changed
@@ -580,7 +657,10 @@ private struct PageExpectation {
             guard !now.quick || now.query == term else { return false }
             let rendered = !newDocument && before.render != now.render
             if !now.empty.isEmpty { return changed || rendered || sawLoading || (before.query == term && before.empty == now.empty) }
-            if now.quick { return now.hasMatch && (newContent || rendered || before.query == term) }
+            if now.quick {
+                // The site also searches fields outside the compact card preview.
+                return newContent || (now.hasMatch && (rendered || before.query == term))
+            }
             return changed || rendered
         }
     }
@@ -624,8 +704,8 @@ extension BrowserEngine {
     let tracker=globalThis.__wujieResultChanges;
     if(!tracker&&document.body){
         tracker=globalThis.__wujieResultChanges={revision:0};
-        const relevant='article.card,#lightboxTags,#lightboxTitle,[data-empty],.empty-state,.no-results,#emptyState,#empty';
-        const touches=node=>node.nodeType===1&&(node.matches(relevant)||!!node.querySelector(relevant));
+        const relevant='.card-title,.card-tags,.card-path,#lightboxTags,#lightboxTitle,[data-empty],.empty-state,.no-results,#emptyState,#empty';
+        const touches=node=>node.nodeType===1&&(node.matches('article.card')||node.matches(relevant)||!!node.querySelector(relevant));
         const observer=new MutationObserver(batch=>{
             if(batch.some(m=>m.target.parentElement?.closest(relevant)||m.target.closest?.(relevant)||
                 Array.from(m.addedNodes).some(touches)||Array.from(m.removedNodes).some(touches)))tracker.revision++;
@@ -669,12 +749,15 @@ extension BrowserEngine {
         if(quick&&!imgs.length)imagesReady=false;
     }
     const empty=(quick&&cards.length||detail)?'':emptyText;
+    const displayable=!!document.body&&document.readyState!=='loading'&&(quick?
+        (shown(q('#search'))||shown(q('#mobileSearchBtn'))||cards.length>0||!!empty):
+        (!bareShell&&!!(genericText||main?.querySelector('input,button,img,canvas,video'))));
     const ready=!!document.body&&document.readyState!=='loading'&&(quick?
         (detail?!!(txt(q('#lightboxTags'))||txt(q('#lightboxTitle'))):cards.some(c=>txt(c.querySelector('.card-tags,.card-title')))||!!empty):
         (!bareShell&&!!(genericText||main?.querySelector('img,canvas,video')||empty)));
     return {document:globalThis.__wujieDocument??=(Date.now()+'-'+Math.random()),content:hash(content),screen:hash(viewport),
         query:q('#search')?.value||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
-        empty,media:hash(pictures.join('|')),ready,busy,quick,imagesReady,render:String(tracker?.revision||0),
+        empty,media:hash(pictures.join('|')),ready,displayable,busy,quick,imagesReady,render:String(tracker?.revision||0),
         page:txt(q('.pagination [aria-current="page"],nav [aria-current="page"],.pagination .active')),
         position:String(Math.round((q('#lightbox.is-open #lightboxScroll')||pane&&pane!==document.body&&pane||document.scrollingElement)?.scrollTop||0)),
         hasMatch:terms.length>0&&keys.some(k=>terms.some(t=>compact(k).includes(t)))};
@@ -707,15 +790,18 @@ extension BrowserEngine {
         while ContinuousClock.now < end {
             try Task.checkCancellation()
             guard generation == epoch, instance != nil else { throw CancellationError() }
-            if !error.isEmpty { throw StudioError(error) }
-            if !loading, !webView.isLoading {
+            if !navigationFailure.isEmpty { throw StudioError(navigationFailure) }
+            if hasCurrentDocument {
                 do {
                     let current = try await moment(term:expectation.term,visual:visual)
                     guard generation == epoch else { throw CancellationError() }
                     if current.busy || !current.ready { sawLoading = true }
                     if expectation.accepts(current,sawLoading:sawLoading) && (!visual || current.imagesReady) {
                         if let last = previous, current.sameScreen(as:last), !visual || current.media == last.media {
-                            if ContinuousClock.now - stableSince >= .milliseconds(300) { return current }
+                            if ContinuousClock.now - stableSince >= .milliseconds(300) {
+                                if !error.isEmpty { error = "" }
+                                return current
+                            }
                         } else {
                             previous = current
                             stableSince = .now
@@ -825,6 +911,7 @@ extension BrowserEngine {
     func scanAtlas(_ source:ArtistSource,topics:[PaintTerm],model:String,views:Int,images:Bool,sampleArtist:String?=nil,sampleLimit:Int=3) async throws -> AtlasScan {
         var scan=AtlasScan()
         guard source.id=="quicktag", webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典页面不可用") }
+        attach()
         let initial = try await waitForPage(PageExpectation(),stage:"等待法典内容")
         let options = try await javascript("return Array.from(document.querySelector('#codexSelect')?.options||[]).filter(o=>!o.disabled).map(o=>o.textContent.trim());")
         let book = ArtistPool.preferredBook(options as? [String] ?? [],model:model)
@@ -884,7 +971,11 @@ extension BrowserEngine {
                     let prompt=card["prompt"] as? String ?? ""
                     guard seen.insert(title+"\n"+prompt).inserted else { continue }
                     scan.count+=1
-                    guard t.matches(title+" "+prompt) else { continue }
+                    let path=card["path"] as? String ?? ""
+                    guard t.matches(title+" "+prompt+" "+path) else { continue }
+                    // Global search results can include a card from a different model's book.
+                    if let book, let cardBook=path.components(separatedBy:" › ").first,
+                       (options as? [String])?.contains(cardBook) == true, cardBook != book { continue }
                     let detail=(book==nil ? "待核对底模 · ":"")+label+" · "+title+" · "+t.search
                     for tag in ArtistLead.positive(prompt).prefix(8) {
                         if let lead=ArtistLead(tag,channel:.atlas,source:source.url,focus:t.label,evidence:detail) {
@@ -1088,9 +1179,32 @@ extension ResearchLoading {
     }
 }
 
+struct ResearchVisit {
+    enum Phase: Equatable { case connecting, reading, finished, failed(String), stopped }
+    let webView: WKWebView
+    var address: URL
+    let title: String
+    var phase: Phase
+    var committed: Bool
+}
+
 @MainActor final class PublicReader:NSObject,ResearchLoading,WKNavigationDelegate {
-    private var loaded=false
-    private var failed=false
+    private weak var display: BrowserEngine?
+    private var visit: ResearchVisit?
+    private var committed = false
+    private var failure: String?
+    init(display: BrowserEngine? = nil) {
+        self.display = display
+        super.init()
+    }
+    private func updateVisit(_ phase: ResearchVisit.Phase, address: URL? = nil) {
+        guard var current = visit else { return }
+        if let address { current.address = address }
+        current.committed = committed
+        current.phase = phase
+        visit = current
+        display?.showPublic(current,reader:self)
+    }
     private var engineDomain:String?
     private lazy var web:WKWebView = {
         let c=WKWebViewConfiguration()
@@ -1108,9 +1222,12 @@ extension ResearchLoading {
         return h==domain || h.hasSuffix("."+domain)
     }
     func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping (WKNavigationActionPolicy)->Void) {
+        if action.navigationType == .linkActivated || action.navigationType == .formSubmitted {
+            decisionHandler(.cancel); return
+        }
         guard action.targetFrame?.isMainFrame==true,action.request.httpMethod=="GET",
               let u=action.request.url,canRead(u) else {
-            if action.targetFrame?.isMainFrame==true { failed=true }
+            if action.targetFrame?.isMainFrame==true { failure="此跳转无法用于读取公开资料" }
             decisionHandler(.cancel);return
         }
         decisionHandler(.allow)
@@ -1119,28 +1236,38 @@ extension ResearchLoading {
         guard let r=response.response as? HTTPURLResponse,let u=r.url,canRead(u),(200...299).contains(r.statusCode),
               r.expectedContentLength<4_000_000,
               ["text/html","text/plain","text/markdown","application/xhtml+xml"].contains(r.mimeType ?? "") else {
-            if response.isForMainFrame { failed=true }
+            if response.isForMainFrame {
+                if let reply=response.response as? HTTPURLResponse, !(200...299).contains(reply.statusCode) {
+                    failure="网站返回 HTTP "+String(reply.statusCode)
+                } else { failure="网站返回的内容无法作为网页读取" }
+            }
             decisionHandler(.cancel);return
         }
         decisionHandler(.allow)
     }
-    func webView(_ webView:WKWebView,didFinish navigation:WKNavigation!) {
-        if active===navigation { loaded=true }
+    func webView(_ view:WKWebView,didCommit navigation:WKNavigation!) {
+        guard active === navigation, let url=view.url, canRead(url) else { return }
+        committed=true
+        updateVisit(.reading,address:url)
     }
-    func webView(_ webView:WKWebView,didFail navigation:WKNavigation!,withError error:Error) {
-        if active===navigation { failed=true }
+    func webView(_ view:WKWebView,didFail navigation:WKNavigation!,withError error:Error) {
+        if active === navigation, failure == nil { failure=error.localizedDescription }
     }
-    func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
-        if active===navigation { failed=true }
+    func webView(_ view:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error) {
+        if active === navigation, failure == nil { failure=error.localizedDescription }
     }
-    func webViewWebContentProcessDidTerminate(_ webView:WKWebView) { failed=true }
-    private func load(_ url:URL,domain:String?) async throws -> (URL,WKNavigation) {
+    func webViewWebContentProcessDidTerminate(_ webView:WKWebView) { failure="网页进程已退出" }
+
+    private func load(_ url:URL,domain:String?,title:String) async throws -> (URL,WKNavigation) {
         try Task.checkCancellation()
         engineDomain=domain
         guard canRead(url) else { throw StudioError("仅支持公开 HTTPS 页面") }
-        loaded=false
-        failed=false
+        committed=false
+        failure=nil
+        visit=ResearchVisit(webView:web,address:url,title:title,phase:.connecting,committed:false)
+        updateVisit(.connecting)
         guard let navigation=web.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)) else {
+            updateVisit(.failed("无法发起网页请求"))
             throw StudioError("公开网页导航失败")
         }
         active=navigation
@@ -1149,13 +1276,17 @@ extension ResearchLoading {
             while ContinuousClock.now < deadline {
                 try Task.checkCancellation()
                 guard active === navigation else { throw CancellationError() }
-                if failed { throw StudioError("公开网页无法读取") }
-                if loaded,let current=web.url,canRead(current) { return (current,navigation) }
+                if let failure { throw StudioError(failure) }
+                if committed,let current=web.url,canRead(current) { return (current,navigation) }
                 try await Task.sleep(for:.milliseconds(100))
             }
-            throw PageReadTimeout(stage:"等待公开网页导航")
+            throw PageReadTimeout(stage:"连接 "+(url.host ?? "网站"))
         } catch {
-            if active === navigation { web.stopLoading(); active=nil }
+            if active === navigation {
+                active=nil
+                web.stopLoading()
+                updateVisit(error is CancellationError ? .stopped : .failed(error.localizedDescription))
+            }
             throw error
         }
     }
@@ -1163,22 +1294,35 @@ extension ResearchLoading {
     private func settled<T:Equatable>(_ script:String,at source:URL,navigation:WKNavigation,
                                       stage:String,as type:T.Type) async throws -> T {
         defer { if active === navigation { active=nil } }
-        let deadline=ContinuousClock.now + .seconds(8)
+        let deadline=ContinuousClock.now + .seconds(12)
         var previous:T?
         var stableSince=ContinuousClock.now
-        while ContinuousClock.now < deadline {
-            try Task.checkCancellation()
-            guard active === navigation,web.url==source else { throw CancellationError() }
-            let raw=try await web.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.defaultClient)
-            guard active === navigation,web.url==source else { throw CancellationError() }
-            if let value=raw as? T {
-                if previous==value {
-                    if ContinuousClock.now-stableSince >= .milliseconds(300) { return value }
-                } else { previous=value; stableSince = .now }
-            } else { previous=nil }
-            try await Task.sleep(for:.milliseconds(100))
+        do {
+            while ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                guard active === navigation else { throw CancellationError() }
+                if let failure { throw StudioError(failure) }
+                guard web.url==source else { throw StudioError("读取时网页已跳转") }
+                let raw=try await web.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.defaultClient)
+                try Task.checkCancellation()
+                guard active === navigation, web.url==source else { throw StudioError("读取时网页已变化") }
+                if let value=raw as? T {
+                    if previous==value {
+                        if ContinuousClock.now-stableSince >= .milliseconds(300) {
+                            updateVisit(.finished)
+                            return value
+                        }
+                    } else { previous=value; stableSince = .now }
+                } else { previous=nil }
+                try await Task.sleep(for:.milliseconds(100))
+            }
+            throw PageReadTimeout(stage:stage)
+        } catch {
+            if active === navigation {
+                updateVisit(error is CancellationError ? .stopped : .failed(error.localizedDescription))
+            }
+            throw error
         }
-        throw PageReadTimeout(stage:stage)
     }
 
     func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
@@ -1186,13 +1330,13 @@ extension ResearchLoading {
     }
     func results(_ query:String,engine:ResearchProvider,page:Int) async throws -> [ResearchHit] {
         guard let url=engine.url(query,page:page) else { return [] }
-        let (source,navigation)=try await load(url,domain:engine == .duck ? "duckduckgo.com":"bing.com")
+        let (source,navigation)=try await load(url,domain:engine == .duck ? "duckduckgo.com":"bing.com",title:engine.rawValue+" · "+query+" · 第 "+String(page)+" 页")
         let rows=try await settled(PublicDiscovery.settledResultsJS,at:source,navigation:navigation,
                                    stage:"等待第 "+String(page)+" 页公开搜索结果",as:[[String:String]].self)
         return PublicDiscovery.hits(rows,engine:engine)
     }
     func read(_ url:URL) async throws -> ResearchPage {
-        let (source,navigation)=try await load(url,domain:nil)
+        let (source,navigation)=try await load(url,domain:nil,title:"核对网页正文")
         let text=try await settled(PublicDiscovery.articleJS,at:source,navigation:navigation,stage:"等待公开网页正文",as:String.self)
         return ResearchPage(url:source,text:text)
     }

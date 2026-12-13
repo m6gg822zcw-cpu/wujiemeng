@@ -66,7 +66,7 @@ import Combine
         atlasFrames.removeAll()
         pageCursor.removeAll()
         research=false
-        online=ResearchSession(loader:customReader ?? PublicReader())
+        online=ResearchSession(loader:customReader ?? PublicReader(display:browser))
         autoRead.removeAll()
         searchTopics.removeAll()
         staged.removeAll()
@@ -95,7 +95,7 @@ import Combine
          dan:DanAPI = DanAPI(), researchLoader:ResearchLoading? = nil, readKey: @escaping (String) -> String = Keychain.read) {
         self.dan=dan
         customReader=researchLoader
-        online=ResearchSession(loader:researchLoader ?? PublicReader())
+        online=ResearchSession(loader:researchLoader ?? PublicReader(display:browser))
         self.store = store
         self.browser = browser
         self.readKey = readKey
@@ -116,6 +116,10 @@ import Combine
             else if store.reference != nil { activeGoal = "独立反推这张参考图的画风，查找画师并组装新的加权配方" }
         }
         if !optimizingCurrent { browser.releasePage(); store.currentRecipeID=nil }
+        browser.onFirstVisit = { [weak store] in
+            guard let store, store.tab == 0 else { return }
+            store.tab = 1
+        }
         lockedBase=baseline
         runRevision=store.referenceRevision
         api.usage.reset(budget:store.settings.evo.budget)
@@ -150,6 +154,7 @@ import Combine
         let references = [store.reference].compactMap { $0 } + Array(supplementaryReferences.prefix(3))
         task = Task {
             defer {
+                browser.onFirstVisit=nil
                 closeUsage()
                 panelImages.removeAll()
                 panelMembers.removeAll()
@@ -862,8 +867,7 @@ import Combine
                 throw StudioError("来源不在当前目录，请使用 sources 中的 ID")
             }
             openedSources.insert(id)
-            if browser.loading || !browser.hasPage || !browser.error.isEmpty ||
-                ArtistSource.addressKey(browser.url) != ArtistSource.addressKey(source.url) {
+            if !browser.isShowing(source) {
                 do { try await browser.navigate(source.url) }
                 catch is CancellationError { throw CancellationError() }
                 catch { throw StudioError(source.name + " · " + error.localizedDescription) }
@@ -2129,11 +2133,6 @@ extension AgentEngine {
             }
             collect(library,"个人画师库")
         }
-        if s.evo.allowsSearch {
-            let publicHits=try await publicCandidates(search,settings:s,refill:refill)
-            try ensureRun(s)
-            collect(publicHits,"全网")
-        }
         if s.evo.webDiscovery ?? true {
             for src in s.artistSources where ["custom","quicktag","mix-v45","mix-v5"].contains(src.id) && src.fit != .other {
                 try ensureRun(s)
@@ -2171,39 +2170,44 @@ extension AgentEngine {
                     store.log("检索未完成",src.name+" · "+error.localizedDescription)
                 }
             }
-            if s.dOptions.enabled && !gradeUnavailable {
-                var recent=[ArtistLead]()
-                for t in search {
+        } else { counts.append("自动查法典已关") }
+        if s.evo.allowsSearch {
+            let publicHits=try await publicCandidates(search,settings:s,refill:refill)
+            try ensureRun(s)
+            collect(publicHits,"全网")
+        }
+        if (s.evo.webDiscovery ?? true), s.dOptions.enabled, !gradeUnavailable {
+            var recent=[ArtistLead]()
+            for t in search {
+                try ensureRun(s)
+                stage="查 D 站近期作品 · "+t.label
+                do {
+                    let hits=try await dan.search(t.word,kind:.posts,options:s.dOptions,limit:mode.samples,recent:true,
+                                                  pages:mode.pageDepth,excluding:Set(recent.map { Int($0.evidence) ?? -1 }))
+                    store.log("近期作品检索",t.label+" · "+hits.summary+" · 入选页 "+hits.samples.map { String($0.page) }.joined(separator:","))
                     try ensureRun(s)
-                    stage="查 D 站近期作品 · "+t.label
-                    do {
-                        let hits=try await dan.search(t.word,kind:.posts,options:s.dOptions,limit:mode.samples,recent:true,
-                                                      pages:mode.pageDepth,excluding:Set(recent.map { Int($0.evidence) ?? -1 }))
-                        store.log("近期作品检索",t.label+" · "+hits.summary+" · 入选页 "+hits.samples.map { String($0.page) }.joined(separator:","))
-                        try ensureRun(s)
-                        for item in hits.samples {
-                            if let lead=ArtistLead(item.post.artist,channel:.dan,source:item.post.link,focus:t.label,evidence:item.id.description) {
-                                recent.append(lead)
-                                if !refill && !cross && !s.reviewTextOnly && !s.dOptions.screenWithAPI {
-                                    recentSamples.append(item)
-                                    danChecks[item.id]=DanProof(item)
-                                    lastDanRound=0
-                                }
+                    for item in hits.samples {
+                        if let lead=ArtistLead(item.post.artist,channel:.dan,source:item.post.link,focus:t.label,evidence:item.id.description) {
+                            recent.append(lead)
+                            if !refill && !cross && !s.reviewTextOnly && !s.dOptions.screenWithAPI {
+                                recentSamples.append(item)
+                                danChecks[item.id]=DanProof(item)
+                                lastDanRound=0
                             }
                         }
-                    } catch {
-                        try ensureRun(s)
-                        store.log("近期作品检索",t.label+" 查询失败，继续其他检索")
-                        if error.localizedDescription.contains("限流") { break }
                     }
+                } catch {
+                    try ensureRun(s)
+                    store.log("近期作品检索",t.label+" 查询失败，继续其他检索")
+                    if error.localizedDescription.contains("限流") { break }
                 }
-                if !refill && !cross && !recent.isEmpty {
-                    context["近期待核验线索"]=recent.map { ["画师":$0.tag,"风格词":$0.focus,"帖子":$0.evidence] }
-                    context["核验要求"]=recentSamples.isEmpty ? "若需使用，通过 search_danbooru 检索实际作品并通过视觉质检后 save_artist":"按帖子编号审查随附样图，匹配且通过质检才可 save_artist。"
-                }
-                collect(recent,"近期线索")
             }
-        } else { counts.append("自动联网已关") }
+            if !refill && !cross && !recent.isEmpty {
+                context["近期待核验线索"]=recent.map { ["画师":$0.tag,"风格词":$0.focus,"帖子":$0.evidence] }
+                context["核验要求"]=recentSamples.isEmpty ? "若需使用，通过 search_danbooru 检索实际作品并通过视觉质检后 save_artist":"按帖子编号审查随附样图，匹配且通过质检才可 save_artist。"
+            }
+            collect(recent,"近期线索")
+        }
         try ensureRun(s)
         return counts
     }
@@ -2452,7 +2456,7 @@ extension AgentEngine {
         guard s.evo.allowsSearch,!terms.isEmpty else { return [] }
         let mode=s.evo.mode
         var streams=[[ArtistLead]]()
-        for term in terms {
+        subjects: for term in terms {
             try ensureRun(s)
             let english="NovelAI "+s.naiLabel+" "+term.search+" artist tags illustration"
             let chinese="NovelAI "+s.naiLabel+" "+term.label+" 画师串"
@@ -2465,8 +2469,15 @@ extension AgentEngine {
                 for index in 1...mode.pageDepth {
                     let hits: [ResearchHit]
                     do { hits=try await lookupPublic(query,settings:s,page:index) }
-                    catch let timeout as PageReadTimeout {
-                        store.log("全网检索",term.label+" · "+timeout.localizedDescription)
+                    catch is CancellationError { throw CancellationError() }
+                    catch {
+                        try ensureRun(s)
+                        store.log("全网检索",term.label+" · "+error.localizedDescription)
+                        if index == 1, online.allProvidersUnavailable {
+                            store.log("全网检索","本轮搜索来源均不可用，继续使用已核对的画师")
+                            streams.append(leads)
+                            break subjects
+                        }
                         break
                     }
                     guard !hits.isEmpty else { break }

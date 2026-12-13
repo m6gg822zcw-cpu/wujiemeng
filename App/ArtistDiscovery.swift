@@ -225,6 +225,7 @@ struct StyleTrials {
     private var failures=[ResearchProvider:Int]()
     private(set) var lastEngine=""
     private(set) var cacheHit=false
+    private(set) var allProvidersUnavailable=false
     init(loader:ResearchLoading) { self.loader=loader }
 
     func search(_ text:String,provider:ResearchProvider,page:Int=1) async throws -> [ResearchHit] {
@@ -233,6 +234,7 @@ struct StyleTrials {
         let prefix=provider.rawValue+"|"+query.lowercased()+"|"
         let key=prefix+String(page)
         try Task.checkCancellation()
+        allProvidersUnavailable=false
         if let known=queries[key] { cacheHit=true;lastEngine=known.first?.engine ?? "";return known }
         cacheHit=false
         lastEngine=""
@@ -240,24 +242,39 @@ struct StyleTrials {
         let firstEngine=queries[prefix+"1"]?.first?.engine
         let engines=provider.order.sorted { a,b in a.rawValue==firstEngine && b.rawValue != firstEngine }
         var incomplete = false
+        var completed = false
+        var issues = [String]()
+        var timedOut = false
         for engine in engines {
             if provider == .automatic && (failures[engine] ?? 0)>=2 { incomplete=true; continue }
             do {
                 let raw=try await loader.results(query,engine:engine,page:page)
+                completed = true
+                failures[engine]=0
                 let found=raw.filter { !prior.contains($0.id) }
                 try Task.checkCancellation()
                 guard !found.isEmpty else { continue }
-                failures[engine]=0
                 lastEngine=engine.rawValue
                 queries[key]=found
                 for hit in found { sources[hit.id]=hit }
                 return found
             } catch is CancellationError { throw CancellationError() }
-            catch { try Task.checkCancellation(); incomplete=true; failures[engine,default:0]+=1 }
+            catch {
+                try Task.checkCancellation()
+                incomplete=true
+                failures[engine,default:0]+=1
+                if error is PageReadTimeout || (error as NSError).code == NSURLErrorTimedOut { timedOut=true }
+                issues.append(engine.rawValue+" · "+error.localizedDescription)
+            }
         }
         // A network outage must not permanently lock out both providers for later model queries.
         if provider.order.allSatisfy({ (failures[$0] ?? 0)>=2 }) { failures.removeAll() }
-        if incomplete { throw PageReadTimeout(stage:"等待第 "+String(page)+" 页搜索结果") }
+        if incomplete {
+            allProvidersUnavailable = !completed
+            let reason=issues.joined(separator:" / ")
+            if timedOut { throw PageReadTimeout(stage:"读取第 "+String(page)+" 页搜索结果",detail:reason) }
+            throw StudioError(reason.isEmpty ? "搜索来源暂不可用" : reason)
+        }
         queries[key]=[]
         return []
     }

@@ -1,4 +1,5 @@
 import WebKit
+import SwiftUI
 import XCTest
 import UIKit
 @testable import WujieAtelier
@@ -3060,6 +3061,107 @@ extension AtlasTests {
         print("ATLAS_LIVE",diagnostic)
         guard output.screens>0,output.count>0 else { throw XCTSkip("Live QuickTag search returned no confirmed watercolor cards: "+diagnostic) }
         XCTAssertTrue(output.notices.isEmpty,diagnostic)
+    }
+}
+#endif
+
+@MainActor private final class HeldThumbnail: NSObject, WKURLSchemeHandler {
+    var waiting = false
+    func webView(_ view: WKWebView, start task: WKURLSchemeTask) { waiting = true }
+    func webView(_ view: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
+extension AtlasTests {
+    @MainActor func testReadableAtlasWhileThumbnailRequestStillPending() async throws {
+        let held = HeldThumbnail()
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(held, forURLScheme:"atlas-fixture")
+        let browser = BrowserEngine(configuration:{ config })
+        defer { browser.releasePage() }
+        browser.webView.frame = CGRect(x:0,y:0,width:390,height:700)
+        browser.webView.loadHTMLString("""
+        <select id='codexSelect'><option>v5</option></select><input id='search'>
+        <article class='card'><h3 class='card-title'>ink</h3><p class='card-tags'>artist:ink</p></article>
+        <img src='atlas-fixture://local/slow-thumbnail'>
+        """,baseURL:URL(string:"atlas-fixture://local/"))
+        for _ in 0..<100 where !held.waiting || !browser.hasPage { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertTrue(held.waiting)
+        XCTAssertTrue(browser.webView.isLoading)
+        browser.readinessTimeout = .seconds(3)
+        let page = try await browser.snapshot()
+        let cards = try XCTUnwrap(page["cards"] as? [[String:Any]])
+        XCTAssertEqual(cards.first?["prompt"] as? String,"artist:ink")
+        XCTAssertTrue(browser.webView.isLoading)
+    }
+
+    @MainActor func testSearchMatchesArtistInNewCardsStyleCategoryAfterTimeout() async throws {
+        let browser=try await fixture("""
+        <input type='search' id='search'><article class='card'><h3 class='card-title'>old watercolor</h3>
+        <p class='card-tags'>artist:stale</p><div class='card-path'></div></article>
+        """)
+        browser.error = "上一轮检索等待超时"
+        _=try await browser.webView.evaluateJavaScript("""
+        document.querySelector('#search').oninput=()=>setTimeout(()=>{
+          document.querySelector('.card-title').textContent='ink studio';
+          document.querySelector('.card-tags').textContent='artist:verified_ink';
+          document.querySelector('.card-path').textContent='单画师词典 › 水彩';
+        },700);true
+        """)
+        browser.readinessTimeout = .seconds(4)
+        let result=try await scan(browser,views:1)
+        XCTAssertEqual(result.leads.map(\.tag),["artist:verified_ink"])
+        XCTAssertTrue(result.notices.isEmpty)
+        XCTAssertTrue(browser.error.isEmpty)
+    }
+}
+
+extension PublicResearchTests {
+    @MainActor func testActualPublicReaderAppearsInRunningStudioBeforeNetworkCompletes() async throws {
+        let browser=BrowserEngine(), store=StudioStore()
+        let agent=AgentEngine(store:store,browser:browser)
+        let reader=PublicReader(display:browser)
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window=UIWindow(windowScene:scene)
+        store.tab=0
+        store.busy=true
+        agent.running=true
+        browser.onFirstVisit={ store.tab=1 }
+        window.rootViewController=UIHostingController(rootView:StudioView(store:store,browser:browser,agent:agent))
+        window.isHidden=false
+        let search=Task { @MainActor in try await reader.results("nixeu",engine:.bing) }
+        defer { search.cancel(); window.isHidden=true; browser.releasePage() }
+        for _ in 0..<100 where browser.publicVisit?.webView.window !== window {
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        let visit=try XCTUnwrap(browser.publicVisit)
+        XCTAssertTrue(visit.webView.window === window)
+        XCTAssertEqual(store.tab,1)
+        XCTAssertTrue(visit.title.contains("nixeu"))
+        XCTAssertEqual(visit.address.host,"www.bing.com")
+        XCTAssertTrue(visit.webView.configuration.websiteDataStore.isPersistent == false)
+        XCTAssertFalse(visit.webView.configuration.defaultWebpagePreferences.allowsContentJavaScript)
+        XCTAssertFalse(visit.webView === browser.webView)
+        store.tab=5
+        search.cancel()
+        _=await search.result
+        XCTAssertEqual(store.tab,5)
+        browser.attach()
+        XCTAssertNil(browser.publicVisit)
+    }
+}
+
+#if targetEnvironment(simulator)
+extension AtlasTests {
+    @MainActor func testLiveNamedArtistOnQuickTag() async throws {
+        let browser=BrowserEngine()
+        browser.webView.frame=CGRect(x:0,y:0,width:390,height:700)
+        do { try await browser.navigate(Settings.atlas) }
+        catch { throw XCTSkip("Live QuickTag navigation unavailable: "+error.localizedDescription) }
+        let source=try XCTUnwrap(Settings().artistSources.first { $0.id=="quicktag" })
+        let result=try await browser.scanAtlas(source,topics:[PaintTerm("nixeu","nixeu")],model:Settings.full5,views:2,images:false)
+        print("ATLAS_ARTIST_LIVE screens=\(result.screens) cards=\(result.count) tags=\(result.leads.map(\.tag)) notices=\(result.notices)")
+        XCTAssertTrue(result.leads.contains { $0.key=="nixeu" },result.notices.joined(separator:" / "))
+        XCTAssertTrue(browser.isShowing(source))
     }
 }
 #endif

@@ -2,6 +2,7 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
+import WebKit
 
 enum Theme {
     static let ink = Color(red: 0.90, green: 0.95, blue: 0.99)
@@ -35,7 +36,16 @@ struct StudioView: View {
             topBar
             ZStack {
                 if store.tab == 1 || (agent.running && browser.requested) {
-                    BrowserPane(store: store, browser: browser)
+                    Group {
+                        if let visit=browser.publicVisit {
+                            ResearchPane(visit:visit,canReturn:!store.busy,returnToAtlas:{ browser.attach() }) {
+                                leisure.open(visit.address.absoluteString)
+                                store.tab = 5
+                            }
+                        } else {
+                            BrowserPane(store: store, browser: browser)
+                        }
+                    }
                         .opacity(store.tab == 1 ? 1 : 0.01)
                         .allowsHitTesting(store.tab == 1)
                         .accessibilityHidden(store.tab != 1)
@@ -158,6 +168,9 @@ struct StudioView: View {
                 Text("第 \(agent.rounds) 轮 · 测图请求 \(agent.attempts) 次").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            if browser.requested, store.tab != 1, agent.awaitingGeneration == nil {
+                Button("查看网页") { store.tab = 1 }.buttonStyle(.bordered)
+            }
             if let token=agent.awaitingGeneration {
                 Button("确认测一张") { agent.confirmGeneration(token) }
                     .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
@@ -390,6 +403,45 @@ struct Workbench: View {
     }
 }
 
+private struct ResearchWebView: UIViewRepresentable {
+    let page: WKWebView
+    func makeUIView(context: Context) -> WKWebView { page }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+private struct ResearchPane: View {
+    let visit: ResearchVisit
+    let canReturn: Bool
+    let returnToAtlas: () -> Void
+    let openManually: () -> Void
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:0) {
+            VStack(alignment:.leading,spacing:6) {
+                Text(visit.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                Text(visit.address.absoluteString).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2).textSelection(.enabled)
+                HStack {
+                    switch visit.phase {
+                    case .connecting: ProgressView("正在连接网站")
+                    case .reading: ProgressView("正在读取页面")
+                    case .finished: Label("网页已读取",systemImage:"checkmark.circle")
+                    case .failed(let message): Text(message).foregroundStyle(.red)
+                    case .stopped: Text("网页读取已停止")
+                    }
+                    Spacer()
+                    if canReturn { Button("返回法典",action:returnToAtlas) }
+                    Button("手动浏览",action:openManually)
+                }.font(.caption)
+            }.padding(12)
+            ResearchWebView(page:visit.webView)
+                .id(ObjectIdentifier(visit.webView)).opacity(visit.committed ? 1 : 0)
+                .accessibilityHidden(!visit.committed)
+                .allowsHitTesting(visit.committed)
+        }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading).background(Theme.paper)
+    }
+}
+
 struct BrowserPane: View {
     @ObservedObject var store: StudioStore
     @ObservedObject var browser: BrowserEngine
@@ -460,8 +512,13 @@ struct BrowserPane: View {
             if !browser.error.isEmpty {
                 Text(browser.error).font(.caption).foregroundStyle(.red).padding(8)
             }
-            NativeBrowser(browser: browser)
-                .background(Theme.panel).clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
+            if store.busy, !browser.requested {
+                Text("模型尚未访问网站").font(.subheadline).foregroundStyle(.secondary)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+            } else {
+                NativeBrowser(browser: browser)
+                    .background(Theme.panel).clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18))
+            }
             Text("模型与手动浏览共用此页面 · 登录或验证可在这里完成")
                 .font(.caption).foregroundStyle(.secondary).padding(8)
         }
