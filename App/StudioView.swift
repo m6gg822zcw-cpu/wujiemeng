@@ -22,6 +22,7 @@ struct StudioView: View {
     @ObservedObject var store: StudioStore
     @ObservedObject var browser: BrowserEngine
     @ObservedObject var agent: AgentEngine
+    @StateObject private var leisure=LeisureBrowser()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
     @State private var showExtensions = false
@@ -55,6 +56,9 @@ struct StudioView: View {
                 } else if store.tab == 3 {
                     GalleryPane(store: store, agent:agent, share: $share)
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
+                } else if store.tab == 5 {
+                    LeisurePane(session:leisure)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity).background(Theme.paper)
                 } else if store.tab == 4 {
                     LearningCenter(store:store,learning:store.learning,share:$share)
                         .frame(maxWidth:.infinity,maxHeight:.infinity).background(Theme.paper)
@@ -83,10 +87,11 @@ struct StudioView: View {
         } message: { Text(store.notice) }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             Diagnostics.shared.mark("系统内存警告")
-            if store.tab != 1 {
-                if agent.running && browser.requested { agent.stop(reason: "内存不足，已暂停任务") }
-                browser.releasePage()
+            if leisure.hasPage {
+                leisure.endSession()
+                leisure.error="内存不足，已释放浏览页。"
             }
+            if store.tab != 1 && !agent.running { browser.releasePage() }
         }
         .onChange(of: store.tab) { _, tab in
             switch tab {
@@ -94,6 +99,7 @@ struct StudioView: View {
             case 2: Diagnostics.shared.mark("配方页")
             case 3: Diagnostics.shared.mark("画廊页")
             case 4: Diagnostics.shared.mark("学习页")
+            case 5: Diagnostics.shared.mark("浏览页")
             default: Diagnostics.shared.mark("工坊页")
             }
         }
@@ -152,6 +158,10 @@ struct StudioView: View {
                 Text("第 \(agent.rounds) 轮 · 测图请求 \(agent.attempts) 次").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            if let token=agent.awaitingGeneration {
+                Button("确认测一张") { agent.confirmGeneration(token) }
+                    .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
+            }
             Button("停止", role: .destructive) { agent.stop() }.buttonStyle(.bordered)
         }.padding(12).background(Theme.panel)
     }
@@ -162,6 +172,7 @@ struct StudioView: View {
             tab("配方", icon: "slider.horizontal.3", value: 2)
             tab("画廊", icon: "photo.on.rectangle.angled", value: 3)
             tab("学习", icon:"brain",value:4)
+            tab("浏览", icon:"safari",value:5)
         }.padding(.top, 10).padding(.bottom, 8).background(Theme.panel)
             .overlay(alignment:.top) { Rectangle().fill(Theme.rim).frame(height:1) }
     }
@@ -331,6 +342,7 @@ struct Workbench: View {
                             Button("查看") { store.tab = 2 }.font(.caption)
                         }
                         Text(recipe.name).font(.headline)
+                        Text(store.proofLabel(recipe)).font(.caption.bold()).foregroundStyle(Theme.cyan)
                         Text(recipe.analysis.isEmpty ? "配方已保存，可以测图。" : recipe.analysis)
                             .font(.subheadline).foregroundStyle(.secondary)
                     }.padding(18).background(Theme.panel, in: RoundedRectangle(cornerRadius: 20))
@@ -642,6 +654,7 @@ struct RecipePane: View {
                             Button { edit = recipe } label: { Image(systemName: "pencil") }
                                 .disabled(store.busy).accessibilityLabel("编辑配方")
                         }
+                        Text(store.proofLabel(recipe)).font(.caption.bold()).foregroundStyle(Theme.cyan)
                         if let target = recipe.targetImageModel { Text("组装时的生图模型 · " + target).font(.caption).foregroundStyle(.secondary) }
                         if !recipe.artists.isEmpty || recipe.originalPage != nil {
                             DisclosureGroup("画师来源") {

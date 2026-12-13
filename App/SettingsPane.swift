@@ -116,7 +116,7 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("网关允许模型自动测图", isOn: $store.settings.automatedTests).disabled(officialNAI)
                     Text(officialNAI
-                         ? "官方直连：自动提取与组装完成后，由你逐张点击测图。"
+                         ? "官方直连时，在任务栏逐张确认测图。每次都会对比参考图，未达标会自动补搜替代画师。"
                          : "仅适用于提供 NAI generate-image 协议并允许自动化的网关。开启后可自动测图并产生费用，默认不限次数，可随时停止。")
                         .font(.caption).foregroundStyle(.secondary)
                     Text(store.settings.limitDescription).font(.footnote)

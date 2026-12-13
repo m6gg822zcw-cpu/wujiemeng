@@ -49,10 +49,11 @@ final class LifecycleUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["tab-0"].waitForExistence(timeout: 20))
         for round in 0..<3 {
-            for tab in [1,2,3,4,0] {
+            for tab in [1,2,3,4,5,0] {
                 let button = app.buttons["tab-\(tab)"]
                 XCTAssertTrue(button.waitForExistence(timeout: 8))
                 button.tap()
+                if tab==5 { XCTAssertTrue(app.textFields["leisure-address"].waitForExistence(timeout:6)) }
                 if tab==4 { XCTAssertTrue(app.staticTexts["学习中心"].waitForExistence(timeout:6)) }
                 XCTAssertEqual(app.state, .runningForeground)
             }

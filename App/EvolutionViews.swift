@@ -13,18 +13,18 @@ struct EvolutionView:View {
                 Toggle("缺少画风词时先看图提词",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
                 Toggle("允许单画师定稿",isOn:Binding(get:{ store.settings.evo.solo ?? false },set:{ store.settings.evo.solo=$0 }))
                 Text("独立反推会查本机资料。联网检索只用预设画风词查法典，读取同代社区配方。启用 D 站后还会按风格查近期作品。同图授权单独管理。").font(.footnote).foregroundStyle(.secondary)
-                Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。按融合模式选择互补画师，证据不足时保留草案并暂停自动测图。").font(.footnote).foregroundStyle(.secondary)
+                Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。按融合模式选择互补画师，未匹配时补搜其他来源并换画师。反推须实测达标才能定稿，未指定复盘模型时由主模型对比原图与测图。").font(.footnote).foregroundStyle(.secondary)
             }
             Section("画师交叉核验") {
                 Toggle("独立反推时自动核验",isOn:$store.settings.evo.cross)
                 Picker("检索深度",selection:$store.settings.evo.mode) {
                     ForEach(Exploration.allCases,id:\.self) { level in Text(level.title).tag(level) }
                 }.pickerStyle(.segmented)
-                Text("最多 \(store.settings.evo.verifyCount) 位画师 × 每位 \(mode.samples) 张去重样图").font(.headline)
-                Text("按首张参考图核验。向 D 站查询候选名，将原图和筛过的作品发给所选复盘模型。未选复盘接口时使用主模型。每位最多一次视觉请求，可能计费。")
+                Text("每批最多 \(store.settings.evo.verifyCount) 位画师 × 每位 \(mode.samples) 张去重样图").font(.headline)
+                Text("按首张参考图核验。向 D 站查询候选名，将原图和筛过的作品发给所选复盘模型。未选复盘接口时使用主模型。评分格式有误时会复核一次，补搜和测图会增加请求，可能计费。")
                     .font(.footnote).foregroundStyle(.secondary)
-                if store.settings.evo.cross && (store.settings.inference==nil || !store.settings.dOptions.enabled) {
-                    Label("请先配置私有反推并启用 D 站",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                if store.settings.evo.cross && !store.settings.dOptions.enabled {
+                    Label("D 站已关闭，将通过其他来源检索并实测",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
                 }
                 DisclosureGroup("十二维评分与筛选") {
                     ForEach(StyleMatch.axes.indices,id:\.self) { i in

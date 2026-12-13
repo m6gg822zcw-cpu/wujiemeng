@@ -72,6 +72,7 @@ struct ArtistPool {
     typealias Channel=ArtistLead.Channel
     var aliases=[String:String]()
     var lanes=[Channel:[ArtistLead]]()
+    var size:Int { lanes.values.reduce(0) { $0+$1.count } }
     var serverNames:Set<String> { Set((lanes[.server] ?? []).map(\.key)) }
     mutating func add(_ lead:ArtistLead?) {
         guard let lead,let canonical=FusionNames.resolve(lead.tag,aliases),
@@ -210,9 +211,7 @@ struct StyleTrials {
         let previous=last?.visualLesson?.issue
         last=image
         guard let issue=image.visualLesson?.issue else { repeatIssue=0; return nil }
-        if issue=="none" { return "复盘未发现需要调整的画风问题，结束自动测图" }
-        if issue=="content" { return "主要偏差在主体或构图，暂停画师调权" }
         repeatIssue=previous==issue ? repeatIssue+1 : 1
-        return repeatIssue>=3 ? "相同画风问题连续出现三次，保留样图并暂停自动测图":nil
+        return nil
     }
 }

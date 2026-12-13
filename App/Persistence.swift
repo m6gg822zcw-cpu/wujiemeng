@@ -97,6 +97,7 @@ enum Disk {
     }
     @Published var extensions: [AnalysisExtension] = []
     @Published var state: SavedState
+    private(set) var proofDigest:String?
     @Published private(set) var reference: UIImage?
     @Published private(set) var ready = false
     private var restoring = false
@@ -116,6 +117,7 @@ enum Disk {
             currentRecipeID = nil
             if goal == UserDefaults.standard.string(forKey:"studio.lastAnalysisGoal") { goal = "" }
         }
+        proofDigest=image.flatMap { $0.jpegData(compressionQuality:0.92) }.map(ModelCache.digest)
         reference = image
         writer.reference(image)
     }
@@ -170,7 +172,11 @@ enum Disk {
         }
         let file = Disk.root.appendingPathComponent("reference.jpg")
         if FileManager.default.fileExists(atPath: file.path) {
-            reference = await Task.detached(priority: .userInitiated) { ImageLoader.load(file, limit: 1536) }.value
+            let pair = await Task.detached(priority: .userInitiated) {
+                (ImageLoader.load(file,limit:1536),(try? Data(contentsOf:file)).map(ModelCache.digest))
+            }.value
+            proofDigest=pair.1
+            reference=pair.0
         }
         let extensionFile = Disk.root.appendingPathComponent("extensions-v1.json")
         if FileManager.default.fileExists(atPath:extensionFile.path) {

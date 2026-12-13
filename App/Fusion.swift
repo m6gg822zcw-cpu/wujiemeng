@@ -230,8 +230,7 @@ struct FusionRun {
         failures=review.change=="worse" ? failures+1:0
         stagnant=["tie","worse"].contains(review.change) ? stagnant+1:0
         winner=stagnant>0 ? prior:test
-        if failures>=3 { stop="连续三次退步，已停止自动测图并保留最佳配方" }
-        if FusionReview.total(review.scores)>=90 && (review.scores.min() ?? 0)>=75 { stop="十二维复盘已达标，停止自动测图" }
+        stop=review.passes ? "十二维复盘已达标" : nil
     }
 }
 
@@ -250,8 +249,7 @@ extension FusionReview {
         let clean=String(decoding:try JSONSerialization.data(withJSONObject:dict),as:UTF8.self)
         let lesson=try VisualLesson.screened(clean)
         func vector(_ value:Any?)->[Int]? {
-            guard let value,JSONSerialization.isValidJSONObject(value),let bytes=try? JSONSerialization.data(withJSONObject:value) else { return nil }
-            return try? JSONDecoder().decode([Int].self,from:bytes)
+            ScoreInput.vector(value)
         }
         guard let values=vector(scores) else { return (lesson,nil) }
         let rating=Self(scores:values,previous:bestID==nil ? nil:vector(previous),bestID:bestID)

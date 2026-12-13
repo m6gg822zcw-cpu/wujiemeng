@@ -109,7 +109,7 @@ struct StyleMatch: Codable, Identifiable {
             text=String(text[text.index(after:head)...].dropLast(3))
         }
         guard !ids.isEmpty, ids.count<=5, Set(ids).count==ids.count, text.utf8.count<=6000,
-              let results=try? JSONDecoder().decode([Grade].self,from:Data(text.utf8)),
+              let results=ScoreInput.grades(text),
               results.count==ids.count, Set(results.map(\.post_id))==Set(ids),
               results.allSatisfy({ (0...100).contains($0.quality) && [6,12].contains($0.scores.count) && $0.scores.allSatisfy{ (0...100).contains($0) } }) else {
             throw StudioError("样图评分不完整或帖子编号不匹配")
@@ -155,7 +155,7 @@ extension APIClient {
         全部评分是 0 到 100 的整数。quality 只看清晰度、结构、完成度。严重解剖错误、水印遮挡、破损或无法判断标为 severe_defect=true。
         scores 按相对于参考图的风格接近程度评分。忽略题材、人物身份、服装与姿态是否一致。对看不见、无法判断的维度给中性 50。只比较画法，单项突出应单独保留高分，不以整体相似度替代每项。
         """
-        var parts:[[String:Any]]=[["type":"image_url","image_url":["url":original]]]
+        var parts:[[String:Any]]=[["type":"text","text":"必须照抄全部帖子编号，不能使用数组下标。编号清单 "+samples.map { String($0.id) }.joined(separator:",")],["type":"image_url","image_url":["url":original]]]
         for sample in samples {
             parts.append(["type":"text","text":"post_id \(sample.id)"])
             parts.append(["type":"image_url","image_url":["url":try sample.image.modelDataURL(maxSide:720)]])
