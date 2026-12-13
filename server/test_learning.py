@@ -51,6 +51,25 @@ class LearningTests(unittest.TestCase):
             self.addCleanup(ctx.stop)
         self.start()
 
+    def test_fusion_roundtrip(self):
+        path="/api/evolution/fusion"
+        def post(op="read",**values):
+            return self.client.post(path,headers=self.headers,json={**dict(op=op,store_id=self.key,model=TARGET),**values})
+        self.assertEqual(self.client.post(path,json={}).status_code,401)
+        trial=dict(id=str(uuid4()),artists=[dict(tag="artist:viov 0",weight=1.25)],scores=[90]*12,
+                   styles=["painterly"],change="better")
+        self.assertEqual(post("save",trial=trial).status_code,200)
+        self.assertEqual(post("save",trial=trial).status_code,200)
+        self.assertEqual(len(post().json()["trials"]),1)
+        self.assertEqual(post().json()["trials"][0]["artists"][0]["tag"],"artist:viov_0")
+        self.assertEqual(post(model="other").json()["trials"],[])
+        self.assertEqual(post(store_id=str(uuid4())).status_code,409)
+        self.assertEqual(post("save",trial={**trial,"scores":[True]*12}).status_code,422)
+        self.assertEqual(post("save",trial={**trial,"prompt":"forbidden"}).status_code,422)
+        self.assertEqual(post("remove",id=trial["id"]).status_code,200)
+        self.assertEqual(post().json()["trials"],[])
+        self.assertEqual(self.get("/health")["learning"]["memory_version"],0)
+
     def test_evolution_isolated_cache(self):
         from contextlib import closing
         import sqlite3

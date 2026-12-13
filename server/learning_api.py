@@ -81,6 +81,10 @@ def register(app, authorize):
         check(not request.query_params)
         return reply(await app.state.learning.run("evidence",identifier))
 
+    @app.post("/api/evolution/fusion")
+    async def fusion(request: Request):
+        return await process("fusion", request)
+
     @app.post("/api/evolution/catalog")
     async def catalog(request: Request):
         return await process("catalog", request)
@@ -103,6 +107,8 @@ def register(app, authorize):
             data = json.loads(buf.decode("utf-8"),object_pairs_hook=unique)
         except (ValueError,RecursionError):
             raise Problem(422,"invalid_json") from None
+        if op == "fusion":
+            return reply(await app.state.learning.run("fusion",data))
         if op == "catalog":
             return reply(await app.state.learning.run("catalog",data))
         if op == "retrieve":

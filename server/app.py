@@ -36,6 +36,17 @@ async def lifespan(app):
     library = HERE.parent / "Extensions" / "huapi-distiller" / "library.json"
     app.state.artists = json.loads(library.read_text())["artists"] if library.is_file() else []
 
+    app.state.aliases = {}
+    file = tagger.STATE / "fusion-aliases.json"
+    if file.is_file() and not file.is_symlink() and file.stat().st_size <= 512000:
+        try:
+            mapping = json.loads(file.read_text(encoding="utf8"))
+            if type(mapping) is dict and len(mapping)<=4096:
+                pairs = {composer.artist_key(k):composer.artist_key(v) for k,v in mapping.items()}
+                app.state.aliases = {k:v for k,v in pairs.items() if k and v and v not in pairs}
+        except (ValueError,OSError,AttributeError):
+            print("Invalid optional alias dictionary",flush=True)
+
     async def load():
         try:
             app.state.model = await asyncio.get_running_loop().run_in_executor(pool, Tagger)
@@ -104,6 +115,10 @@ async def health(request: Request, inventory: bool = False):
     response["learning"] = await app.state.learning.health()
     response["evolution"] = dict(contract="evolution-v1", max_candidates=10,
                                  paired=PAIRED, catalog=response["learning"]["ready"])
+    if hasattr(composer,"fusion"):
+        response["fusion"]=dict(contract="fusion-v1", axes=composer.FUSION_AXES, max_depth=3,
+                                regional_artists=PAIRED, aliases=len(app.state.aliases),
+                                memory=response["learning"]["ready"])
     if inventory:
         response["models"], response["notices"] = await asyncio.to_thread(list_models, app.state.model, state)
     return JSONResponse(response, headers={"Cache-Control": "no-store"})
@@ -128,6 +143,7 @@ async def inference_job(app, fn, *args):
 async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
                     threshold: float = Query(.35, ge=0, le=1),
                     refiner: Literal["tipo", "vlm"] = "tipo",
+                    fusion_depth: int = Query(0, ge=0, le=3),
                     candidate_count: int = Query(3, ge=3, le=10),
                     artist_threshold: float = Query(.10, ge=0, le=1),
                     artist_top_k: int = Query(5, ge=1, le=15), target_nai_model: str = Query("", max_length=96)):
@@ -157,6 +173,12 @@ async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
         result = await inference_job(app, predict, app.state.model, raw,
                                                                  top_k, threshold, target_nai_model, app.state.artists,
                                                                  artist_threshold, artist_top_k, refiner, candidate_count)
+        if fusion_depth and hasattr(composer,"fusion"):
+            try:
+                result["fusion"] = await inference_job(app, composer.fusion, app.state.model, raw, fusion_depth,
+                                                       result.get("artist_candidates",[]),app.state.aliases)
+            except (ValueError,RuntimeError,OSError):
+                result["fusion_status"]="unavailable"
         return JSONResponse(dict(result, request_id=str(uuid4()), elapsed_ms=round(1000 * (time.monotonic()-started))),
                             headers={"Cache-Control": "no-store"})
     except ValueError as exc:
@@ -165,7 +187,7 @@ async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
         app.state.active -= 1
 
 @app.post("/api/compare")
-async def compare_images(request: Request):
+async def compare_images(request: Request, fusion_depth:int=Query(0,ge=0,le=3)):
     authorize(request)
     if not PAIRED:
         raise HTTPException(409, "请在服务器启用 Camie v2 + Kaloscope 2.0")
@@ -190,6 +212,8 @@ async def compare_images(request: Request):
                     raise HTTPException(413, "单张图片超过 8 MB")
                 pair.append(raw)
         report = await inference_job(app, composer.compare, app.state.model, *pair)
+        if fusion_depth and hasattr(composer,"regional_delta"):
+            report["regional_delta"] = await inference_job(app,composer.regional_delta,*pair)
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

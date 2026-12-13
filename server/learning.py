@@ -211,6 +211,57 @@ class Memory:
             key, version = self.meta(db)
             return dict(contract="learning-v1", ready=True, store_id=key, memory_version=version)
 
+    def fusion(self, data):
+        """Bounded machine observations, separate from preference learning and TTL caches."""
+        check(type(data) is dict and data.get("op") in ("save","read","remove"))
+        op=data["op"]
+        fields(data, "op store_id model" + {"save":" trial","read":"","remove":" id"}[op])
+        with self.transaction() as db:
+            store,_=self.meta(db)
+        check(uid(data["store_id"]) == store,409,"wrong_store")
+        target=model(data["model"])
+        def validate_trial(item):
+            fields(item,"id artists scores styles change")
+            item["id"]=uid(item["id"])
+            check(type(item["artists"]) is list and len(item["artists"])>0)
+            artists(item["artists"])
+            check(type(item["scores"]) is list and len(item["scores"])==12 and
+                  all(type(n) is int and 0<=n<=100 for n in item["scores"]))
+            check(type(item["styles"]) is list and len(item["styles"])<=14 and
+                  all(type(s) is str and s in STYLES for s in item["styles"]))
+            check(item["change"] in ("first","better","worse","tie"))
+            return item
+        if op=="save":
+            trial=validate_trial(data["trial"])
+        if op=="remove":
+            record=uid(data["id"])
+        path=self.path.with_name("evolution.sqlite3")
+        for suffix in ("","-wal","-journal","-shm"):
+            f=Path(str(path)+suffix)
+            check(not f.is_symlink() and (not f.exists() or f.is_file() and f.stat().st_nlink==1),503)
+        fd=os.open(path,os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600)
+        os.close(fd)
+        db=sqlite3.connect(path,timeout=.35)
+        try:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("CREATE TABLE IF NOT EXISTS fusion_trials(store TEXT, model TEXT, id TEXT, data TEXT, PRIMARY KEY(store,model,id))")
+            with db:
+                if op=="save":
+                    db.execute("INSERT OR REPLACE INTO fusion_trials VALUES(?,?,?,?)",(store,target,trial["id"],encode(trial)))
+                    db.execute("DELETE FROM fusion_trials WHERE rowid IN (SELECT rowid FROM fusion_trials WHERE store=? ORDER BY rowid DESC LIMIT -1 OFFSET 512)",(store,))
+                elif op=="remove":
+                    db.execute("DELETE FROM fusion_trials WHERE store=? AND model=? AND id=?",(store,target,record))
+                results=[]
+                if op=="read":
+                    for row in db.execute("SELECT data FROM fusion_trials WHERE store=? AND model=? ORDER BY rowid DESC LIMIT 24",(store,target)):
+                        item=validate_trial(json.loads(row[0]))
+                        if len(encode(results+[item]).encode())>56000:
+                            break
+                        results.append(item)
+                return dict(contract="fusion-v1",trials=results)
+        finally:
+            db.close()
+
     def catalog(self, data):
         # Separate, expiring machine assessments. Never mutate human events/version.
         check(type(data) is dict and data.get("op") in ("read","save"))
@@ -224,7 +275,7 @@ class Memory:
         name = data["artist"]
         check(type(name) is str and re.fullmatch(r"artist:[\w.()~!+'@&-]{1,110}",name))
         def checked(scores, ids):
-            check(type(scores) is list and len(scores) == 6 and
+            check(type(scores) is list and len(scores) in (6,12) and
                   all(type(n) is int and 0 <= n <= 100 for n in scores))
             check(type(ids) is list and 1 <= len(ids) <= 5 and
                   all(type(n) is int and 0 < n < 2**53 for n in ids) and len(set(ids)) == len(ids))

@@ -47,6 +47,29 @@ class CompositionTests(unittest.TestCase):
         m.tipo.expand.return_value = ("window, backlighting, red dress, artist:untrusted, 2girls, red hair", 21)
         return m
 
+    def test_fusion_optional_regions_and_aliases(self):
+        m=self.fixture()
+        m.aux.kalo=True
+        token="fusion-test-01234567890123456789"
+        image=io.BytesIO()
+        Image.effect_noise((420,540),100).convert("RGB").save(image,"PNG")
+        raw=image.getvalue()
+        h={"Authorization":"Bearer "+token,"Content-Type":"image/png"}
+        with patch.dict(os.environ,WUJIE_TOKEN=token),patch.object(app,"Tagger",lambda:m),TestClient(app.app) as client:
+            for i in range(100):
+                health=client.get("/health",headers=h).json()
+                if health["status"]=="ready": break
+                time.sleep(.01)
+            self.assertEqual(health["fusion"]["contract"],"fusion-v1")
+            self.assertNotIn("fusion",client.post("/api/predict",content=raw,headers=h).json())
+            self.assertEqual(client.post("/api/predict?fusion_depth=4",content=raw,headers=h).status_code,422)
+            r=client.post("/api/predict?fusion_depth=2",content=raw,headers=h).json()
+            self.assertEqual(len(r["artists"]),3)
+            self.assertEqual(len(r["fusion"]["regions"]),2)
+            self.assertEqual(len(r["fusion"]["axes"]),12)
+            self.assertTrue(r["fusion"]["regions"][0]["artists"])
+            self.assertTrue(all(v==0 for row in app.composer.regional_delta(raw,raw).values() for v in row.values()))
+
     def test_ranked_candidates_preserve_legacy_trio(self):
         m=self.fixture()
         m.aux.labels=[("artist_"+str(i),1) for i in range(13)]

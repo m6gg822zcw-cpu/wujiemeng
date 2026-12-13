@@ -177,3 +177,71 @@ def compare(model, reference, generated):
     ]
     return dict(summary="\n".join(summary), artists=changes, generated_top3=[a for _,a in current],
                 missing=missing, added=extra, visual_delta=delta)
+
+
+# fusion-v1 uses bounded geometric crops, never claims to have detected anatomy.
+FUSION_AXES = ["面部", "眼睛", "比例", "线条", "头发", "皮肤", "上色", "光影", "配色", "材质", "背景", "后期"]
+
+
+def artist_key(value):
+    if not isinstance(value, str):
+        return ""
+    tag = "_".join(value.strip().lower().removeprefix("artist:").replace("_", " ").split())
+    return "artist:" + tag if re.fullmatch(r"[\w.()~!+'@&-]{1,110}", tag) else ""
+
+
+def regional_view(raw):
+    with Image.open(io.BytesIO(raw)) as src:
+        if src.width * src.height > 20_000_000 or src.format not in ("PNG","JPEG","WEBP"):
+            raise ValueError("图片超出区域分析范围")
+        im = ImageOps.exif_transpose(src).convert("RGBA")
+        im.thumbnail((896,896), Image.Resampling.LANCZOS)
+        base = Image.new("RGB", im.size, "white")
+        base.paste(im, mask=im.getchannel("A"))
+    w,h = base.size
+    for label,(x,y,r,b) in [
+        ("上部",(.14,0,.86,.62)), ("中央",(.20,.20,.80,.86)), ("下部",(0,.45,1,1))
+    ]:
+        box = tuple(round(d*f) for d,f in zip((w,h,w,h),(x,y,r,b)))
+        if min(box[2]-box[0],box[3]-box[1]) < 96:
+            continue
+        crop = base.crop(box)
+        a = np.asarray(crop.resize((96,96),Image.Resampling.LANCZOS),dtype=np.float32)/255
+        y0 = a @ np.array([.2126,.7152,.0722],dtype=np.float32)
+        saturation = (a.max(axis=2)-a.min(axis=2))/np.maximum(a.max(axis=2),.001)
+        edges = (np.abs(np.diff(y0,axis=0)).mean()+np.abs(np.diff(y0,axis=1)).mean())*.5
+        metrics = dict(zip(("亮度","对比度","饱和度","边缘强度"),
+                           [round(float(n),5) for n in (y0.mean(),y0.std(),saturation.mean(),edges)]))
+        yield label, crop, metrics
+
+
+def fusion(model, raw, depth, candidates, aliases):
+    aux = getattr(model,"aux",None)
+    regions, names = [], {}
+    def canonical(raw_name):
+        key = artist_key(raw_name)
+        if key:
+            names[key] = aliases.get(key,key)
+            return names[key]
+    for entry in candidates:
+        canonical(entry["tag"])
+    for label,crop,metrics in regional_view(raw):
+        if len(regions) >= depth:
+            break
+        hits = []
+        if getattr(aux,"kalo",False) and metrics["对比度"]>.035 and metrics["边缘强度"]>.004:
+            buf=io.BytesIO()
+            crop.save(buf,"PNG")
+            scores,_=aux.scores(buf.getvalue())
+            for _,row in top_artists(aux,scores):
+                tag=canonical(row["tag"])
+                if tag and tag not in hits:
+                    hits.append(tag)
+        regions.append(dict(region=label,metrics=metrics,artists=hits))
+    return dict(contract="fusion-v1",regions=regions,aliases=names,axes=FUSION_AXES)
+
+
+def regional_delta(left, right):
+    base={label:metrics for label,_,metrics in regional_view(left)}
+    return {label:{k:round(value-base[label][k],5) for k,value in metrics.items()}
+            for label,_,metrics in regional_view(right) if label in base}
