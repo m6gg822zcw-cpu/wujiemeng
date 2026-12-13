@@ -156,7 +156,7 @@ actor PublicDanTransport:DanTransport {
         try await Task.sleep(until:turn,clock:.continuous)
         guard ContinuousClock.now>=retryAfter else { throw StudioError("D 站限流中，请稍后再试") }
         var req=URLRequest(url:url)
-        req.setValue("WujieAtelier/2.2.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)",forHTTPHeaderField:"User-Agent")
+        req.setValue("WujieAtelier/2.3.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)",forHTTPHeaderField:"User-Agent")
         req.setValue(image ? "image/jpeg,image/png,image/webp" : "application/json",forHTTPHeaderField:"Accept")
         let (bytes,res)=try await session.bytes(for:req)
         guard let http=res as? HTTPURLResponse else { throw StudioError("D 站没有返回有效响应") }
@@ -230,7 +230,7 @@ struct DanAPI {
         guard let url=path.url else {throw StudioError("D 站检索词无效")}
         return url
     }
-    func search(_ raw:String,kind:DanKind,options:DanPreferences) async throws -> DanResults {
+    func search(_ raw:String,kind:DanKind,options:DanPreferences,limit:Int = 3,exactArtist:Bool = false) async throws -> DanResults {
         let url=try Self.endpoint(raw,kind:kind,options:options)
         let bytes=try await transport.get(url,image:false)
         try Task.checkCancellation()
@@ -249,9 +249,9 @@ struct DanAPI {
         var sources=Set<String>(), ids=Set<Int>(), attempts=0
         for post in rows.prefix(40) {
             try Task.checkCancellation()
-            if results.samples.count>=3 || attempts>=6 { break }
+            if results.samples.count>=max(1,min(limit,5)) || attempts>=min(10,max(6,limit*2)) { break }
             results.scanned+=1
-            guard post.fits(options),let url=post.sampleURL,
+            guard post.fits(options), !exactArtist || PromptBuilder.artistKey(post.artist)==PromptBuilder.artistKey(raw),let url=post.sampleURL,
                   ids.insert(post.id).inserted, sources.insert(post.md5 ?? url.absoluteString).inserted else {
                 results.rejected+=1
                 continue

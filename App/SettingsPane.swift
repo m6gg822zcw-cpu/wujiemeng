@@ -78,7 +78,7 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Button("清除本地缓存") {
                         Task {
-                            do { try await ModelCache.shared.clear() }
+                            do { try await ModelCache.shared.clear(); store.state.assessments=[]; store.save() }
                             catch { status = error.localizedDescription }
                             cacheStats = await ModelCache.shared.stats()
                         }
@@ -112,15 +112,15 @@ struct SettingsPane: View {
                     Toggle("网关允许模型自动测图", isOn: $store.settings.automatedTests).disabled(officialNAI)
                     Text(officialNAI
                          ? "官方直连：自动提取与组装完成后，由你逐张点击测图。"
-                         : "仅适用于提供 NAI generate-image 协议并允许自动化的网关。开启后，点击开始即按本次上限自动请求测图。")
+                         : "仅适用于提供 NAI generate-image 协议并允许自动化的网关。开启后可自动测图并产生费用，默认不限次数，可随时停止。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Stepper("每次最多测图 \(store.settings.maxImages) 张", value: $store.settings.maxImages, in: 0...12)
+                    Text(store.settings.limitDescription).font(.footnote)
                 } header: { Text("NAI 生图连接") }
 
                 Section("法典与操作") {
                     TextField("法典网址", text: $store.settings.codexURL)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Stepper("工具轮数上限 \(store.settings.maxRounds)", value: $store.settings.maxRounds, in: 4...80, step: 4)
+                    NavigationLink("画风进化与调用预算") { EvolutionView(store:store,learning:store.learning) }
                     Stepper("最大输出 \(store.settings.maxTokens) token", value: $store.settings.maxTokens, in: 1024...32768, step: 1024)
                     Picker("输出长度参数", selection: $store.settings.tokenField) {
                         Text("max_tokens").tag("max_tokens")

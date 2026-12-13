@@ -130,8 +130,12 @@ enum Disk {
                     UserDefaults.standard.set(encoded, forKey: "studio.settings.v1")
                 }
             }
+            if saved.evolution == nil {
+                saved.upgradeLimits()
+                if let data=try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data,forKey:"studio.settings.v1") }
+            }
             settings = saved
-        } else { settings = Settings() }
+        } else { var s=Settings(); s.upgradeLimits(); settings=s }
         UserDefaults.standard.set(true, forKey: "studio.migrated.110")
         state = SavedState()
         goal = UserDefaults.standard.string(forKey: "studio.goal") ?? ""
@@ -143,6 +147,7 @@ enum Disk {
         do {
             let loaded = try await Task.detached(priority: .userInitiated) { try Disk.load() }.value
             state = loaded
+            state.assessments=loaded.assessments?.filter { $0.fresh }
             writable = true
             let selection = UserDefaults.standard.string(forKey: "studio.recipe")
             if let selection {

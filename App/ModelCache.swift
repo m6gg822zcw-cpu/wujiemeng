@@ -12,7 +12,7 @@ enum ModelCacheUse: String {
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return ["role": "assistant", "content": text]
         }
-        guard !calls.isEmpty, calls.count <= 12 else { return nil }
+        guard !calls.isEmpty else { return nil }
         var result: [[String: Any]] = []
         for call in calls {
             guard let id = call["id"] as? String, !id.isEmpty,

@@ -1613,3 +1613,126 @@ final class DanbooruQualityTests:XCTestCase {
     }
     #endif
 }
+
+final class EvolutionTests:XCTestCase {
+    func testOldLimitsMigrateOnceAndCustomLimitsSurvive() throws {
+        var old=Settings()
+        old.maxRounds=80; old.maxImages=12
+        var s=try JSONDecoder().decode(Settings.self,from:JSONEncoder().encode(old))
+        s.upgradeLimits()
+        XCTAssertEqual(s.maxRounds,0)
+        XCTAssertTrue(s.allowsImage(5000))
+        XCTAssertFalse(s.automatedTests)
+        s.maxRounds=170; s.maxImages=35
+        s.upgradeLimits()
+        XCTAssertEqual(s.maxRounds,170)
+        XCTAssertTrue(s.allowsImage(34))
+        XCTAssertFalse(s.allowsImage(35))
+        XCTAssertEqual(try JSONDecoder().decode(Settings.self,from:JSONEncoder().encode(s)),s)
+    }
+    func testMeterAndLoopHaveNoTotalCeiling() throws {
+        var guardrail=LoopWatch()
+        let m=UsageMeter()
+        for i in 0..<300 {
+            XCTAssertFalse(guardrail.stuck("progress-\(i)"))
+            try m.reserve(image:false,auxiliary:false,estimate:0)
+            try m.reserve(image:true,auxiliary:false,estimate:0)
+        }
+        XCTAssertEqual(m.totals[0],300)
+        XCTAssertEqual(m.totals[1],300)
+        for _ in 1...3 { XCTAssertFalse(guardrail.stuck("same")) }
+        XCTAssertTrue(guardrail.stuck("same"))
+        m.reset(budget:1)
+        try m.reserve(image:false,auxiliary:true,estimate:0)
+        XCTAssertThrowsError(try m.reserve(image:false,auxiliary:false,estimate:0))
+        XCTAssertNoThrow(try m.reserve(image:true,auxiliary:false,estimate:0))
+    }
+    func testModeSizesAndDisabledD() {
+        var s=Settings()
+        s.evo.cross=true
+        XCTAssertEqual(Exploration.allCases.map(\.samples),[1,3,5])
+        XCTAssertEqual(Exploration.allCases.map(\.count),[3,6,10])
+        s.evo.mode = .maximum
+        XCTAssertEqual(s.candidateCount,10)
+        s.danbooru=DanPreferences(enabled:false)
+        XCTAssertEqual(s.candidateCount,3)
+    }
+    func testRankingRejectsMalformedAndLowQualityPosts() throws {
+        let raw=#"[{"post_id":1,"quality":95,"severe_defect":false,"scores":[100,100,100,0,0,100]},{"post_id":2,"quality":100,"severe_defect":true,"scores":[100,100,100,100,100,100]},{"post_id":3,"quality":17,"severe_defect":false,"scores":[99,99,99,99,99,99]}]"#
+        func parse(_ text:String) throws -> StyleMatch? {
+            try StyleMatch.read(text,ids:[1,2,3],floor:75,key:"abc",model:Settings.full5,artist:"artist:test")
+        }
+        let row=try XCTUnwrap(parse(raw))
+        XCTAssertEqual(row.post_ids,[1])
+        XCTAssertEqual(row.total,70)
+        XCTAssertThrowsError(try parse(raw.replacingOccurrences(of:"100",with:"110")))
+        XCTAssertThrowsError(try parse(raw.replacingOccurrences(of:"\":2,",with:"\":1,")))
+        XCTAssertThrowsError(try parse("[]"))
+        XCTAssertNil(try parse(raw.replacingOccurrences(of:"95",with:"45")))
+    }
+    func testSelectionAndExpiry() {
+        func row(_ n:Int)->StyleMatch {
+            StyleMatch(key:"k\(n)",model:Settings.full5,artist:"artist:a\(n)",scores:Array(repeating:n,count:6),post_ids:[1])
+        }
+        var expired=row(99)
+        expired.created=Date().addingTimeInterval(-172801)
+        XCTAssertFalse(expired.fresh)
+        XCTAssertTrue(row(99).fresh)
+        let chosen=StyleMatch.choose([99,99,70,80,30,81,90,77,91].map(row))
+        XCTAssertEqual(chosen.map(\.total),[99,91,90,81,80])
+        XCTAssertTrue(StyleMatch.choose([row(64)]).isEmpty)
+    }
+    func testIndependentHumanVotesVersusDuplicatesAndWithdrawal() throws {
+        let store=UUID(),model=Settings.full5
+        let a=learningFixture(store,1), b=learningFixture(store,2), c=learningFixture(store,3)
+        XCTAssertTrue(TrialEvidence.collect([a,a,b],model:model).allSatisfy { $0.pool == .pending })
+        let rows=TrialEvidence.collect([a,a,b,c,singleFixture(store)],model:model)
+        XCTAssertEqual(rows.count,2)
+        XCTAssertEqual(rows.first(where:{$0.experiment.axis=="match"})?.pool,.good)
+        XCTAssertEqual(rows.first(where:{$0.experiment.axis=="taste"})?.pool,.bad)
+        var d=learningFixture(store,4)
+        d.feedback.match_vote="a"
+        XCTAssertEqual(TrialEvidence.collect([a,b,c,d],model:model).first(where:{$0.experiment.axis=="match"})?.pool,.good)
+        var withdrawn=c
+        withdrawn.revoked=true
+        XCTAssertTrue(TrialEvidence.collect([a,b,withdrawn],model:model).allSatisfy { $0.pool == .pending })
+        XCTAssertTrue(TrialEvidence.collect([a,b,c],model:"other").isEmpty)
+        XCTAssertTrue(ArtistProfile.make(SavedState(),model:"other",trials:rows).isEmpty)
+    }
+    func testPairedContributionRequiresMatchingControlsAndQuality() throws {
+        let fixture=learningFixture(UUID(),1).feedback
+        let origin=LearningOrigin(task:fixture.task_id,group:fixture.reference_group,files:["ref"],model:Settings.full5)
+        func sample(_ shot:LearningShot)->TestImage {
+            let recipe=Recipe(id:shot.recipe_id,name:"sample",artists:[ArtistWeight(id:UUID(),weight:shot.artists[0].weight)],scene:"cloud",style:"",negative:"",analysis:"")
+            var t=TestImage(id:shot.test_id,file:"a",recipe:recipe,prompt:"cloud",negative:"",seed:42,settings:Settings())
+            t.origin=origin;t.snapshot=shot;t.qualityChecked=true
+            return t
+        }
+        let a=sample(fixture.a)
+        var b=sample(try XCTUnwrap(fixture.b))
+        b.recipe.parentID=a.recipe.id
+        XCTAssertEqual(Contribution.changed(a,b),0)
+        XCTAssertEqual(Contribution.reduced(1.2),1.05,accuracy:0.0001)
+        XCTAssertEqual(Contribution.reduced(0.09),0.05)
+        b.qualityHold="blocked"
+        XCTAssertNil(Contribution.changed(a,b))
+        b.qualityHold=nil
+        b.snapshot?.controls_hash=nil
+        XCTAssertNil(Contribution.changed(a,b))
+    }
+    func testScoreRequestContainsOnlyStructuredFields() throws {
+        let read=ScoreExchange(op:"read",store_id:UUID(),key:String(repeating:"a",count:64),model:Settings.full5,artist:"artist:test")
+        let obj=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(read)) as? [String:Any])
+        XCTAssertEqual(Set(obj.keys),Set(["store_id","op","key","artist","model"]))
+    }
+}
+
+extension DanbooruQualityTests {
+    func testExactArtistCrossCheckAndAdditionalLookups() async throws {
+        let api=try source([row(8,["tag_string_artist":"other"]),row(9)])
+        let batch=try await api.search("artist:sample_artist",kind:.posts,options:DanPreferences(),limit:5,exactArtist:true)
+        XCTAssertEqual(batch.samples.map(\.id),[9])
+        let other=try await api.search("artist:absent",kind:.posts,options:DanPreferences(),limit:5,exactArtist:true)
+        XCTAssertTrue(other.samples.isEmpty)
+    }
+}

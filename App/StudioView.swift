@@ -185,6 +185,7 @@ struct Workbench: View {
     @State private var showDistiller = false
     @State private var showPrivateInference = false
     @State private var showDan=false
+    @State private var showEvolution=false
     @State private var photoProblem:String?
     var body: some View {
         ScrollView {
@@ -260,6 +261,20 @@ struct Workbench: View {
                 } else {
                     Button { store.tab=4 } label: { Label("持续学习 · 未开启",systemImage:"brain") }
                         .foregroundStyle(.secondary).font(.subheadline)
+                }
+                Button { showEvolution=true } label: {
+                    HStack {
+                        Label("画风进化",systemImage:"slider.horizontal.3")
+                        Spacer()
+                        Text(store.settings.evo.cross ? store.settings.evo.mode.title+" · 已开启" : "核验与经验库").font(.caption)
+                        Image(systemName:"chevron.right").font(.caption)
+                    }.padding(14).background(Theme.panel,in:RoundedRectangle(cornerRadius:16))
+                }.foregroundStyle(Theme.cyan).disabled(store.busy)
+                .sheet(isPresented:$showEvolution) {
+                    NavigationStack {
+                        EvolutionView(store:store,learning:store.learning)
+                            .toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成"){showEvolution=false} } }
+                    }
                 }
                 Button { showDan=true } label: {
                     HStack {
@@ -840,6 +855,7 @@ struct GalleryPane: View {
                         }
                         LessonDetail(store:store,id:test.id)
                         if !test.review.isEmpty { Text(test.review).font(.subheadline) }
+                        ContributionPanel(store:store,agent:agent,test:test) { selected=nil }
                         GalleryLearning(store:store,learning:store.learning,agent:agent,test:test) { selected=nil }
                         Text("正面").font(.headline)
                         Text(test.prompt).font(.subheadline.monospaced()).textSelection(.enabled)

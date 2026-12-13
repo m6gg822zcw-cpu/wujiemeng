@@ -1,0 +1,239 @@
+import SwiftUI
+
+struct EvolutionView:View {
+    @ObservedObject var store:StudioStore
+    @ObservedObject var learning:LearningStore
+    @State private var showClear=false
+    private var mode:Exploration { store.settings.evo.mode }
+    var body:some View {
+        Form {
+            Section("画师交叉核验") {
+                Toggle("独立反推时自动核验",isOn:$store.settings.evo.cross)
+                Picker("检索深度",selection:$store.settings.evo.mode) {
+                    ForEach(Exploration.allCases,id:\.self) { level in Text(level.title).tag(level) }
+                }.pickerStyle(.segmented)
+                Text("最多 \(mode.count) 位画师 × 每位 \(mode.samples) 张去重样图").font(.headline)
+                Text("按首张参考图核验。向 D 站查询候选名，将原图和筛过的作品发给所选复盘模型。未选复盘接口时使用主模型。每位最多一次视觉请求，可能计费。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if store.settings.evo.cross && (store.settings.inference==nil || !store.settings.dOptions.enabled) {
+                    Label("请先配置私有反推并启用 D 站",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                }
+                DisclosureGroup("六项评分与筛选") {
+                    ForEach(StyleMatch.axes.indices,id:\.self) { i in
+                        LabeledContent(StyleMatch.axes[i],value:"\(StyleMatch.weights[i])%")
+                    }
+                    Text("先排除严重缺陷及质量低于 \(store.settings.dOptions.minArt) 分的图。每项取中位数，综合分达到 65 的前五位交给主模型。样本不足时不补位。").font(.footnote)
+                }
+            }
+            Section("调用预算") {
+                LimitField(title:"工具轮数",value:$store.settings.maxRounds,unlimited:0)
+                LimitField(title:"自动测图",value:$store.settings.maxImages,unlimited:-1)
+                LimitField(title:"模型请求",value:$store.settings.evo.budget,unlimited:0)
+                Text("默认均不限次数。模型请求按单次任务的主模型与副模型实际提交计数，缓存命中不计。自动测图只适用于已开启自动化的网关，可能持续扣费。可在工坊停止，服务商额度仍生效。").font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("实测与经验") {
+                Toggle("在本机保留原图用于贡献测试",isOn:$store.settings.evo.track)
+                Text("打开后，新测图会关联本机参考图和参数。也可沿用持续学习的归档。请在测图画廊里选择一张图，逐位降低权重并对比。").font(.footnote).foregroundStyle(.secondary)
+                NavigationLink("画师档案 · "+store.settings.naiLabel) { ProfileList(store:store,learning:learning) }
+                NavigationLink("经验库 · 正向、反向、待验证、隔离") { EvidenceList(store:store,learning:learning) }
+            }
+            Section("评分缓存") {
+                Toggle("同步到已绑定的私有学习库",isOn:$store.settings.evo.sync)
+                Text("仅同步检索摘要、底模、画师名、原帖编号和六项分数。需开启学习同步及缓存。关闭记忆的任务跳过存取。有效期 48 小时。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                let rows=(store.state.assessments ?? []).filter { $0.fresh && $0.model==store.settings.naiModel }
+                ForEach(rows.prefix(10)) { item in
+                    DisclosureGroup(item.artist+" · "+String(format:"%.1f",item.total)) {
+                        Text(item.detail).font(.footnote)
+                        ForEach(item.post_ids,id:\.self) { id in
+                            if let link=URL(string:"https://danbooru.donmai.us/posts/\(id)") { Link("原帖 #\(id)",destination:link) }
+                        }
+                    }
+                }
+                Button("清除本机评分缓存",role:.destructive){showClear=true}
+                    .confirmationDialog("清除所有底模的本机评分？",isPresented:$showClear) {
+                        Button("清除",role:.destructive){store.state.assessments=[];store.save()}
+                    }
+            }
+        }.navigationTitle("画风进化").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct LimitField:View {
+    let title:String
+    @Binding var value:Int
+    let unlimited:Int
+    var body:some View {
+        Toggle(title+"不限次数",isOn:Binding(get:{ value==unlimited },set:{ value=$0 ? unlimited : 1 }))
+        if value != unlimited {
+            HStack {
+                Text(title+"上限")
+                TextField("次数",value:$value,format:.number.grouping(.never)).keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .onChange(of:value) { _,new in
+                        if new != unlimited { value=max(new,unlimited==0 ? 1:0) }
+                    }
+            }
+        }
+    }
+}
+
+private struct ProfileList:View {
+    @ObservedObject var store:StudioStore
+    @ObservedObject var learning:LearningStore
+    @State private var query=""
+    @State private var model=""
+    private var current:String { model.isEmpty ? store.settings.naiModel:model }
+    private var models:[String] {
+        var names=Set(store.state.images.map { $0.settings.naiModel })
+        names.formUnion([Settings.full5,"nai-diffusion-4-5-full",store.settings.naiModel])
+        names.formUnion((store.state.assessments ?? []).map(\.model))
+        return names.sorted()
+    }
+    var body:some View {
+        let trials=TrialEvidence.collect(learning.active,model:current)
+        let rows=ArtistProfile.make(store.state,model:current,trials:trials)
+        List {
+            Picker("生图底模",selection:Binding(get:{current},set:{model=$0})) {
+                ForEach(models,id:\.self) { name in Text(name).tag(name) }
+            }
+            if current != store.settings.naiModel { Text("其他底模只读显示本机记录。切换生图底模后可查看对应的人工验证。").font(.footnote) }
+            if rows.isEmpty { Text("暂无档案。开启核验或贡献测试后，合格样本将按底模分开统计。").foregroundStyle(.secondary) }
+            ForEach(rows.filter{query.isEmpty || $0.tag.localizedCaseInsensitiveContains(query)}) { item in
+                NavigationLink {
+                    List {
+                        Section("仅供观察") {
+                            Text("合格测图 \(item.uses) 张")
+                            Text("常见风格 · "+item.common.prefix(8).map(LearningRules.label).joined(separator:"、"))
+                            Text("常见搭配 · "+item.partners.prefix(5).joined(separator:"、"))
+                            Text("共同出现次数不能证明画师互相增强。").font(.footnote)
+                        }
+                        Section("人工实测") {
+                            Text(item.tested)
+                            ForEach(item.trials.filter{$0.pool != .pending}) { row in TrialRow(row:row) }
+                        }
+                        Section("近期样图核验") {
+                            ForEach(item.matches) { row in
+                                Text(row.detail)
+                                Text("已筛选原帖 · "+row.post_ids.map{String($0)}.joined(separator:" / ")).font(.caption)
+                            }
+                        }
+                    }.navigationTitle(item.tag).navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    VStack(alignment:.leading) {
+                        Text(item.tag)
+                        Text("\(item.uses) 张测图 · \(item.matches.count) 次核验").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }.searchable(text:$query,prompt:"输入画师名").navigationTitle("画师档案")
+    }
+}
+
+private struct TrialRow:View {
+    let row:TrialEvidence
+    var body:some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(row.summary).font(.subheadline.bold())
+            Text(row.experiment.partners.joined(separator:" + ")).font(.caption.monospaced())
+            Text(row.experiment.tags.map(LearningRules.label).joined(separator:"、")+" · "+LearningRules.label(row.experiment.issue)).font(.caption)
+            if row.pool == .good { Label("此组合支持该调整",systemImage:"checkmark.circle").foregroundStyle(.green) }
+            if row.pool == .bad { Label("此组合下该调整可能有冲突",systemImage:"exclamationmark.triangle").foregroundStyle(.orange) }
+        }
+    }
+}
+
+private struct EvidenceList:View {
+    @ObservedObject var store:StudioStore
+    @ObservedObject var learning:LearningStore
+    @State private var pool=TrialEvidence.Pool.pending
+    var body:some View {
+        let model=store.settings.naiModel
+        let trials=TrialEvidence.collect(learning.active,model:model).filter { $0.pool==pool }
+        let images=store.state.images.filter { test in
+            guard test.settings.naiModel==model else { return false }
+            if pool == .held { return test.qualityHold != nil }
+            return pool == .pending && test.usableForAnalysis && test.origin?.optedOut != true &&
+                (test.visualLesson != nil || test.comparison != nil)
+        }
+        List {
+            Picker("经验分类",selection:$pool) {
+                ForEach(TrialEvidence.Pool.allCases,id:\.self) { p in Text(p.rawValue).tag(p) }
+            }.pickerStyle(.segmented)
+            Text("同一底模、风格、画师组合及单项调权，至少 3 组独立参考图且人工投票同向达到 75% 才归入正向或反向。自动意见始终待验证。")
+                .font(.footnote).foregroundStyle(.secondary)
+            if trials.isEmpty && images.isEmpty { Text("当前底模暂无此类记录").foregroundStyle(.secondary) }
+            ForEach(trials) { row in TrialRow(row:row) }
+            ForEach(images) { sample in
+                DisclosureGroup(sample.recipe.name) {
+                    GalleryImage(name:sample.file,limit:320)
+                    if let reason=sample.qualityHold { Text(reason).foregroundStyle(.orange) }
+                    else {
+                        if let lesson=sample.visualLesson {
+                            Text("优点 · "+lesson.strengths)
+                            Text("不足 · "+lesson.weaknesses)
+                            Text("尝试 · "+lesson.next)
+                        }
+                        if let result=sample.serverReview { Text(result).font(.caption) }
+                    }
+                }
+            }
+        }.navigationTitle("经验库 · "+store.settings.naiLabel).navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct ContributionPanel:View {
+    @ObservedObject var store:StudioStore
+    @ObservedObject var agent:AgentEngine
+    let test:TestImage
+    let close:()->Void
+    @State private var selected:Int?
+    @State private var batch=false
+    private var configurable:[Int] {
+        test.recipe.artists.indices.filter { i in
+            let artist=test.recipe.artists[i]
+            return artist.locked != true && artist.weight>0.05
+        }
+    }
+    private func start(_ index:Int,all:Bool=false) {
+        close()
+        agent.retest(test,index:index,weight:Contribution.reduced(test.recipe.artists[index].weight),batch:all)
+    }
+    var body:some View {
+        if let shot=test.snapshot, shot.controls_hash != nil,shot.artists.count==test.recipe.artists.count,
+           test.usableForAnalysis, test.origin?.optedOut==false, test.origin?.files.count==1 {
+            DisclosureGroup("画师贡献测试") {
+                VStack(alignment:.leading,spacing:10) {
+                    Text("每次只降低一位画师，固定原种子、场景和其他参数。新图另存，保留原配方。").font(.footnote)
+                    ForEach(shot.artists.indices,id:\.self) { i in
+                        let item=shot.artists[i]
+                        let weight=Contribution.reduced(item.weight)
+                        Button(item.tag+"  "+String(format:"%.2f → %.2f",item.weight,weight)) { selected=i }
+                            .disabled(!configurable.contains(i))
+                        if let b=store.state.images.first(where:{Contribution.changed(test,$0)==i}) {
+                            HStack {
+                                GalleryImage(name:test.file,limit:360)
+                                GalleryImage(name:b.file,limit:360)
+                            }
+                            Text("基准 A 与复测 B · "+String(format:"%.2f → %.2f",item.weight,b.snapshot?.artists[i].weight ?? weight)).font(.caption)
+                            if let report=Contribution.report(test,b) {
+                                Text("与参考图的偏差缩小量，正值表示更接近").font(.caption)
+                                Text(report).font(.caption.monospaced())
+                            } else { Text("开启服务器测图对比后可查看数值变化。").font(.caption) }
+                        }
+                    }
+                    if store.settings.automatedTests && URL(string:store.settings.naiBase)?.host?.lowercased() != "image.novelai.net" && configurable.count>1 {
+                        Button("逐位测试全部 · \(configurable.count) 张") { batch=true }
+                            .disabled(store.settings.maxImages>=0 && configurable.count>store.settings.maxImages)
+                            .confirmationDialog("将按原参数逐位生成 \(configurable.count) 张，可能扣费",isPresented:$batch,titleVisibility:.visible) {
+                                Button("开始逐位测试") { if let i=configurable.first { start(i,all:true) } }
+                            }
+                    }
+                }.buttonStyle(.bordered).disabled(store.busy)
+                .confirmationDialog("将生成 1 张复测图，可能扣费",isPresented:Binding(get:{selected != nil},set:{if !$0 { selected=nil }}),titleVisibility:.visible,presenting:selected) { i in
+                    Button("确认单张测图") {start(i)}
+                }
+            }
+        }
+    }
+}

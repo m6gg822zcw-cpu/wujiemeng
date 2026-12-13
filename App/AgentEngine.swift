@@ -12,8 +12,8 @@ import Combine
     private var reviewedDraft: Recipe?
     private let dan:DanAPI
     private var danChecks=[Int:DanProof]()
-    private var danCalls=0
-    private var danBatches=0
+    private var verifiedIDs=Set<UUID>()
+    private var submitted=Set<String>()
     private var lastDanRound:Int?
     private var localArtists=[String:NAIEntry]()
     private var distillerMatches: [String:Double] = [:]
@@ -70,7 +70,7 @@ import Combine
         if !optimizingCurrent { browser.releasePage(); store.currentRecipeID=nil }
         lockedBase=baseline
         runRevision=store.referenceRevision
-        api.usage.reset()
+        api.usage.reset(budget:store.settings.evo.budget)
         visibleTestIDs = Set(store.state.images.filter { $0.recipe.id == baseline?.id && $0.usableForAnalysis }.map(\.id))
         UserDefaults.standard.set(store.goal,forKey:"studio.lastAnalysisGoal")
         running = true
@@ -88,8 +88,8 @@ import Combine
         distillerMatches.removeAll()
         localArtists.removeAll()
         danChecks.removeAll()
-        danCalls=0
-        danBatches=0
+        verifiedIDs.removeAll()
+        submitted.removeAll()
         lastDanRound=nil
         libraryCandidates.removeAll()
         lastCandidateRound = 0
@@ -201,14 +201,14 @@ import Combine
             "targetNAI":s.targetModelInfo, "sources":s.artistSources.map(\.summary),
             "baseParameters": ["width":s.width, "height":s.height, "steps":s.steps, "scale":s.scale, "rescale":s.cfgRescale ?? 0, "sampler":s.sampler, "seed":s.seed] as [String:Any],
             "autoParameters": s.automaticParameters ?? true, "imageModel": s.naiModel,
-            "maxToolRounds": s.maxRounds,
-            "maxTestAttempts": s.maxImages,
+            "maxToolRounds": s.maxRounds<=0 ? ("unlimited" as Any) : s.maxRounds,
+            "maxTestAttempts": s.maxImages<0 ? ("unlimited" as Any) : s.maxImages,
             "automatedTests": s.automatedTests,
             "seed": s.seed
         ]
         if s.dOptions.enabled {
             context["Danbooru"]=["最低画质评分":s.dOptions.minArt,"单独视觉复核":s.dOptions.screenWithAPI,
-                                    "纯文字主模型":s.reviewTextOnly,"最多样图检索批次":3] as [String:Any]
+                                    "纯文字主模型":s.reviewTextOnly,"样图检索批次":"unlimited"] as [String:Any]
         } else { context["Danbooru"]="已禁用，使用本地资料库" }
         if let baseline {
             context["currentRecipe"] = encodeString(baseline)
@@ -220,17 +220,22 @@ import Combine
                 ["id":$0.id.uuidString,"review":$0.review,"serverReview":$0.serverReview ?? "","prompt":$0.prompt]
             }
         }
+        let cross = baseline == nil && s.evo.cross && !references.isEmpty
+        if cross && (!s.dOptions.enabled || s.inference==nil) {
+            throw StudioError("交叉核验需要开启 D 站并配置私有反推，也可在画风进化中关闭此选项")
+        }
         var identifiedImages=0
         if let cfg = s.inference, !references.isEmpty {
             let revision = store.referenceRevision
             var reports: [InferenceResult] = []
             for (i, image) in references.enumerated() {
                 let primary = i == 0 && image === store.reference
-                if primary, cfg == store.settings.inference, let existing = store.inferenceReport, existing.target_nai_model == s.naiModel {
+                if primary, cfg == store.settings.inference, let existing = store.inferenceReport, existing.target_nai_model == s.naiModel,
+                   !cross || !cfg.automatic || (existing.artist_candidates?.count ?? 0)>=s.candidateCount {
                     reports.append(existing)
                 } else if cfg.automatic {
                     stage = "私有服务器反推"
-                    let result = try await InferenceClient.predict(image,model:s.naiModel,connection:cfg)
+                    let result = try await InferenceClient.predict(image,model:s.naiModel,connection:cfg,candidateCount:i==0 && cross ? s.candidateCount : 3)
                     try Task.checkCancellation()
                     guard revision == store.referenceRevision, cfg == store.settings.inference, s.naiModel == store.settings.naiModel else { throw CancellationError() }
                     if primary { store.inferenceReport = result }
@@ -238,7 +243,17 @@ import Combine
                 }
             }
             identifiedImages=reports.count
-            if !reports.isEmpty {
+            if cross {
+                guard let first=reports.first, let reference=references.first else {
+                    throw StudioError("请先执行服务器反推，或开启独立反推自动调用服务器")
+                }
+                let best=try await verifyCandidates(first,reference:reference,settings:s)
+                context["服务器标签"]=encodeString(reports.map(\.tags))
+                context["场景"]=reports.compactMap { $0.pipeline?.scene }
+                context["已核验候选"]=candidateContext(baseline:nil)
+                context["画风核验"]=best.map { ["画师":$0.artist,"评分":$0.detail,"样图编号":$0.post_ids,"匹配":$0.total] as [String:Any] }
+                context["组装规则"]="按首图画风和用户要求，仅选核验通过的 2–5 位候选，只有一位通过则仅用一位。按作用独立调权，评分不是权重。不得在画面与风格词中另加画师。"
+            } else if !reports.isEmpty {
                 context["私有服务器按参考图返回的标签与风格候选"] = encodeString(reports.map(\.evidence))
                 for report in reports where report.pipeline != nil {
                     for artist in try store.pipelineArtists(report) where !savedCandidates.contains(where: { $0.id == artist.id }) {
@@ -261,6 +276,21 @@ import Combine
         let hintTags = (store.inferenceReport?.tags.map(\.tag) ?? []) + (baseline?.style.components(separatedBy:",") ?? [])
         nextHint = await store.learning.retrieve(stage:"compose",artists:LearnedArtist.resolve(currentArtists,library:store.state.artists),
                                                  explicit:hintTags,continuing:baseline != nil)
+        if !store.learning.skip, !currentArtists.isEmpty, s.inference?.preferences.enabled == true, s.inference?.preferences.automatic == true {
+            let trials=TrialEvidence.collect(store.learning.active,model:s.naiModel)
+            let known=LearnedArtist.resolve(currentArtists,library:store.state.artists)
+            let names=known.map(\.tag)
+            let weights=known.map{Int(($0.weight*100).rounded())}
+            let styles=store.learning.styles.isEmpty ? LearningRules.normalize(hintTags) : store.learning.styles
+            let relevant=trials.filter { e in
+                let x=e.experiment
+                return e.pool != .pending && x.axis==store.learning.mode && x.issue==store.learning.issue &&
+                    x.tags==styles && x.partners==names && x.original==weights
+            }
+            if !relevant.isEmpty {
+                context["本机同条件实测，仅作建议，不改变锁定项"]=relevant.prefix(3).map { $0.pool.rawValue+" · "+$0.summary }
+            }
+        }
         let analysisNotes = try await store.extensionNotes(.analysis,goal:activeGoal)
         if !analysisNotes.isEmpty { context["用户启用的反推扩展"] = analysisNotes }
         var parts: [[String: Any]] = [["type": "text", "text": encodeString(context)]]
@@ -280,8 +310,10 @@ import Combine
             ["role": "system", "content": Self.instructions + "\n用户追加要求：\n" + s.systemAddition],
             ["role": "user", "content": userContent]
         ]
-        store.log("开始", "目标生图模型 " + s.naiLabel + " · 最多 \(s.maxRounds) 轮工具调用、\(s.maxImages) 次测图请求。")
-        let limit = max(1, min(s.maxRounds, 80))
+        store.log("开始", "目标生图模型 " + s.naiLabel + " · " + s.limitDescription)
+        let limit=s.maxRounds
+        var round=0
+        var loop=LoopWatch()
         let needsReview = !panelMembers.isEmpty || store.extensions.contains { $0.enabled && $0.hooks.contains(.review) }
         let tools = Self.recipeTools(autoParameters: s.automaticParameters ?? true, distiller: store.huaPiExtension?.enabled == true).filter {
             s.dOptions.enabled || ($0["function"] as? [String:Any])?["name"] as? String != "search_danbooru"
@@ -289,25 +321,26 @@ import Combine
         let assemblyTool = tools.filter { ($0["function"] as? [String: Any])?["name"] as? String == "assemble_recipe" }
         var announcedAssembly = false
         var lessonsOffered=false
-        for round in 1...limit {
+        while limit<=0 || round<limit {
+            round+=1
             try Task.checkCancellation()
             rounds = round
             stage = "模型决策 · 第 \(round) 轮"
             Self.trimHistory(&messages)
             let available = candidateContext(baseline: baseline)
-            let remaining = limit - round + 1
+            let remaining = limit<=0 ? Int.max : limit - round + 1
             let nearLimit = remaining <= (needsReview ? 3 : 2)
             let enoughBrowsing = !savedCandidates.isEmpty && round - lastCandidateRound >= 5
             let assembling = assembledIDs.isEmpty && (reviewedDraft != nil || (!available.isEmpty && (nearLimit || enoughBrowsing)))
             var request = messages
             if assembledIDs.isEmpty && (assembling || nearLimit) {
-                var progress: [String: Any] = ["剩余模型轮数": remaining, "本轮有来源的候选": available]
+                var progress: [String: Any] = ["剩余模型轮数": limit<=0 ? ("unlimited" as Any) : remaining, "本轮有来源的候选": available]
                 if assembling {
                     progress["下一步"] = "立即调用 assemble_recipe，逐位填写候选 ID 和权重并完成画面 TAG。可以只用一位合适画师。"
                     if let reviewedDraft { progress["待定稿配方"] = encodeString(reviewedDraft) }
                     if !lastToolIssue.isEmpty { progress["上次工具问题"] = lastToolIssue }
                     if !announcedAssembly {
-                        store.log("组装", "转入配方组装 · 还剩 \(remaining) 轮")
+                        store.log("组装", limit<=0 ? "转入配方组装" : "转入配方组装 · 还剩 \(remaining) 轮")
                         announcedAssembly = true
                     }
                     stage = "组装加权配方 · 第 \(round) 轮"
@@ -345,6 +378,16 @@ import Combine
                           "function":["name":"assemble_recipe", "arguments":arguments]]]
                 assistant["content"] = NSNull()
             }
+            if limit<=0 && (!calls.isEmpty || assembledIDs.isEmpty) {
+                let functions=calls.compactMap { $0["function"] as? [String:Any] }
+                let identity=encodeString(["actions":functions,"candidates":savedCandidates.count,"progress":reviewedDraft != nil] as [String:Any])
+                if loop.stuck(ModelCache.digest(Data(identity.utf8))) {
+                    if assembledIDs.isEmpty && (!savedCandidates.isEmpty || reviewedDraft != nil) { try saveProgressAtLimit() }
+                    stage="连续重复且没有进展，已暂停"
+                    store.log("暂停",stage)
+                    return
+                }
+            }
             if !calls.isEmpty { assistant["tool_calls"] = calls }
             messages.append(assistant)
             if calls.isEmpty {
@@ -357,7 +400,6 @@ import Combine
                 stage = "本轮已完成"
                 return
             }
-            guard calls.count <= 12 else { throw StudioError("模型单次返回过多工具调用") }
             var done = false
             var visuals: [[String: Any]] = []
             for call in calls {
@@ -403,6 +445,10 @@ import Combine
                     } else { store.log("工具", Self.label(name) + " · 成功") }
                 } catch is CancellationError { throw CancellationError() }
                 catch {
+                    if name == "generate_test" && attempts>0 {
+                        stage="已暂停自动测图，先检查记录与网关账单"
+                        throw error
+                    }
                     if name == "assemble_recipe" && (tuningBase != nil || lockedBase?.artists.contains(where:{$0.locked==true}) == true) {
                         store.log("保留原配方",error.localizedDescription)
                         stage="未采用不合规调整，已保留原配方"
@@ -449,7 +495,7 @@ import Combine
         var seen = Set<UUID>()
         let selected = savedCandidates.compactMap { candidate in store.state.artists.first { $0.id == candidate.id } }
         let previous = (baseline?.artists ?? []).compactMap { artist in store.state.artists.first { $0.id == artist.id } }
-        return (selected + previous + libraryCandidates).filter { !$0.source.isEmpty && seen.insert($0.id).inserted }
+        return (selected + previous + libraryCandidates).filter { (verifiedIDs.isEmpty || verifiedIDs.contains($0.id)) && !$0.source.isEmpty && seen.insert($0.id).inserted }
             .prefix(48).map { record in
                 var row: [String: Any] = ["id":record.id.uuidString, "tag":record.tag, "source":artistSource(for:record)]
                 if let saved = savedCandidates.first(where: { $0.id == record.id }) { row["候选权重"] = saved.weight }
@@ -470,9 +516,10 @@ import Combine
         let reason: String
         if let reviewedDraft {
             draft = reviewedDraft
-            reason = "模型已提交有效草案，轮数用尽，尚未完成复核定稿。"
+            reason = "模型已提交有效草案，任务暂停，尚未完成复核定稿。"
         } else if !savedCandidates.isEmpty {
-            draft = Recipe(name:"本轮画师串", artists:Array(savedCandidates.prefix(16)), scene:"", style:"", negative:"", analysis:"")
+            let safe=savedCandidates.filter { verifiedIDs.isEmpty || verifiedIDs.contains($0.id) }
+            draft = Recipe(name:"本轮画师串", artists:Array(safe.prefix(16)), scene:"", style:"", negative:"", analysis:"")
             reason = "保留本轮明确保存的画师。优先采用页面给出的有效权重，缺少时暂用 1.00。画面 TAG 和模型调参尚待补全。"
         } else {
             let detail = lastToolIssue.isEmpty ? "" : " 最近一次工具问题：" + lastToolIssue
@@ -587,13 +634,7 @@ import Combine
             guard options.enabled, options==store.settings.dOptions else { throw StudioError("D 站检索已关闭或设置已变化") }
             guard let kind=DanKind(rawValue:try text("kind")) else { throw StudioError("检索类型无效") }
             let query=try DanAPI.word(text("query"))
-            guard danCalls<8 else { throw StudioError("本轮 D 站检索已满，请从本地资料库继续") }
-            if kind == .posts {
-                guard danBatches<3,lastDanRound != rounds else { throw StudioError("每轮最多查询一批样图，每次任务最多三批") }
-                danBatches+=1
-                lastDanRound=rounds
-            }
-            danCalls+=1
+            if kind == .posts { lastDanRound=rounds }
             stage="检索 D 站 · "+kind.title
             let rev=store.referenceRevision
             var result=try await dan.search(query,kind:kind,options:options)
@@ -700,6 +741,14 @@ import Combine
                       let weight = item["weight"] as? Double else { throw StudioError("画师 ID 或权重无效") }
                 return ArtistWeight(id: id, weight: weight, source:artistSource(for:record))
             }
+            if !verifiedIDs.isEmpty {
+                guard artists.count>=min(2,verifiedIDs.count), artists.count<=5,
+                      artists.allSatisfy({ verifiedIDs.contains($0.id) }) else { throw StudioError("仅可使用交叉核验入选的画师 ID，请按通过人数选择 2–5 位") }
+                for field in ["scene","style"] {
+                    let words=args[field] as? String ?? ""
+                    guard words.range(of:#"(?i)artist\s*[:_]"#,options:.regularExpression)==nil else { throw StudioError("画师只能填入已核验列表") }
+                }
+            }
             var recipe = Recipe(name: try text("name"), artists: artists, scene: try text("scene"),
                                 style: args["style"] as? String ?? "", negative: args["negative"] as? String ?? "",
                                 analysis: args["analysis"] as? String ?? "")
@@ -752,19 +801,19 @@ import Combine
                     "status": "manual_generation",
                     "instruction": "提示词已保存。官方 NAI 要求用户逐张点击生图，请结束任务并提示用户点测图。已有测图可用 view_test 查看。"])
             }
-            guard attempts < max(0, min(s.maxImages, 12)) else { throw StudioError("本次测图请求次数已用完") }
+            guard s.allowsImage(attempts) else { throw StudioError("本次测图请求次数已用完") }
             guard let recipeID = UUID(uuidString: try text("recipe_id")),
                   assembledIDs.contains(recipeID), let recipe = store.state.recipes.first(where: { $0.id == recipeID }) else { throw StudioError("配方不存在") }
             // Count BEFORE the network request. A failed response may have already incurred charges.
             attempts += 1
             let image = try await generate(recipe: recipe, settings: s)
             if let problem=image.0.qualityHold {
-                return ToolResult(payload:["status":"quality_hold","message":problem,"remainingAttempts":s.maxImages-attempts,
+                return ToolResult(payload:["status":"quality_hold","message":problem,"remainingAttempts":s.maxImages<0 ? ("unlimited" as Any) : s.maxImages-attempts,
                                            "instruction":"测图已保存，禁止评价、调权或自动重试此样本，结束本次任务。"],done:true)
             }
             visibleTestIDs.insert(image.0.id)
             var payload:[String:Any]=["image_id":image.0.id.uuidString,"seed":image.0.seed,
-                                      "remainingAttempts":s.maxImages-attempts,"serverReview":image.0.serverReview ?? ""]
+                                      "remainingAttempts":s.maxImages<0 ? ("unlimited" as Any) : s.maxImages-attempts,"serverReview":image.0.serverReview ?? ""]
             if let lesson=image.0.visualLesson { payload["visualReview"]=lesson.data }
             if let status=image.0.visualStatus { payload["visualStatus"]=status }
             return ToolResult(payload:payload,image:s.reviewTextOnly ? nil : image.1)
@@ -795,8 +844,12 @@ import Combine
         let s = (base.automaticParameters ?? true) ? try recipe.parameters?.applying(to: base) ?? base : base
         let prompt = try PromptBuilder.build(recipe, library: store.state.artists)
         let revision = store.referenceRevision
-        let needsPair=base.visualChoice != nil || base.inference?.compares == true || base.inference?.preferences.enabled == true
-        let origin = frozen?.origin ?? (needsPair ? store.learning.origin : nil)
+        let tracking=base.evo.track && !store.learning.skip
+        let needsPair=tracking || base.visualChoice != nil || base.inference?.compares == true || base.inference?.preferences.enabled == true
+        var origin = frozen?.origin ?? (needsPair ? store.learning.origin : nil)
+        if tracking,origin==nil,let ref=store.reference {
+            origin=try await LearningOrigin.capture([ref],model:s.naiModel,task:UUID())
+        }
         let original: UIImage?
         if let frozen {
             guard let origin, let source=origin.files.first, let shot=frozen.snapshot, shot.controls_hash != nil,
@@ -817,6 +870,11 @@ import Combine
         if let original { try await QualityCheck.validate([original]) }
         try Task.checkCancellation()
         guard revision==store.referenceRevision else { throw CancellationError() }
+        if !manual {
+            let actual=try NAIRequest.payload(prompt:prompt,negative:recipe.negative,settings:s)
+            let signature=ModelCache.digest(try JSONSerialization.data(withJSONObject:actual,options:[.sortedKeys]))
+            guard submitted.insert(signature).inserted else { throw StudioError("这组提示词、参数和种子已提交过，已阻止重复扣费") }
+        }
         Diagnostics.shared.mark("提交测图")
         let data = try await api.generate(prompt: prompt, negative: recipe.negative, settings: s, key: readKey("nai"))
         try Task.checkCancellation()
@@ -834,7 +892,7 @@ import Combine
             await store.flush()
             return (test,image)
         }
-        if var group = origin, group.model==s.naiModel, base.inference?.preferences.enabled == true {
+        if var group = origin, group.model==s.naiModel, tracking || base.inference?.preferences.enabled == true || frozen != nil {
             group.optedOut = group.optedOut || excluded
             test.origin = group
             test.styleTags = frozen?.styleTags ?? labels
@@ -1107,7 +1165,7 @@ import Combine
         store.busy = true
         rounds = 0
         attempts = 1
-        api.usage.reset()
+        api.usage.reset(budget:store.settings.evo.budget)
         let revision=store.referenceRevision
         stage = "正在调用 NAI · 单张测图"
         let settings = store.settings
@@ -1149,7 +1207,7 @@ import Combine
         }
     }
 
-    func retest(_ prior:TestImage, index:Int, weight:Double) {
+    func retest(_ prior:TestImage, index:Int, weight:Double, batch:Bool=false) {
         guard !running, !store.busy, prior.settings.naiBase==store.settings.naiBase,
               prior.settings.naiModel==store.settings.naiModel, prior.recipe.artists.indices.contains(index),
               prior.recipe.artists[index].locked != true, prior.origin != nil else {
@@ -1158,19 +1216,40 @@ import Combine
         var s=prior.settings
         s.automaticParameters=false
         s.inference=store.settings.inference
-        var copy=prior.recipe
-        copy.parentID=copy.id
-        copy.id=UUID()
-        copy.artists[index].weight=weight
-        copy.name+=" · 复测"
-        copy.createdAt=Date()
-        running=true; store.busy=true; rounds=0; attempts=1
-        api.usage.reset()
-        stage="控制变量复测 · 一张"
+        s.evolution=store.settings.evolution
+        let positions=batch ? prior.recipe.artists.indices.filter {
+            prior.recipe.artists[$0].locked != true && prior.recipe.artists[$0].weight>0.05
+        } : [index]
+        let current=store.settings
+        guard prior.usableForAnalysis, prior.origin?.optedOut==false, prior.origin?.files.count==1,
+              !batch || (current.automatedTests && URL(string:current.naiBase)?.host?.lowercased() != "image.novelai.net" &&
+                         current.allowsImage(positions.count-1)) else {
+            store.notice="请核对自动化权限、测图预算和原图关联"; return
+        }
+        running=true; store.busy=true; rounds=0; attempts=0
+        api.usage.reset(budget:current.evo.budget)
+        stage="控制变量复测"
         task=Task {
             defer { closeUsage(); running=false; store.busy=false; task=nil }
             do {
-                _ = try await generate(recipe:copy,settings:s,manual:true,frozen:prior)
+                for i in positions {
+                    try Task.checkCancellation()
+                    guard current==store.settings else { throw CancellationError() }
+                    var copy=prior.recipe
+                    copy.parentID=copy.id
+                    copy.id=UUID()
+                    copy.artists[i].weight=batch ? Contribution.reduced(prior.recipe.artists[i].weight) : weight
+                    copy.name+=" · 复测 \(i+1)"
+                    copy.createdAt=Date()
+                    attempts+=1
+                    stage="逐位复测 \(attempts)/\(positions.count)"
+                    let (sample,_)=try await generate(recipe:copy,settings:s,manual:true,frozen:prior)
+                    try Task.checkCancellation()
+                    if !sample.usableForAnalysis { stage="复测未过质检，已暂停"; return }
+                    if batch && s.inference?.compares == true && sample.comparison==nil {
+                        stage="服务器对比不可用，已暂停复测";return
+                    }
+                }
                 stage="复测已保存"
                 store.tab=3
             } catch { store.notice=error.localizedDescription; stage="复测已停止，不会自动重发" }
@@ -1228,7 +1307,7 @@ import Combine
     五官、材质和结构，保存 review_test；需要时修正并再次组装。相同 seed 便于风格比较。
     自动测试不可用时，先完成配方，再提示用户点击单张测图。已生成图片可通过 view_test 检查。
     不得声称没有发生的搜索、生图、验证、相似度测量；视觉评价是主观观察，不能伪造精确相似度。
-    严格遵守图片次数与工具轮数上限。API 出错不可反复重复请求，尤其生图超时可能已经扣费。
+    unlimited 表示本次没有应用内次数上限；有自定预算时遵守预算。任务达到目标后及时 finish，禁止重复同一操作。API 出错不可反复重复请求，尤其生图超时可能已经扣费。
     工具必须串行调用；页面变化后使用新的元素 ID。遇登录/验证码时改查其他可读来源；若用户指定必须使用该站，记录需要用户在法典页处理的步骤。finish 前必须保存配方，并说明已完成、未完成与当前最佳配方。
     """
 
@@ -1274,11 +1353,105 @@ import Combine
                     "required": ["id", "weight"], "additionalProperties": false
                 ] as [String: Any]]
             ], required: ["name", "scene", "artists"] + (autoParameters ? ["parameters"] : [])),
-            tool("generate_test", "按配方调用已授权自动化网关测一张图；受本次次数上限约束。官方 NAI 返回需要手动点击。",
+            tool("generate_test", "按配方调用已授权自动化网关测一张图；可按需调用，遵守用户自定预算。官方 NAI 返回需要手动点击。",
                  ["recipe_id": string], required: ["recipe_id"]),
             tool("view_test", "查看已生成的真实测图与参数", ["image_id": string], required: ["image_id"]),
             tool("review_test", "保存实际观察到的测图优缺点与改进建议", ["image_id": string, "review": string], required: ["image_id", "review"]),
             tool("finish", "保存结论并结束任务", ["summary": string], required: ["summary"])
         ]
+    }
+}
+
+
+extension AgentEngine {
+    private func verifyCandidates(_ report:InferenceResult, reference:UIImage, settings s:Settings) async throws -> [StyleMatch] {
+        let choice=s.visualChoice ?? VisualChoice(s,secondary:false)
+        let (cfg,secret)=try choice.resolve(s,read:readKey)
+        var seen=Set<String>()
+        let list=(report.artist_candidates ?? report.artists).compactMap { row -> String? in
+            guard let word=try? DanAPI.word(row.tag), seen.insert(word).inserted else { return nil }
+            return "artist:"+word
+        }.prefix(s.candidateCount)
+        guard !list.isEmpty else { throw StudioError("没有可核验的画师，检查服务器模型或关闭交叉核验后再试") }
+        let original=try reference.modelDataURL(maxSide:1024)
+        let fingerprint=QualityCheck.scan(reference).fingerprint
+        let mode=s.evo.mode
+        let scope=["style-v1",ModelCache.digest(Data(original.utf8)),s.naiModel,mode.rawValue,
+                   String(s.dOptions.minArt),cfg.model,cfg.apiBase,ModelCache.digest(Data(secret.utf8))]
+        let skip=store.learning.skip
+        let cache = !skip && (s.useModelCache ?? true)
+        var sync = cache && s.evo.sync && s.inference?.preferences.sync == true && store.learning.enabled
+        var matches=[StyleMatch]()
+        var lastError=""
+        func ensureCurrent() throws {
+            try Task.checkCancellation()
+            guard runRevision==store.referenceRevision,s==store.settings,skip==store.learning.skip else { throw CancellationError() }
+        }
+        for (i,artist) in list.enumerated() {
+            try ensureCurrent()
+            stage="画风核验 \(i+1)/\(list.count) · \(artist)"
+            let key=ModelCache.digest(try JSONEncoder().encode(scope+[artist]))
+            if cache, let old=store.state.assessments?.first(where:{ $0.key==key && $0.artist==artist && $0.model==s.naiModel && $0.fresh }) {
+                matches.append(old)
+                store.log("命中本机评分",artist)
+                continue
+            }
+            let query=store.learning.bound.map { ScoreExchange(op:"read",store_id:$0,key:key,model:s.naiModel,artist:artist) }
+            if sync,let request=query,let c=s.inference {
+                do {
+                    if let row=try await request.send(c), row.post_ids.count<=mode.samples {
+                        try ensureCurrent()
+                        matches.append(row)
+                        store.log("命中服务器评分",artist)
+                        continue
+                    }
+                } catch {
+                    try ensureCurrent()
+                    sync=false
+                    store.log("画风核验","服务器评分缓存不可用，本次仅使用本机缓存。")
+                }
+            }
+            do {
+                let found=try await dan.search(artist,kind:.posts,options:s.dOptions,limit:mode.samples,exactArtist:true)
+                try ensureCurrent()
+                let samples=found.samples.filter { ($0.quality.fingerprint ^ fingerprint).nonzeroBitCount>4 }
+                guard !samples.isEmpty else { store.log("画风核验",artist+" 未找到独立合格样图"); continue }
+                let result=try await api.grade(samples,original:original,artist:artist,key:key,settings:s,read:readKey)
+                try ensureCurrent()
+                guard let row=result else { store.log("画风核验",artist+" 未通过视觉质检"); continue }
+                matches.append(row)
+                store.log("画风核验",artist+" · "+row.detail)
+                if cache {
+                    let history=(store.state.assessments ?? []).filter { $0.key != key && $0.fresh }
+                    store.state.assessments=[row]+Array(history.prefix(511))
+                    store.save()
+                }
+                if sync,let request=query,let c=s.inference,store.learning.bound==request.store_id {
+                    let write=ScoreExchange(op:"save",store_id:request.store_id,key:key,model:s.naiModel,artist:artist,
+                                             scores:row.scores,post_ids:row.post_ids)
+                    do { _=try await write.send(c) }
+                    catch { try ensureCurrent(); sync=false; store.log("画风核验","评分同步失败，已保留本机记录。") }
+                }
+            } catch {
+                try ensureCurrent()
+                let message=error.localizedDescription
+                lastError=message
+                store.log("核验未通过",artist+" · "+message)
+                if message.contains("预算") || message.contains("限流") || message.contains("401") || message.contains("403") { break }
+            }
+        }
+        try ensureCurrent()
+        let best=StyleMatch.choose(matches)
+        guard !best.isEmpty else {
+            throw StudioError("本次没有通过交叉核验的画师，未套用未经验证的配方。可调整筛选或检查 D 站与识图连接。"+lastError)
+        }
+        for item in best {
+            let url="https://danbooru.donmai.us/posts/\(item.post_ids[0])"
+            let record=try store.addArtist(tag:item.artist,source:url,evidence:item.detail,note:"D 站样图核验")
+            savedCandidates.append(ArtistWeight(id:record.id,weight:1,source:url))
+            verifiedIDs.insert(record.id)
+        }
+        store.log("画风核验","核验 \(list.count) 位，\(best.count) 位入选。评分只用于排序，权重由主模型另行决定。")
+        return best
     }
 }

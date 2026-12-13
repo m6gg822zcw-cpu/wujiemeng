@@ -93,11 +93,13 @@ struct InferenceResult: Codable {
     struct Artist: Codable {
         let tag, evidence, source, model_fit: String
         var weight: Double? = nil
+        var score: Double? = nil
     }
     struct Pipeline: Codable {
         let mode, scene, prompt, note: String
     }
     var pipeline: Pipeline? = nil
+    var artist_candidates: [Artist]? = nil
     let model, revision, target_nai_model, request_id: String
     let tags: [Tag]
     let artists: [Artist]
@@ -131,12 +133,13 @@ enum InferenceClient {
     }
 
     static func predict(_ image: UIImage, model: String, connection: InferenceConnection,
-                        top: Int = 10, threshold: Double = 0.35) async throws -> InferenceResult {
+                        top: Int = 10, threshold: Double = 0.35, candidateCount: Int = 3) async throws -> InferenceResult {
         guard let bytes = image.jpegData(compressionQuality: 0.9), bytes.count <= 8 * 1024 * 1024 else {
             throw StudioError("参考图无法编码或超过 8 MB")
         }
         let query = [URLQueryItem(name:"top_k",value:String(top)), URLQueryItem(name:"threshold",value:String(threshold)),
                      URLQueryItem(name:"target_nai_model",value:model),
+                     URLQueryItem(name:"candidate_count",value:String(max(3,min(10,candidateCount)))),
                      URLQueryItem(name:"refiner",value:connection.preferVLM == true ? "vlm" : "tipo")]
         let data = try await request(connection, .load(connection), path: "api/predict", query: query, body: bytes)
         let result = try JSONDecoder().decode(InferenceResult.self, from: data)

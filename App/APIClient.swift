@@ -26,7 +26,7 @@ final class APIClient {
             req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         }
         try Task.checkCancellation()
-        if body != nil { usage.submit(image:generation, auxiliary:auxiliary, estimate:estimate) }
+        if body != nil { try usage.reserve(image:generation,auxiliary:auxiliary,estimate:estimate) }
         let (file, response) = try await session.download(for: req)
         defer { try? FileManager.default.removeItem(at: file) }
         guard let http = response as? HTTPURLResponse else { throw StudioError("没有收到 HTTP 响应") }
@@ -165,6 +165,15 @@ final class UsageMeter: @unchecked Sendable {
     private let lock = NSLock()
     private var primary=0, other=0, images=0, hits=0, estimate=0
     private var input=0, output=0, inputs=0, outputs=0
+    private var budget=0
+    func reserve(image:Bool,auxiliary:Bool,estimate:Int) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard image || budget<=0 || primary+other<budget else { throw StudioError("本次模型请求已达到自定义预算") }
+        count(image,auxiliary,estimate)
+    }
+    private func count(_ image:Bool,_ auxiliary:Bool,_ estimate:Int) {
+        if image { images+=1 } else if auxiliary { other+=1 } else { primary+=1; self.estimate+=estimate }
+    }
     func submit(image:Bool,auxiliary:Bool,estimate:Int) {
         lock.lock(); defer { lock.unlock() }
         if image { images+=1 } else if auxiliary { other+=1 } else { primary+=1; self.estimate+=estimate }
@@ -175,8 +184,9 @@ final class UsageMeter: @unchecked Sendable {
         if let n=(usage?["completion_tokens"] ?? usage?["output_tokens"]) as? Int, (0...1000000000).contains(n) { outputs+=1; output+=n }
     }
     func hit() { lock.lock(); hits+=1; lock.unlock() }
-    func reset() {
+    func reset(budget:Int=0) {
         lock.lock(); defer { lock.unlock() }
+        self.budget=budget
         primary=0; other=0; images=0; hits=0; estimate=0
         input=0; output=0; inputs=0; outputs=0
     }

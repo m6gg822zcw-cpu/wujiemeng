@@ -186,6 +186,7 @@ struct InferenceResultView: View {
                     Section("本机学习") { LearningStrip(store:store,learning:store.learning) }
                 }
                 if let r = report {
+                    if let list=r.artist_candidates { Text("服务器候选 \(list.count) 位 · 可在工坊交叉核验").font(.caption) }
                     if let plan = r.pipeline {
                         Section(plan.mode == "tipo" ? "TIPO-500M · NAI 提示词" : "主模型精修前 · 候选串") {
                             Text(plan.prompt).font(.callout).textSelection(.enabled)
@@ -232,7 +233,7 @@ struct InferenceResultView: View {
                 try await QualityCheck.validate([image])
                 try Task.checkCancellation()
                 guard revision==store.referenceRevision else { return }
-                let result = try await InferenceClient.predict(image,model:model,connection:cfg,top:top,threshold:threshold)
+                let result = try await InferenceClient.predict(image,model:model,connection:cfg,top:top,threshold:threshold,candidateCount:store.settings.candidateCount)
                 try Task.checkCancellation()
                 guard revision == store.referenceRevision, cfg == store.settings.inference, model == store.settings.naiModel else { return }
                 store.inferenceReport = result

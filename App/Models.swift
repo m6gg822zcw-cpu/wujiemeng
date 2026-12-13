@@ -36,8 +36,9 @@ struct Settings: Codable, Equatable {
         if URL(string: codexURL)?.host?.lowercased() == "tags.gallery" { codexURL = Self.atlas }
         if naiModel == "nai-diffusion-4-5-full" { naiModel = Self.full5 }
     }
-    var maxRounds = 20
-    var maxImages = 2
+    var evolution: EvolutionOptions?
+    var maxRounds = 0
+    var maxImages = -1
     var maxTokens = 4096
     var tokenField = "max_tokens"
     var sendParallelToolParameter = false
@@ -154,6 +155,7 @@ struct SavedState: Codable {
     var recipes: [Recipe] = []
     var images: [TestImage] = []
     var logs: [RunLog] = []
+    var assessments: [StyleMatch]?
 }
 
 enum PromptBuilder {
