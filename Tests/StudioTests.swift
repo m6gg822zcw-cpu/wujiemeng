@@ -3163,6 +3163,29 @@ extension AtlasTests {
         XCTAssertTrue(result.leads.contains { $0.key=="nixeu" },result.notices.joined(separator:" / "))
         XCTAssertTrue(browser.isShowing(source))
     }
+    @MainActor func testLiveQuickTagArtistShowsDecodedArtwork() async throws {
+        let browser=BrowserEngine()
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true;browser.releasePage() }
+        do { try await browser.navigate(Settings.atlas) }
+        catch { throw XCTSkip("QuickTag unavailable: "+error.localizedDescription) }
+        let atlas=try XCTUnwrap(Settings().artistSources.first { $0.id=="quicktag" })
+        let scan=try await browser.scanAtlas(atlas,topics:[PaintTerm("nixeu","nixeu")],model:Settings.full5,views:2,images:true)
+        print("ATLAS_ARTIST_PIXELS screens=\(scan.screens) cards=\(scan.count) frames=\(scan.frames.count) notes=\(scan.notices)")
+        if scan.frames.isEmpty {
+            let status=try await browser.webView.evaluateJavaScript("""
+            const visible=Array.from(document.querySelectorAll('article.card img')).filter(i=>{
+                const r=i.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight;
+            });[visible.length,visible.filter(i=>i.complete&&i.naturalWidth>16&&i.naturalHeight>16).length];
+            """)
+            let counts=try XCTUnwrap(status as? [Int])
+            if counts.first==0 || counts.first != counts.last { throw XCTSkip("QuickTag artwork unavailable on this runner: \(counts) \(scan.notices)") }
+        }
+        XCTAssertFalse(scan.frames.isEmpty,scan.notices.joined(separator:" / "))
+        XCTAssertEqual(scan.frames.count,scan.screens)
+        XCTAssertTrue(scan.frames.allSatisfy { ($0.image.cgImage?.width ?? 0)>300 })
+        XCTAssertTrue(scan.leads.contains { $0.key=="nixeu" })
+    }
 }
 #endif
 
@@ -3216,5 +3239,64 @@ extension AtlasTests {
         XCTAssertEqual(try Data(contentsOf:url),data)
         XCTAssertEqual(ImageLoader.pixelSize(url),CGSize(width:1024,height:1536))
         XCTAssertLessThan(preview.size.height,1536)
+    }
+}
+
+extension AtlasTests {
+    @MainActor func testArtworkOnlyFigureWithCSSBackgroundReturnsPixels() async throws {
+        let browser=BrowserEngine(), store=StudioStore()
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true }
+        let source=try XCTUnwrap(qualityFixture().pngData()).base64EncodedString()
+        let address="https://example.org/css-painting"
+        let markup="<meta name='viewport' content='width=device-width,initial-scale=1'><main><figure style=\"width:270px;height:280px;background: center / cover url('data:image/png;base64,"+source+"')\"></figure></main>"
+        browser.webView.loadHTMLString(markup,baseURL:URL(string:address))
+        try await waitForFixture(browser,at:address)
+        let engine=AgentEngine(store:store,browser:browser)
+        let result=try await engine.execute("read_page",args:["include_image":false],settings:Settings())
+        XCTAssertNotNil(result.image)
+        XCTAssertEqual(result.payload["visibleImageCount"] as? Int,1)
+    }
+
+    @MainActor func testLazyFigureRequiresPixelsAndSendsThemOnlyToSelectedVisualAPI() async throws {
+        let browser=BrowserEngine(), store=StudioStore()
+        let window=try visibleWindow(browser.webView);defer { window.isHidden=true;MockProtocol.handler=nil }
+        let config=URLSessionConfiguration.ephemeral;config.protocolClasses=[MockProtocol.self]
+        var settings=Settings();settings.model="text-model";settings.apiBase="https://primary.example/v1"
+        let profile=ReviewProfile(model:"vision",base:"https://vision.example/v1",sendImage:true)
+        settings.visualAPI=profile;settings.visualChoice=VisualChoice(settings,secondary:true)
+        let engine=AgentEngine(store:store,browser:browser,api:APIClient(session:URLSession(configuration:config)),readKey:{ _ in "fixture" })
+        let source=try XCTUnwrap(qualityFixture().pngData()).base64EncodedString()
+        let root="https://example.org/lazy-figure"
+        browser.webView.loadHTMLString("<meta name='viewport' content='width=device-width,initial-scale=1'><main><h1>Reference</h1><p>artist:cloud</p><figure style='width:260px;height:240px'></figure></main>",baseURL:URL(string:root))
+        try await waitForFixture(browser,at:root)
+        _=try await browser.webView.evaluateJavaScript("setTimeout(()=>{const i=new Image(260,240); i.src='data:image/png;base64,"+source+"';document.querySelector('figure').append(i)},1800);true")
+        let result=try await engine.execute("read_page",args:["include_image":false],settings:settings)
+        XCTAssertNotNil(result.image)
+        let loaded=try await browser.webView.evaluateJavaScript("document.querySelector('figure img')?.naturalWidth || 0")
+        XCTAssertGreaterThan(loaded as? Int ?? 0,100)
+        var requests=0
+        MockProtocol.handler={ request in
+            requests+=1;XCTAssertEqual(request.url?.host,"vision.example")
+            var bytes=request.httpBody
+            if bytes==nil,let stream=request.httpBodyStream {
+                stream.open();defer { stream.close() }
+                var block=[UInt8](repeating:0,count:8192),data=Data()
+                while true { let n=stream.read(&block,maxLength:block.count);if n<=0 { break };data.append(contentsOf:block.prefix(n)) }
+                bytes=data
+            }
+            let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(bytes)) as? [String:Any])
+            XCTAssertEqual(body["model"] as? String,"vision")
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let content=try XCTUnwrap(messages.first?["content"] as? [[String:Any]])
+            let payload=try XCTUnwrap(content.compactMap { ($0["image_url"] as? [String:String])?["url"] }.first)
+            let base64=try XCTUnwrap(payload.components(separatedBy:",").last)
+            let decoded=try XCTUnwrap(UIImage(data:XCTUnwrap(Data(base64Encoded:base64))))
+            XCTAssertGreaterThan(decoded.size.width,240)
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["role":"assistant","content":"一号图可见蓝紫渐变与清晰轮廓。"]]]]))
+        }
+        let routed=try await engine.routeWebEvidence(result,tool:"read_page",settings:settings)
+        XCTAssertEqual(requests,1);XCTAssertNil(routed.image);XCTAssertTrue(routed.frames.isEmpty)
+        XCTAssertTrue((routed.payload["visual_observations"] as? String)?.contains("蓝紫渐变")==true)
     }
 }

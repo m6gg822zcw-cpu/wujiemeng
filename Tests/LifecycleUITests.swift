@@ -131,11 +131,16 @@ extension LifecycleUITests {
         XCTAssertTrue(app.staticTexts["反推工坊"].waitForExistence(timeout:20))
         let start=app.buttons["开始反推"]
         XCTAssertTrue(start.waitForExistence(timeout:8))
-        let picture=XCTAttachment(screenshot:app.screenshot());picture.name="DreamWorkbench";picture.lifetime = .keepAlways;add(picture)
+        let picture=XCTAttachment(data:app.screenshot().pngRepresentation,uniformTypeIdentifier:"public.png")
+        picture.name="DreamWorkbench.png";picture.lifetime = .keepAlways;add(picture)
         let size=app.buttons["generationSize"]
         XCTAssertTrue(size.waitForExistence(timeout:8));size.tap()
-        let portrait=app.buttons["竖幅高清 · 1024 × 1536"]
-        XCTAssertTrue(portrait.waitForExistence(timeout:8));portrait.tap()
-        XCTAssertTrue(size.label.contains("1024"))
+        let landscape=app.buttons["横幅高清 · 1536 × 1024"]
+        XCTAssertTrue(landscape.waitForExistence(timeout:8));landscape.tap()
+        let selected=NSPredicate(format:"value == %@", "1536 × 1024")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:selected,object:size)],timeout:8),.completed,app.debugDescription)
+        app.terminate();app.launch()
+        XCTAssertTrue(size.waitForExistence(timeout:15))
+        XCTAssertEqual(size.value as? String,"1536 × 1024",app.debugDescription)
     }
 }

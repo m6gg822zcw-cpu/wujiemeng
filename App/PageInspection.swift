@@ -11,7 +11,7 @@ import WebKit
     var enabled=false { didSet { if !enabled { clear() } } }
     private var revision=0
     func clear() { revision &+= 1; if target != nil { target=nil } }
-    func point(in view:WKWebView,at selector:String,action:String,scrollIntoView:Bool=false,matching:String="") async {
+    func point(in view:WKWebView,at selector:String,action:String,scrollIntoView:Bool=false,matching:String="",dwell:Bool=false) async {
         guard enabled, !Task.isCancelled else { return }
         revision &+= 1
         let ticket=revision
@@ -39,6 +39,14 @@ import WebKit
         }
         let next=Target(viewID:ObjectIdentifier(view),x:CGFloat(xy[0]),y:CGFloat(xy[1]),action:action)
         if target != next { target=next }
+        if dwell,view.window != nil,UIApplication.shared.applicationState == .active {
+            var parent:UIView?=view
+            while let layer=parent {
+                if layer.isHidden || layer.alpha<0.1 { return }
+                parent=layer.superview
+            }
+            try? await Task.sleep(for:.milliseconds(160))
+        }
     }
 }
 

@@ -198,10 +198,15 @@ struct Workbench: View {
     @State private var showDan=false
     @State private var showEvolution=false
     @State private var photoProblem:String?
+    @State private var headerOnScreen=true
+    private var generationDimensions:String { "\(store.settings.width) × \(store.settings.height)" }
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:15) {
-                DreamHeading(title:"反推工坊",detail:store.settings.naiLabel,expanded:true,animate:!store.busy)
+                DreamHeading(title:"反推工坊",detail:store.settings.naiLabel,expanded:true,animate:!store.busy && headerOnScreen)
+                    .onGeometryChange(for:Bool.self) { proxy in
+                        proxy.frame(in:.named("workbenchScroll")).maxY > 0
+                    } action: { headerOnScreen=$0 }
                 Divider()
                 Button { Diagnostics.shared.mark("选择参考图"); picking=true } label: {
                     HStack(spacing:14) {
@@ -236,7 +241,12 @@ struct Workbench: View {
                         Button("横幅高清 · 1536 × 1024") { selectSize(1536,1024) }
                         Button("方形高清 · 1280 × 1280") { selectSize(1280,1280) }
                         Button("标准竖幅 · 832 × 1216") { selectSize(832,1216) }
-                    } label: { Label("\(store.settings.width) × \(store.settings.height)",systemImage:"aspectratio").font(.subheadline.monospacedDigit()) }
+                    } label: {
+                        Label { Text(verbatim:generationDimensions) } icon: { Image(systemName:"aspectratio") }
+                            .font(.subheadline.monospacedDigit())
+                    }
+                    .accessibilityLabel("出图尺寸")
+                    .accessibilityValue(Text(verbatim:generationDimensions))
                     .accessibilityIdentifier("generationSize").disabled(store.busy)
                 }
                 Button { agent.start() } label: {
@@ -307,6 +317,7 @@ struct Workbench: View {
             }.padding(20).frame(maxWidth: 820)
                 .frame(maxWidth: .infinity)
         }
+        .coordinateSpace(name:"workbenchScroll")
         .task(id:store.referenceRevision) {
             photoProblem=nil
             guard let current=store.reference else { return }
