@@ -222,7 +222,6 @@ struct StyleTrials {
     private var queries=[String:[ResearchHit]]()
     private var sources=[String:ResearchHit]()
     private var documents=[String:ResearchPage]()
-    private var unavailable=Set<String>()
     private var failures=[ResearchProvider:Int]()
     private(set) var lastEngine=""
     private(set) var cacheHit=false
@@ -264,7 +263,7 @@ struct StyleTrials {
     }
     func article(_ id:String) async throws -> ResearchPage {
         try Task.checkCancellation()
-        guard let item=sources[id], !unavailable.contains(id) else { throw StudioError("请使用本轮可读取的搜索结果编号") }
+        guard let item=sources[id] else { throw StudioError("请使用本轮可读取的搜索结果编号") }
         if let page=documents[id] { return page }
         do {
             let page=try await loader.read(item.url)
@@ -277,8 +276,7 @@ struct StyleTrials {
         catch let timeout as PageReadTimeout { throw timeout }
         catch {
             try Task.checkCancellation()
-            unavailable.insert(id)
-            throw StudioError("该网页无法直接读取，请换其他结果")
+            throw StudioError("该网页暂时无法读取，可重试或查看其他结果")
         }
     }
 }

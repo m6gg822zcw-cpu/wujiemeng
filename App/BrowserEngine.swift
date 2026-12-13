@@ -567,19 +567,20 @@ private struct PageExpectation {
         guard now.ready, !now.busy else { return false }
         guard let before else { return true }
         let newDocument = before.document != now.document
-        let changed = newDocument || before.content != now.content || before.empty != now.empty
+        let newContent = before.content != now.content || before.empty != now.empty
+        let changed = newDocument || newContent
         switch change {
         case .content: return true
         case .book(let name): return now.book == name && (before.book == name || changed || now.render != before.render || (sawLoading && !now.empty.isEmpty))
-        case .page: return changed || (before.page != now.page && before.render != now.render)
+        case .page: return newContent || (!newDocument && before.page != now.page && before.render != now.render)
         case .detail: return changed
         case .manualScroll: return changed || now.screen != before.screen || now.position != before.position
         case .scroll: return changed || now.screen != before.screen
         case .search(let term):
             guard !now.quick || now.query == term else { return false }
-            let rendered = before.render != now.render
+            let rendered = !newDocument && before.render != now.render
             if !now.empty.isEmpty { return changed || rendered || sawLoading || (before.query == term && before.empty == now.empty) }
-            if now.quick { return now.hasMatch && (changed || rendered || before.query == term) }
+            if now.quick { return now.hasMatch && (newContent || rendered || before.query == term) }
             return changed || rendered
         }
     }
@@ -632,6 +633,7 @@ extension BrowserEngine {
         observer.observe(document.body,{childList:true,characterData:true,subtree:true});
     }
     const genericText=quick?'':(main?.innerText||'').trim().slice(0,48000);
+    const bareShell=/^(?:loading[. …]*|(?:正在)?加载中[.。… ]*|please wait[. …]*)$/i.test(genericText);
     // Exclude page numbers and toolbars when determining whether a paginated article changed.
     const paragraphs=!quick&&main?all('h1,h2,h3,p,li:not(.pagination li),pre,td',main)
         .filter(e=>!e.closest('nav,.pagination,[role="navigation"]')).slice(0,200):[];
@@ -669,7 +671,7 @@ extension BrowserEngine {
     const empty=(quick&&cards.length||detail)?'':emptyText;
     const ready=!!document.body&&document.readyState!=='loading'&&(quick?
         (detail?!!(txt(q('#lightboxTags'))||txt(q('#lightboxTitle'))):cards.some(c=>txt(c.querySelector('.card-tags,.card-title')))||!!empty):
-        !!(genericText||main?.querySelector('img,canvas,video')||empty));
+        (!bareShell&&!!(genericText||main?.querySelector('img,canvas,video')||empty)));
     return {document:globalThis.__wujieDocument??=(Date.now()+'-'+Math.random()),content:hash(content),screen:hash(viewport),
         query:q('#search')?.value||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
         empty,media:hash(pictures.join('|')),ready,busy,quick,imagesReady,render:String(tracker?.revision||0),
@@ -1061,6 +1063,8 @@ enum PublicDiscovery {
     const root=document.querySelector('main article,.entry-content,.post-content,article,main')||document.body;
     const value=(root?.innerText||'').trim().slice(0,48000);
     if(!value||/^(loading[. …]*|加载中[.。… ]*)$/i.test(value))return null;
+    const shortShell=value.length<900&&/enable javascript|javascript (?:is )?required|verify (?:that )?you are human|checking your browser|请启用.{0,4}javascript|正在验证您的浏览器/i.test(value);
+    if(shortShell)return null;
     return value;
     """#
 
@@ -1287,7 +1291,15 @@ extension ArtistSample {
         let target=PromptBuilder.artistKey(artist)
         let tags=FusionNames.parse(prompt)
         let keys=Set(tags.map { PromptBuilder.artistKey($0.tag) })
-        let marked=prompt.components(separatedBy:CharacterSet(charactersIn:",，\n")).filter { $0.range(of:"artist:",options:.caseInsensitive) != nil }.count
-        return !target.isEmpty && keys==[target] && marked<=tags.count && tags.allSatisfy { $0.weight>0 }
+        let fields=prompt.components(separatedBy:CharacterSet(charactersIn:",，\n"))
+        let marked=fields.filter { $0.range(of:"artist:",options:.caseInsensitive) != nil }.count
+        guard !target.isEmpty,keys==[target],marked<=tags.count,tags.allSatisfy({$0.weight>0}) else { return false }
+        // Some NAI recipes list a second known artist without an artist: prefix.
+        let wrappers=CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:"{}[]"))
+        for field in fields {
+            let bare=PromptBuilder.artistKey(field.trimmingCharacters(in:wrappers))
+            if bare != target,FusionNames.known.contains(bare) { return false }
+        }
+        return true
     }
 }

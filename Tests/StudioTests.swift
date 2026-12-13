@@ -2999,6 +2999,8 @@ extension AtlasTests {
         XCTAssertTrue(evidence.label.contains("study"))
         XCTAssertFalse(ArtistSample.belongs("artist:ink, artist:second",to:"artist:ink"))
         XCTAssertFalse(ArtistSample.belongs("-1.1::artist:ink::",to:"artist:ink"))
+        let bareArtist=try XCTUnwrap(FusionNames.known.sorted().first { $0 != "ink" })
+        XCTAssertFalse(ArtistSample.belongs("artist:ink, "+bareArtist,to:"artist:ink"))
     }
 }
 
@@ -3015,8 +3017,8 @@ extension RecipeWorkflowTests {
         s.danbooru=DanPreferences(enabled:false)
         s.evo.cross=false
         store.settings=s
-        store.learning.skip=true
         store.replaceReference(qualityFixture())
+        store.learning.skip=true
         let rec=try store.addArtist(tag:"artist:manual",source:"fixture",evidence:"fixture",note:"")
         let recipe=Recipe(name:"manual",artists:[ArtistWeight(id:rec.id,weight:1)],scene:"sky",style:"watercolor",negative:"",analysis:"")
         try store.addRecipe(recipe)
@@ -3042,3 +3044,22 @@ extension RecipeWorkflowTests {
         try? FileManager.default.removeItem(at:Disk.imageURL(result.file))
     }
 }
+
+#if targetEnvironment(simulator)
+extension AtlasTests {
+    @MainActor func testLiveQuickTagPaginationWhenPublicSiteIsAvailable() async throws {
+        let browser=BrowserEngine()
+        browser.webView.frame=CGRect(x:0,y:0,width:390,height:700)
+        do { try await browser.navigate(Settings.atlas) }
+        catch { throw XCTSkip("Live QuickTag site did not open on this runner: "+error.localizedDescription) }
+        let source=try XCTUnwrap(Settings().artistSources.first { $0.id=="quicktag" })
+        let output:AtlasScan
+        do { output=try await browser.scanAtlas(source,topics:[PaintTerm("水彩","watercolor")],model:Settings.full5,views:2,images:false) }
+        catch { throw XCTSkip("Live QuickTag collection unavailable: "+error.localizedDescription) }
+        let diagnostic="screens=\(output.screens) cards=\(output.count) matchedArtists=\(output.leads.count) "+output.notices.joined(separator:" / ")
+        print("ATLAS_LIVE",diagnostic)
+        guard output.screens>0,output.count>0 else { throw XCTSkip("Live QuickTag search returned no confirmed watercolor cards: "+diagnostic) }
+        XCTAssertTrue(output.notices.isEmpty,diagnostic)
+    }
+}
+#endif
