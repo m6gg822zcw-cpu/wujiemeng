@@ -123,7 +123,7 @@ final class MockProtocol: URLProtocol {
             Self.requests += 1
             guard let handler = Self.handler else { throw StudioError("missing mock handler") }
             let (status, data) = try handler(request)
-            let mime = request.url == DanGrant.endpoint ? ["Content-Type":"application/json"] : nil
+            let mime = (request.url == DanGrant.endpoint || request.url?.path=="/users.json") ? ["Content-Type":"application/json"] : nil
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: mime)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
@@ -1757,7 +1757,12 @@ extension DanbooruQualityTests {
         XCTAssertEqual(probe.url?.absoluteString,"https://danbooru.donmai.us/iqdb_queries.json")
         XCTAssertFalse(DanAPI.validEndpoint(DanGrant.endpoint))
         XCTAssertFalse(probe.httpShouldHandleCookies)
-        XCTAssertEqual(probe.httpBody,Data("search%5Blimit%5D=1".utf8))
+        let payload=String(decoding:try XCTUnwrap(probe.httpBody),as:UTF8.self)
+        XCTAssertTrue(probe.value(forHTTPHeaderField:"Content-Type")?.hasPrefix("multipart/form-data; boundary=")==true)
+        XCTAssertTrue(payload.contains("name=\"search[limit]\"\r\n\r\n1\r\n"))
+        XCTAssertFalse(payload.contains("search[file]"))
+        XCTAssertFalse(payload.contains("dbru_"))
+        XCTAssertFalse(payload.contains("iphone_artist"))
         let auth=try XCTUnwrap(probe.value(forHTTPHeaderField:"Authorization"))
         XCTAssertEqual(auth,"Basic "+Data(("iphone_artist:dbru_"+String(repeating:"X",count:38)).utf8).base64EncodedString())
         for url in [DanGrant.login,DanGrant.create,DanGrant.manage,DanGrant.endpoint] {
@@ -1846,5 +1851,82 @@ extension DanbooruQualityTests {
         XCTAssertTrue(off.isEmpty)
         let priority=DanTrace.ranked(["artist:x","artist:sample_artist","artist:y"],first:trace.candidate?.artist,limit:2)
         XCTAssertEqual(priority,["artist:sample_artist","artist:x"])
+    }
+}
+
+extension DanbooruQualityTests {
+    func testDanForbiddenClassificationIsRedacted() throws {
+        let url=DanGrant.endpoint
+        let denied=try XCTUnwrap(HTTPURLResponse(url:url,statusCode:403,httpVersion:"HTTP/1.1",
+                                                headerFields:["Content-Type":"application/json"]))
+        let cases:[(String,DanAccessIssue)]=[
+            ("User::PrivilegeError",.privilege),
+            ("Pundit::NotAuthorizedError",.account),
+            ("ActionController::InvalidAuthenticityToken",.integrity),
+            ("Other",.denied)
+        ]
+        for (key,expected) in cases {
+            let data=try JSONSerialization.data(withJSONObject:["error":key,"message":"private-echo","backtrace":["private-echo"]])
+            let issue=try XCTUnwrap(DanAccessIssue.classify(denied,body:data))
+            XCTAssertEqual(issue,expected)
+            XCTAssertFalse(issue.localizedDescription.contains("private-echo"))
+        }
+        XCTAssertEqual(DanAccessIssue.classify(denied,body:Data("invalid".utf8)),.denied)
+        XCTAssertEqual(DanAccessIssue.classify(denied,body:Data(),publicCheck:true),.publicDenied)
+    }
+    func testDanWebChallengeIsNotReportedAsBadKey() throws {
+        for status in [200,403] {
+            let challenge=try XCTUnwrap(HTTPURLResponse(url:DanGrant.endpoint,statusCode:status,httpVersion:nil,
+                                                       headerFields:["Content-Type":"text/html","CF-Mitigated":"challenge"]))
+            XCTAssertEqual(DanAccessIssue.classify(challenge,body:Data()),.verification)
+            let html=try XCTUnwrap(HTTPURLResponse(url:DanGrant.endpoint,statusCode:status,httpVersion:nil,
+                                                  headerFields:["Content-Type":"text/html; charset=utf-8"]))
+            XCTAssertEqual(DanAccessIssue.classify(html,body:Data()),.html)
+        }
+        let refused=try XCTUnwrap(HTTPURLResponse(url:DanGrant.endpoint,statusCode:401,httpVersion:nil,headerFields:nil))
+        XCTAssertEqual(DanAccessIssue.classify(refused,body:Data()),.credentials)
+    }
+    func testDanForbiddenJSONSurvivesNetworkLayer() async throws {
+        let grant=try accountFixture()
+        defer { MockProtocol.handler=nil }
+        MockProtocol.handler={ req in
+            XCTAssertEqual(req.url,DanGrant.endpoint)
+            return (403,Data(#"{"error":"Pundit::NotAuthorizedError","message":"private-echo"}"#.utf8))
+        }
+        do {
+            _=try await DanIQDB(protocols:[MockProtocol.self]).query(grant)
+            XCTFail("403 must not bind a key")
+        } catch {
+            XCTAssertEqual(error as? DanAccessIssue,.account)
+            XCTAssertFalse(error.localizedDescription.contains("private-echo"))
+        }
+    }
+    func testDanPublicAccountCheckNeverSendsKeyOrPhoto() async throws {
+        for raw in ["", "bad?x", "a@b.com", "*", "dbru_"+String(repeating:"x",count:38),String(repeating:"a",count:32)] {
+            XCTAssertThrowsError(try DanPublicLevel.request(raw))
+        }
+        defer { MockProtocol.handler=nil }
+        MockProtocol.handler={ req in
+            XCTAssertEqual(req.url?.host,"danbooru.donmai.us")
+            XCTAssertEqual(req.url?.path,"/users.json")
+            XCTAssertEqual(req.httpMethod,"GET")
+            XCTAssertNil(req.httpBody)
+            XCTAssertNil(req.value(forHTTPHeaderField:"Authorization"))
+            XCTAssertNil(req.value(forHTTPHeaderField:"Cookie"))
+            let parts=try XCTUnwrap(URLComponents(url:try XCTUnwrap(req.url),resolvingAgainstBaseURL:false))
+            XCTAssertEqual(parts.queryItems?.first?.value,"example_user")
+            return (200,Data(#"[{"name":"Example_User","level":10,"is_banned":false,"is_deleted":false}]"#.utf8))
+        }
+        let level=try await DanIQDB(protocols:[MockProtocol.self]).checkPublicName(" Example User ")
+        XCTAssertEqual(level,.restricted)
+    }
+    func testDanPublicLevelRequiresExactName() throws {
+        let profile=Data(#"[{"name":"someone","level":20,"is_banned":false,"is_deleted":false}]"#.utf8)
+        XCTAssertEqual(try DanPublicLevel.parse(profile,name:"SOMEONE"),.member)
+        XCTAssertThrowsError(try DanPublicLevel.parse(profile,name:"someone_else"))
+        XCTAssertThrowsError(try DanPublicLevel.parse(Data("[]".utf8),name:"someone"))
+        XCTAssertThrowsError(try DanPublicLevel.parse(Data("{}".utf8),name:"someone"))
+        let archived=Data(#"[{"name":"someone","level":20,"is_banned":false,"is_deleted":true}]"#.utf8)
+        XCTAssertEqual(try DanPublicLevel.parse(archived,name:"someone"),.unavailable)
     }
 }

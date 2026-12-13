@@ -244,7 +244,7 @@ import Combine
             } catch is CancellationError { throw CancellationError() }
             catch {
                 try Task.checkCancellation()
-                let reason=(error as? StudioError)?.message ?? "同图结果暂不可用。"
+                let reason=(error as? DanAccessIssue)?.message ?? (error as? StudioError)?.message ?? "同图结果暂不可用。"
                 store.log("D 站同图",reason+" 继续原有反推。")
             }
         }

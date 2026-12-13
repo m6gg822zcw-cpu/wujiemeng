@@ -93,4 +93,31 @@ final class LifecycleUITests: XCTestCase {
         XCTAssertTrue(app.buttons["tab-0"].waitForExistence(timeout: 15))
         XCTAssertEqual(app.state, .runningForeground)
     }
+
+    @MainActor func testMobileDanAuthorizationOpensUnboundWithoutUpload() throws {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+        let menu=app.buttons["settingsMenu"]
+        XCTAssertTrue(menu.waitForExistence(timeout:20))
+        let settings=app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "连接与参数")).firstMatch
+        for _ in 0..<2 {
+            let rect=menu.frame
+            app.coordinate(withNormalizedOffset:.zero).withOffset(CGVector(dx:rect.midX,dy:rect.midY)).tap()
+            if settings.waitForExistence(timeout:8) { break }
+        }
+        XCTAssertTrue(settings.exists)
+        settings.tap()
+        let entry=app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "D 站登录与授权")).firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout:12))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars["D 站登录与授权"].waitForExistence(timeout:10))
+        let save=app.buttons["danVerifyKey"]
+        if !save.waitForExistence(timeout:3) { app.swipeUp() }
+        XCTAssertTrue(save.waitForExistence(timeout:8))
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertFalse(app.switches["独立反推时自动查同图"].exists)
+    }
 }
