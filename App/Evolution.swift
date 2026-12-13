@@ -156,7 +156,7 @@ struct ScoreExchange: Codable {
 }
 
 extension APIClient {
-    func grade(_ samples:[ArtistSample], original:String, artist:String, key:String, settings:Settings,
+    func grade(_ samples:[ArtistSample], original:String, artist:String, key:String, floor:Int, settings:Settings,
                read:(String)->String) async throws -> StyleMatch? {
         let choice=settings.visualChoice ?? VisualChoice(settings,secondary:false)
         let (cfg,token)=try choice.resolve(settings,read:read)
@@ -173,7 +173,7 @@ extension APIClient {
         }
         let reply=try await completion(messages:[["role":"system","content":instruction],["role":"user","content":parts]],
                                        tools:[],settings:cfg,key:token,auxiliary:choice.secondary)
-        return try StyleMatch.read(reply["content"] as? String ?? "",ids:samples.map(\.source.id),floor:settings.dOptions.minArt,
+        return try StyleMatch.read(reply["content"] as? String ?? "",ids:samples.map(\.source.id),floor:floor,
                                    key:key,model:settings.naiModel,artist:artist)
     }
 }

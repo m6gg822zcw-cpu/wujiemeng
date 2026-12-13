@@ -2646,7 +2646,7 @@ extension PublicResearchTests {
         }.joined()
         let page="""
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <input type="search" id="search"><select id="codexSelect"><option>v5</option></select>
+        <input type="search" id="search" oninput="const card=document.querySelector('.card');card.replaceWith(card.cloneNode(true))"><select id="codexSelect"><option>v5</option></select>
         <span id="codexBtnText">v5</span>
         <div style="height:560px;overflow-y:scroll">\(cards)</div>
         """
@@ -2737,7 +2737,7 @@ extension AtlasTests {
 
     @MainActor func testDelayedSearchAndThreeAJAXPagesKeepTheirOwnCards() async throws {
         let browser=try await fixture("""
-        <input id="search" type="search"><article class="card"><h3 class="card-title">old</h3>
+        <input id="search" type="search"><article class="card"><h3 class="card-title">old watercolor</h3>
         <p class="card-tags">artist:stale</p></article><nav class="pagination"><span aria-current="page">0</span>
         <button aria-label="下一页">下一页</button></nav><script>
         let pageNumber=0;
@@ -2763,7 +2763,7 @@ extension AtlasTests {
 
     @MainActor func testStuckNextPageRetainsEvidenceAndCanFinishLater() async throws {
         let browser=try await fixture("""
-        <input id="search"><article class="card"><h3 class="card-title">watercolor</h3>
+        <input id="search" value="watercolor"><article class="card"><h3 class="card-title">watercolor</h3>
         <p class="card-tags">artist:first_page</p></article><button aria-label="下一页">下一页</button>
         """)
         browser.readinessTimeout = .seconds(2)
@@ -2909,7 +2909,7 @@ extension RecipeWorkflowTests {
         s.automatedTests=true
         s.maxImages=1
         s.maxRounds=2
-        s.danbooru=DanPreferences(enabled:false)
+        s.danbooru=DanPreferences(enabled:false,strict:true)
         s.inference=InferenceConnection()
         store.settings=s
         store.goal="单画师水彩"
@@ -2958,7 +2958,7 @@ extension RecipeWorkflowTests {
             if (messages.first?["content"] as? String)?.contains("post_id")==true {
                 candidateGrades+=1
                 XCTAssertTrue(parts.contains { ($0["text"] as? String)?.contains("本机单画师测图")==true })
-                content=#"[{"post_id":1,"quality":96,"severe_defect":false,"scores":[91,91,91,91,91,91,91,91,91,91,91,91]}]"#
+                content=#"[{"post_id":1,"quality":80,"severe_defect":false,"scores":[91,91,91,91,91,91,91,91,91,91,91,91]}]"#
             } else {
                 pairGrades+=1
                 content=#"{"strengths":"笔触","weaknesses":"细节","next":"观察线条","issue":"none","quality":"pass","scores":[95,95,95,95,95,95,95,95,95,95,95,95]}"#
@@ -2985,7 +2985,7 @@ extension AtlasTests {
     @MainActor func testAtlasScoringKeepsOnlyAnAttributedSingleArtistImage() async throws {
         let url="data:image/png;base64,"+(try XCTUnwrap(qualityFixture().pngData())).base64EncodedString()
         let browser=try await fixture("""
-        <input id="search"><article class="card"><h3 class="card-title">study</h3>
+        <input id="search" value="ink"><article class="card"><h3 class="card-title">study</h3>
         <div class="card-tags">artist:ink</div><img width="200" height="130" src="\(url)"></article>
         <article class="card"><h3 class="card-title">blend</h3>
         <div class="card-tags">artist:ink, artist:second</div><img width="200" height="130" src="\(url)"></article>
@@ -2999,5 +2999,46 @@ extension AtlasTests {
         XCTAssertTrue(evidence.label.contains("study"))
         XCTAssertFalse(ArtistSample.belongs("artist:ink, artist:second",to:"artist:ink"))
         XCTAssertFalse(ArtistSample.belongs("-1.1::artist:ink::",to:"artist:ink"))
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testManualReferenceTestGetsTwelveScoresWithoutDanServerOrMemory() async throws {
+        let store=StudioStore()
+        let old=store.state,settings=store.settings,selection=store.currentRecipeID,skip=store.learning.skip
+        defer { store.state=old;store.settings=settings;store.currentRecipeID=selection;store.learning.skip=skip;MockProtocol.handler=nil }
+        var s=Settings()
+        s.model="paired-vision-fixture"
+        s.naiBase="https://render.example.org"
+        s.apiBase="https://vision.example.org"
+        s.useModelCache=false
+        s.danbooru=DanPreferences(enabled:false)
+        s.evo.cross=false
+        store.settings=s
+        store.learning.skip=true
+        store.replaceReference(qualityFixture())
+        let rec=try store.addArtist(tag:"artist:manual",source:"fixture",evidence:"fixture",note:"")
+        let recipe=Recipe(name:"manual",artists:[ArtistWeight(id:rec.id,weight:1)],scene:"sky",style:"watercolor",negative:"",analysis:"")
+        try store.addRecipe(recipe)
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        let rating=#"{"strengths":"线条","weaknesses":"光影","next":"检查配色","issue":"none","quality":"pass","scores":[92,92,92,92,92,92,92,92,92,92,92,92]}"#
+        var calls=[String]()
+        MockProtocol.handler={ request in
+            let host=request.url?.host ?? ""
+            calls.append(host)
+            if host=="render.example.org" { return (200,png) }
+            XCTAssertEqual(host,"vision.example.org")
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":rating]]]]))
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        agent.manualTest()
+        for _ in 0..<300 where agent.running { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertEqual(calls,["render.example.org","vision.example.org"])
+        let result=try XCTUnwrap(store.state.images.first(where:{$0.recipe.id==recipe.id}))
+        XCTAssertEqual(result.fusionReview?.scores,[Int](repeating:92,count:12))
+        XCTAssertEqual(result.excludeFromLearning,true)
+        XCTAssertNil(result.visualLesson)
+        try? FileManager.default.removeItem(at:Disk.imageURL(result.file))
     }
 }

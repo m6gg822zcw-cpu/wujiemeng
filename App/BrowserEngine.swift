@@ -516,7 +516,7 @@ import Combine
 private struct PageMoment {
     let document, content, screen, query, book, empty, media, render, page, position: String
     let epoch: Int
-    let ready, busy, allMatch, quick, imagesReady: Bool
+    let ready, busy, hasMatch, quick, imagesReady: Bool
 
     init(_ raw: [String:Any], epoch: Int) {
         self.epoch = epoch
@@ -534,7 +534,7 @@ private struct PageMoment {
         media = string("media")
         ready = flag("ready")
         busy = flag("busy")
-        allMatch = flag("allMatch")
+        hasMatch = flag("hasMatch")
         quick = flag("quick")
         imagesReady = flag("imagesReady")
     }
@@ -577,8 +577,10 @@ private struct PageExpectation {
         case .scroll: return changed || now.screen != before.screen
         case .search(let term):
             guard !now.quick || now.query == term else { return false }
-            return changed || now.allMatch || (before.render != now.render && (!now.empty.isEmpty || !now.quick)) ||
-                   (sawLoading && !now.empty.isEmpty)
+            let rendered = before.render != now.render
+            if !now.empty.isEmpty { return changed || rendered || sawLoading || (before.query == term && before.empty == now.empty) }
+            if now.quick { return now.hasMatch && (changed || rendered || before.query == term) }
+            return changed || rendered
         }
     }
 }
@@ -611,7 +613,7 @@ extension BrowserEngine {
         status.some(e=>inView(e)&&/正在加载|加载中|搜索中|^(loading|searching)\b/i.test(txt(e)))||
         (quick&&/加载中/.test(txt(q('#codexBtnText'))));
     const visibleCards=cards.filter(inView);
-    const term=compact(expectedTerm);
+    const terms=[expectedTerm,...aliases].map(compact).filter(Boolean);
     const keys=cards.map(cardKey);
     const hash=value=>{
         let n=2166136261;
@@ -673,13 +675,15 @@ extension BrowserEngine {
         empty,media:hash(pictures.join('|')),ready,busy,quick,imagesReady,render:String(tracker?.revision||0),
         page:txt(q('.pagination [aria-current="page"],nav [aria-current="page"],.pagination .active')),
         position:String(Math.round((q('#lightbox.is-open #lightboxScroll')||pane&&pane!==document.body&&pane||document.scrollingElement)?.scrollTop||0)),
-        allMatch:!!term&&keys.length>0&&keys.every(k=>compact(k).includes(term))};
+        hasMatch:terms.length>0&&keys.some(k=>terms.some(t=>compact(k).includes(t)))};
     """#
 
     private func moment(term: String = "", visual: Bool = false) async throws -> PageMoment {
         try Task.checkCancellation()
         let epoch = generation
-        guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"visual":visual]) as? [String:Any] else {
+        let vocabulary=PaintTerm.all.first { $0.search==term }
+        let aliases=vocabulary.map { [$0.label]+$0.aliases } ?? []
+        guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"aliases":aliases,"visual":visual]) as? [String:Any] else {
             throw StudioError("网页状态不可读")
         }
         guard generation == epoch else { throw CancellationError() }
@@ -1201,6 +1205,7 @@ struct SampleSource: Codable, Equatable {
 }
 
 struct ArtistSample {
+    static let minimumQuality=75
     var source:SampleSource
     let image:UIImage
     let fingerprint:UInt64

@@ -1795,8 +1795,11 @@ extension AgentEngine {
         let original=try reference.modelDataURL(maxSide:1024)
         let fingerprint=QualityCheck.scan(reference).fingerprint
         let mode=s.evo.mode
-        let scope=["style-fusion12-paged-v2",ModelCache.digest(Data(original.utf8)),s.naiModel,mode.rawValue,
-                   String(s.dOptions.minArt),cfg.model,cfg.apiBase,ModelCache.digest(Data(secret.utf8))]
+        let originalDigest=ModelCache.digest(Data(original.utf8))
+        let accountDigest=ModelCache.digest(Data(secret.utf8))
+        func scope(floor:Int)->[String] {
+            ["style-fusion12-paged-v2",originalDigest,s.naiModel,mode.rawValue,String(floor),cfg.model,cfg.apiBase,accountDigest]
+        }
         let skip=store.learning.skip
         let cache = !skip && (s.useModelCache ?? true)
         var sync = cache && s.evo.sync && s.inference?.preferences.sync == true && store.learning.enabled
@@ -1810,7 +1813,7 @@ extension AgentEngine {
             try ensureCurrent()
             guard assessed.insert(PromptBuilder.artistKey(artist)).inserted else { continue }
             stage="画风核验 \(i+1)/\(list.count) · \(artist)"
-            var key=ModelCache.digest(try JSONEncoder().encode(scope+[artist]))
+            var key=ModelCache.digest(try JSONEncoder().encode(scope(floor:s.dOptions.minArt)+[artist]))
             if s.dOptions.enabled,cache, let old=store.state.assessments?.first(where:{ $0.key==key && $0.artist==artist && $0.model==s.naiModel && $0.fresh }) {
                 matches.append(old)
                 store.log("命中本机评分",artist)
@@ -1858,22 +1861,23 @@ extension AgentEngine {
                         continue
                     }
                     let provenance=samples.map { $0.source.location+"|"+$0.source.label+"|"+String($0.fingerprint) }
-                    key=ModelCache.digest(try JSONEncoder().encode(scope+["independent-samples-1",artist]+provenance))
+                    key=ModelCache.digest(try JSONEncoder().encode(scope(floor:ArtistSample.minimumQuality)+["independent-samples-1",artist]+provenance))
                     if cache,let old=store.state.assessments?.first(where:{ $0.key==key && $0.fresh && $0.sampleSources != nil }) {
                         matches.append(old)
                         continue
                     }
                 }
                 try ensureCurrent()
+                let floor=independent ? ArtistSample.minimumQuality:s.dOptions.minArt
                 var result:StyleMatch?
                 do {
-                    result=try await api.grade(samples,original:original,artist:artist,key:key,settings:s,read:readKey)
+                    result=try await api.grade(samples,original:original,artist:artist,key:key,floor:floor,settings:s,read:readKey)
                 } catch let error as StudioError where error.message.contains("样图评分") {
                     try ensureCurrent()
                     guard !repaired,api.usage.remaining>(proving ? 1 : assemblyReserve(s)) else { throw error }
                     repaired=true
                     store.log("重新核验","评分与样图未对齐，按实际编号重新核对本批样图")
-                    result=try await api.grade(samples,original:original,artist:artist,key:key,settings:s,read:readKey)
+                    result=try await api.grade(samples,original:original,artist:artist,key:key,floor:floor,settings:s,read:readKey)
                 }
                 try ensureCurrent()
                 if independent,let graded=result {

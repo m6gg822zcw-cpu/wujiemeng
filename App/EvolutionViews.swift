@@ -33,7 +33,7 @@ struct EvolutionView:View {
                     ForEach(StyleMatch.axes.indices,id:\.self) { i in
                         LabeledContent(StyleMatch.axes[i],value:"\(StyleMatch.weights[i])%")
                     }
-                    Text("先排除严重缺陷及质量低于 \(store.settings.dOptions.minArt) 分的图。每项取中位数，优先整体匹配，再按互补度筛选。综合达到 65 或十二维中单项达到 88 可入围。").font(.footnote)
+                    Text("法典和本机样图的画质至少 \(ArtistSample.minimumQuality) 分。D 站作品按该来源的画质设置筛选。严重缺陷会排除。每项取中位数，优先整体匹配，再按互补度筛选。综合达到 65 或十二维中单项达到 88 可入围。").font(.footnote)
                 }
             }
             Section("调用预算") {
