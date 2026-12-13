@@ -226,11 +226,12 @@ struct Workbench: View {
                     }.font(.caption)
                 }
                 Divider()
-                HStack(alignment:.firstTextBaseline,spacing:15) {
+                HStack(alignment:.center,spacing:15) {
                     Text("画风描述").font(.headline)
-                    TextField("希望得到的画风或目标效果…",text:$store.goal,axis:.vertical)
-                        .lineLimit(2...6).font(.body).disabled(store.busy)
-                }.padding(.vertical,5)
+                    TextField(text:$store.goal,axis:.vertical) {
+                        Text("希望得到的画风或目标效果…").foregroundStyle(Theme.ink.opacity(0.56))
+                    }.lineLimit(1...6).font(.body).disabled(store.busy)
+                }.frame(minHeight:48)
                 Divider()
                 HStack {
                     Text("出图尺寸").font(.subheadline)

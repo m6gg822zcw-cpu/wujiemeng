@@ -35,9 +35,11 @@ struct DreamSky: View {
     private func paint(_ ctx:GraphicsContext,_ size:CGSize,time:Double) {
         let w=size.width,h=size.height
         guard w>0,h>0 else { return }
-        let cx=w*0.72,cy=h*0.33,r=min(h*0.19,38)
+        let cx=w*0.71,cy=h*0.36,r=min(h*0.19,38)
         let moon=CGPoint(x:cx,y:cy)
-        ctx.fill(Path(CGRect(origin:.zero,size:size)),with:.radialGradient(Gradient(colors:[Theme.violet.opacity(0.16),.clear]),center:moon,startRadius:1,endRadius:max(w*0.52,h)))
+        let haloRadius=r*1.85
+        let halo=CGRect(x:cx-haloRadius,y:cy-haloRadius,width:2*haloRadius,height:2*haloRadius)
+        ctx.fill(Path(ellipseIn:halo),with:.radialGradient(Gradient(colors:[Theme.violet.opacity(0.29),Theme.violet.opacity(0.12),.clear]),center:moon,startRadius:r*0.4,endRadius:haloRadius))
         var crescent=Path()
         crescent.move(to:CGPoint(x:cx+r*0.42,y:cy-r))
         crescent.addCurve(to:CGPoint(x:cx+r*0.90,y:cy+r*0.57),control1:CGPoint(x:cx-r*1.37,y:cy-r*0.46),control2:CGPoint(x:cx-r*0.26,y:cy+r*1.64))
@@ -45,11 +47,22 @@ struct DreamSky: View {
         crescent.closeSubpath();ctx.fill(crescent,with:.linearGradient(Gradient(colors:[Theme.ink,Theme.violet]),startPoint:CGPoint(x:cx,y:cy-r),endPoint:CGPoint(x:cx,y:cy+r)))
         var orbit=ctx; orbit.translateBy(x:cx,y:cy); orbit.rotate(by:.degrees(-14+sin(time)*1.8))
         orbit.stroke(Path(ellipseIn:CGRect(x:-r*2.4,y:-r*0.46,width:r*4.8,height:r*0.92)),with:.color(Theme.violet.opacity(0.45)),lineWidth:0.7)
+        let orbitX=CGFloat(cos(time))*r*2.4, orbitY=CGFloat(sin(time))*r*0.46
+        orbit.fill(Path(ellipseIn:CGRect(x:orbitX-1.5,y:orbitY-1.5,width:3,height:3)),with:.color(Theme.cyan))
+        let drift=CGFloat(sin(time))*h*0.045
+        var veil=Path()
+        veil.move(to:CGPoint(x:w*0.23,y:h*0.42))
+        veil.addCurve(to:CGPoint(x:w,y:h*0.36),control1:CGPoint(x:w*0.48,y:h*0.22+drift),control2:CGPoint(x:w*0.68,y:h*1.08+drift))
+        veil.addCurve(to:CGPoint(x:w*0.23,y:h*0.42),control1:CGPoint(x:w*0.69,y:h*1.20+drift),control2:CGPoint(x:w*0.49,y:h*0.28+drift))
+        veil.closeSubpath()
+        let veilColors=Gradient(colors:[.clear,Theme.violet.opacity(0.14),Theme.cyan.opacity(0.28),.clear])
+        ctx.fill(veil,with:.linearGradient(veilColors,startPoint:CGPoint(x:w*0.23,y:0),endPoint:CGPoint(x:w,y:0)))
         for i in 0..<3 {
             let drift=CGFloat(sin(time+Double(i)*0.9))*h*0.035, offset=CGFloat(i)*h*0.12
             var line=Path(); line.move(to:CGPoint(x:-5,y:h*0.60+offset))
             line.addCurve(to:CGPoint(x:w+5,y:h*0.49+offset*0.32),control1:CGPoint(x:w*0.32,y:h*(0.30+CGFloat(i)*0.04)+drift),control2:CGPoint(x:w*0.68,y:h*1.04-offset+drift))
-            let gradient=Gradient(colors:[Theme.cyan.opacity(0.48),Theme.violet.opacity(i==0 ? 0.86 : 0.48),Theme.cyan.opacity(0.54)])
+            let gradient=Gradient(stops:[.init(color:.clear,location:0),.init(color:.clear,location:0.22),
+                .init(color:Theme.violet.opacity(i==0 ? 0.85:0.42),location:0.61),.init(color:Theme.cyan.opacity(0.70),location:0.82),.init(color:.clear,location:1)])
             ctx.stroke(line,with:.linearGradient(gradient,startPoint:.zero,endPoint:CGPoint(x:w,y:h)),lineWidth:i==0 ? 1.65:0.75)
         }
         for i in 0..<13 {
