@@ -164,7 +164,7 @@ struct StudioView: View {
         HStack {
             ProgressView().tint(Theme.cyan)
             VStack(alignment: .leading, spacing: 2) {
-                Text(agent.stage).font(.subheadline.weight(.semibold))
+                Text(agent.stage).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
                 Text("第 \(agent.rounds) 轮 · 实测 \(agent.attempts) · 空跑 \(agent.studyAttempts)").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -466,8 +466,14 @@ struct BrowserPane: View {
                         }
                     }
                 }
-                Text(browser.title).font(.caption).lineLimit(1)
-                Spacer()
+                // Changing progress must not resize WKWebView between decoding and capture.
+                HStack(spacing:5) {
+                    if !browser.waitingStage.isEmpty || browser.loading {
+                        ProgressView().controlSize(.mini)
+                        Text(browser.imageProgress.isEmpty ? (browser.waitingStage.isEmpty ? "加载页面" : browser.waitingStage) : browser.imageProgress)
+                            .monospacedDigit().foregroundStyle(Theme.cyan)
+                    } else { Text(browser.title) }
+                }.font(.caption).lineLimit(1).frame(maxWidth:.infinity,alignment:.leading).frame(height:28)
                 Button("提取本页") {
                     Task {
                         do {
@@ -489,9 +495,6 @@ struct BrowserPane: View {
                     }
                 }.font(.subheadline.weight(.semibold))
             }.padding(.horizontal,14).frame(minHeight:40).disabled(store.busy)
-            if !browser.waitingStage.isEmpty {
-                ProgressView(browser.imageProgress.isEmpty ? browser.waitingStage : browser.imageProgress).font(.caption).padding(8)
-            } else if browser.loading { ProgressView().padding(8) }
             if !browser.error.isEmpty {
                 Text(browser.error).font(.caption).foregroundStyle(.red).padding(8)
             }

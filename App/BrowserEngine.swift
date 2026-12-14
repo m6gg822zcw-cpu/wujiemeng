@@ -242,14 +242,14 @@ import Network
         try await webView.callAsyncJavaScript(body, arguments: arguments, in: nil, contentWorld: .defaultClient)
     }
 
-    func snapshot(query: String = "",visibleOnly: Bool = false) async throws -> [String: Any] {
+    func snapshot(query: String = "",visibleOnly: Bool = false,deadline:ContinuousClock.Instant?=nil) async throws -> [String: Any] {
         guard hasPage else { throw StudioError("请先打开法典") }
         attach()
-        let end = ContinuousClock.now + readinessTimeout
+        let end = deadline ?? (ContinuousClock.now + readinessTimeout)
         let epoch = generation
         var result: [String:Any]
         while true {
-            let state = try await waitForPage(pendingContent,stage:"等待读取当前页",deadline:end)
+            let state = try await waitForPage(pendingContent,stage:"等待读取当前页",deadline:end,visibleOnly:visibleOnly)
             guard let page = try await javascript(Self.snapshotScript,arguments:["searchTerm":String(query.prefix(100)),"visibleOnly":visibleOnly]) as? [String:Any] else {
                 throw StudioError("无法读取当前页面")
             }
@@ -260,7 +260,7 @@ import Network
                 try await Task.sleep(for:.milliseconds(100))
                 continue
             }
-            if hasCurrentDocument, after.ready, !after.busy, after.sameScreen(as:state) {
+            if hasCurrentDocument, after.ready, !after.busy, (visibleOnly ? after.sameViewport(as:state) : after.sameScreen(as:state)) {
                 result = page
                 result["visibleImageCount"]=after.expectedImages
                 evidenceMoment = after
@@ -291,25 +291,98 @@ import Network
         weightsByTag.removeAll()
         evidenceMoment=nil
     }
-    func screenshot() async throws -> UIImage {
-        try Task.checkCancellation()
-        let bounds = webView.bounds
-        guard webView.window != nil, hasCurrentDocument, bounds.width >= 50, bounds.height >= 50,
-              bounds.width.isFinite, bounds.height.isFinite else { throw StudioError("法典页面尚未就绪") }
-        let expected = evidenceMoment
-        let epoch = generation
-        await pointer.point(in:webView,at:Self.artworkTargets,action:"核对样图")
-        let state = try await waitForPage(pendingContent,stage:"等待可见样图解码",visual:true)
-        if let expected, !state.sameScreen(as:expected) { throw StudioError("样图所属页面已变化，请重新读取") }
-        await pointer.point(in:webView,at:Self.artworkTargets,action:"核对样图")
-        let captured=try await WebPageCapture.image(webView)
-        let after = try await moment(visual:true)
-        try Task.checkCancellation()
-        guard generation == epoch else { throw CancellationError() }
-        guard hasCurrentDocument, !after.busy, after.ready, after.imagesReady, after.sameScreen(as:state), after.media == state.media else {
-            throw StudioError("截图时样图已变化，请重新读取")
+    private struct CaptureShift:Error {}
+    #if DEBUG
+    var afterCaptureForTesting:(@MainActor (WKWebView) async throws -> Void)?
+    #endif
+
+    // Read text, artwork and crop positions within one bounded observation.
+    // A retry never repeats the search, scroll, click, model call or image generation.
+    func observedPage(query:String="",requireImage:Bool=false,atlasDetail:Bool?=nil) async throws
+        -> (page:[String:Any],image:UIImage?,rows:[[String:Any]]) {
+        let epoch=generation
+        let end=ContinuousClock.now+readinessTimeout
+        var initial:PageMoment?
+        var finished=false
+        defer { if !finished && generation==epoch { discardPageEvidence() } }
+        for attempt in 0..<4 {
+            try Task.checkCancellation()
+            guard generation==epoch else { throw CancellationError() }
+            if attempt>0 {
+                discardPageEvidence()
+                await pointer.point(in:webView,at:Self.artworkTargets,action:"画面变化，正在重读")
+                try await Task.sleep(for:.milliseconds(120))
+            }
+            let page=try await snapshot(query:query,visibleOnly:true,deadline:end)
+            guard generation==epoch,let expected=evidenceMoment else { throw CancellationError() }
+            if let initial,!expected.sameLocation(as:initial) { throw StudioError("网页已切换，已放弃原页面的样图") }
+            if initial==nil { initial=expected }
+            if let detail=atlasDetail {
+                guard webView.url?.host=="novelai.quicktagcloud.com",page["active"] as? Bool==detail else {
+                    throw StudioError("法典详情状态已变化")
+                }
+            }
+            if expected.expectedImages==0 && !requireImage && !(expected.quick && expected.empty.isEmpty) {
+                await pointer.point(in:webView,at:"h1,h2,main p,article p",action:"读取页面")
+                finished=true
+                return (page,nil,[])
+            }
+            do {
+                let result=try await captureOnce(expected:expected,deadline:end,readRows:atlasDetail != nil)
+                finished=true
+                return (page,result.image,result.rows)
+            } catch is CaptureShift {
+                if ContinuousClock.now>=end { break }
+            }
         }
-        return captured
+        throw PageReadTimeout(stage:"等待本屏样图稳定",detail:"已舍弃变化中的画面")
+    }
+
+    func screenshot() async throws -> UIImage {
+        // Callers with precomputed crop coordinates may only reuse the exact same evidence.
+        let expected=evidenceMoment
+        let end=ContinuousClock.now+readinessTimeout
+        for _ in 0..<4 {
+            do {
+                let result=try await captureOnce(expected:expected,deadline:end,readRows:false)
+                return result.image
+            } catch is CaptureShift {
+                if ContinuousClock.now>=end { break }
+                try await Task.sleep(for:.milliseconds(120))
+            }
+        }
+        throw PageReadTimeout(stage:"等待本屏样图稳定")
+    }
+
+    private func captureOnce(expected:PageMoment?,deadline:ContinuousClock.Instant,readRows:Bool) async throws
+        -> (image:UIImage,rows:[[String:Any]]) {
+        try Task.checkCancellation()
+        guard let view=instance,view.window != nil,hasCurrentDocument else { throw StudioError("法典页面尚未就绪") }
+        let epoch=generation
+        await pointer.point(in:view,at:Self.artworkTargets,action:"核对样图")
+        let state=try await waitForPage(pendingContent,stage:"等待可见样图解码",visual:true,deadline:deadline)
+        if let expected {
+            guard expected.epoch==epoch,expected.sameLocation(as:state) else { throw StudioError("网页已切换，已放弃原页面的样图") }
+            guard expected.sameViewport(as:state) else { throw CaptureShift() }
+        }
+        guard generation==epoch,instance===view else { throw CancellationError() }
+        let bounds=view.bounds
+        let captured=try await WebPageCapture.image(view)
+        #if DEBUG
+        try await afterCaptureForTesting?(view)
+        #endif
+        try Task.checkCancellation()
+        guard generation==epoch,instance===view else { throw CancellationError() }
+        var rows=[[String:Any]]()
+        if readRows {
+            guard let raw=try await javascript(Self.visualRows) as? [[String:Any]] else { throw CaptureShift() }
+            rows=raw
+        }
+        let after=try await moment(visual:true)
+        try Task.checkCancellation()
+        guard generation==epoch,instance===view else { throw CancellationError() }
+        guard hasCurrentDocument,view.bounds==bounds,after.sameFrame(as:state) else { throw CaptureShift() }
+        return (captured,rows)
     }
 
     func click(_ id: String,visualKey:String?=nil) async throws {
@@ -643,7 +716,7 @@ private struct PageMoment {
     let pendingDownloads: Int
     let document, content, screen, query, book, empty, media, render, page, position: String
     let epoch, expectedImages, decodedImages: Int
-    let ready, displayable, complete, busy, hasMatch, quick, imagesReady: Bool
+    let ready, displayable, complete, busy, hasMatch, quick, imagesReady, detail: Bool
 
     init(_ raw: [String:Any], epoch: Int) {
         self.epoch = epoch
@@ -668,6 +741,7 @@ private struct PageMoment {
         busy = flag("busy")
         hasMatch = flag("hasMatch")
         quick = flag("quick")
+        detail = flag("detail")
         imagesReady = flag("imagesReady")
     }
 
@@ -675,6 +749,19 @@ private struct PageMoment {
         document == old.document && content == old.content && book == old.book && query == old.query && empty == old.empty && page == old.page
     }
     func sameScreen(as old: Self) -> Bool { sameContent(as: old) && screen == old.screen }
+    func sameLocation(as old:Self)->Bool {
+        epoch==old.epoch && document==old.document && quick==old.quick && detail==old.detail &&
+        page==old.page && book==old.book && query==old.query && (!detail || content==old.content)
+    }
+    func sameViewport(as old:Self)->Bool {
+        // An infinite list may append rows below the fold during a valid screen capture.
+        sameLocation(as:old) && empty==old.empty && screen==old.screen && (quick || content==old.content)
+    }
+    func sameFrame(as old:Self)->Bool {
+        ready && !busy && imagesReady && old.ready && !old.busy && old.imagesReady &&
+        sameViewport(as:old) && position==old.position && media==old.media &&
+        expectedImages==old.expectedImages && decodedImages==old.decodedImages
+    }
 }
 
 struct PageReadTimeout: LocalizedError {
@@ -786,7 +873,7 @@ extension BrowserEngine {
     const detail=quick&&q('#lightbox.is-open:not([hidden])');
     const cards=quick&&!detail?all('article.card').filter(shown):[];
     const main=detail||q('main article, .markdown-body, .entry-content, .post-content, main, article:not(.card)')||document.body;
-    const cardKey=c=>[c.getAttribute('data-id')||'',txt(c.querySelector('.card-title')),txt(c.querySelector('.card-tags')).slice(0,400)].join('|');
+    const cardKey=c=>[c.getAttribute('data-id')||'',txt(c.querySelector('.card-title')),txt(c.querySelector('.card-path')),txt(c.querySelector('.card-tags')).slice(0,2400)].join('|');
     let pane=detail||cards[0]?.parentElement;
     while(pane&&pane!==document.body&&!(/auto|scroll|hidden|clip/.test(getComputedStyle(pane).overflowY)&&pane.scrollHeight>pane.clientHeight+2))pane=pane.parentElement;
     const clip=pane&&pane!==document.body?pane.getBoundingClientRect():{left:0,top:0,right:innerWidth,bottom:innerHeight};
@@ -850,6 +937,9 @@ extension BrowserEngine {
     const expectedImages=imgs.length+backgrounds.length+blankSlots;
     let pictures=[],decodedImages=0,imagesReady=blankSlots===0,pendingDownloads=0;
     if(visual){
+        const viewport=window.visualViewport;
+        const bounds=el=>{ const r=el.getBoundingClientRect(); return [r.left,r.top,r.width,r.height].map(Math.round).join(','); };
+        pictures.push([innerWidth,innerHeight,viewport?.width,viewport?.height,viewport?.offsetLeft,viewport?.offsetTop].map(n=>Math.round(n||0)).join(','));
         const decoded=globalThis.__wujieDecodedImages??=new WeakMap();
         const retries=globalThis.__wujieMediaRetry??=new WeakMap();
         let boost=typeof imageBudget==='number' ? imageBudget : 2;
@@ -860,7 +950,7 @@ extension BrowserEngine {
             const pendingSource=declared&&new URL(declared,document.baseURI).href!==url&&!img.getAttribute('srcset');
             const placeholder=pendingSource||(lazy&&(!url||/^(?:data:)|(?:placeholder|spacer|blank\.(?:gif|png))/i.test(url))&&url!==lazy)||
                               /(?:^|\/)(?:placeholder|spacer|transparent|blank)(?:[._-]|$)/i.test(url);
-            pictures.push(url);
+            pictures.push(url,bounds(img),img.naturalWidth,img.naturalHeight);
             if(typeof viaNode!=='undefined' && viaNode){
                 if(!img.complete || pendingSource || (!url&&lazy)){
                     pendingDownloads++;
@@ -894,7 +984,7 @@ extension BrowserEngine {
         }
         const cssImages=globalThis.__wujieDecodedBackgrounds??=new WeakMap();
         for(const item of backgrounds){
-            pictures.push(item.url);
+            pictures.push(item.url,bounds(item.el));
             let state=cssImages.get(item.el);
             if(!state||state.url!==item.url){
                 const img=new Image();img.src=item.url;
@@ -914,7 +1004,7 @@ extension BrowserEngine {
         (!bareShell&&!!(genericText||expectedImages||main?.querySelector('img,canvas,video')||empty)));
     return {document:globalThis.__wujieDocument??=(Date.now()+'-'+Math.random()),content:hash(content),screen:hash(viewport),
         query:q('#search')?.value||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
-        empty,media:hash(pictures.join('|')),ready,displayable,complete:document.readyState==='complete',busy,quick,imagesReady,expectedImages,decodedImages,pendingDownloads,render:String(tracker?.revision||0),
+        empty,media:hash(pictures.join('|')),ready,displayable,complete:document.readyState==='complete',busy,quick,detail:!!detail,imagesReady,expectedImages,decodedImages,pendingDownloads,render:String(tracker?.revision||0),
         page:txt(q('.pagination [aria-current="page"],nav [aria-current="page"],.pagination .active')),
         position:String(Math.round((q('#lightbox.is-open #lightboxScroll')||pane&&pane!==document.body&&pane||document.scrollingElement)?.scrollTop||0)),
         hasMatch:terms.length>0&&keys.some(k=>terms.some(t=>compact(k).includes(t)))};
@@ -934,7 +1024,7 @@ extension BrowserEngine {
 
     @discardableResult
     private func waitForPage(_ expectation: PageExpectation, stage: String, visual: Bool = false,
-                             deadline: ContinuousClock.Instant? = nil) async throws -> PageMoment {
+                             deadline: ContinuousClock.Instant? = nil,visibleOnly:Bool=false) async throws -> PageMoment {
         let usualEnd = deadline ?? (.now + readinessTimeout)
         var end = usualEnd
         let epoch = generation
@@ -954,7 +1044,7 @@ extension BrowserEngine {
                     let current = try await moment(term:expectation.term,visual:visual)
                     guard generation == epoch else { throw CancellationError() }
                     if visual {
-                        if usesNode, deadline == nil, current.pendingDownloads > 0, end == usualEnd {
+                        if usesNode, current.pendingDownloads > 0, end == usualEnd {
                             // A single, bounded extension for the current viewport, never for a new page.
                             end = usualEnd + min(readinessTimeout, .seconds(20))
                         }
@@ -964,7 +1054,8 @@ extension BrowserEngine {
                     }
                     if current.busy || !current.ready { sawLoading = true }
                     if expectation.accepts(current,sawLoading:sawLoading) && (!visual || current.imagesReady) {
-                        if let last = previous, current.sameScreen(as:last), !visual || current.media == last.media {
+                        if let last = previous, (visual ? current.sameFrame(as:last) :
+                            (visibleOnly ? current.sameViewport(as:last) : current.sameScreen(as:last))) {
                             if ContinuousClock.now - stableSince >= .milliseconds(300) {
                                 if !error.isEmpty { error = "" }
                                 return current
@@ -1142,9 +1233,18 @@ extension BrowserEngine {
                 }
                 guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
                 let data: [String:Any]
-                do { data = try await snapshot(visibleOnly:images) }
-                catch let timeout as PageReadTimeout {
-                    scan.notices.append(t.label+" · 第 "+String(i+1)+" 屏 · "+timeout.localizedDescription)
+                var frame:UIImage?
+                do {
+                    if images {
+                        let result=try await observedPage()
+                        data=result.page
+                        frame=result.image
+                    } else { data=try await snapshot() }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    discardPageEvidence()
+                    let note=images ? " 屏未取得图像 · ":" 屏 · "
+                    scan.notices.append(t.label+" · 第 "+String(i+1)+note+error.localizedDescription)
                     break
                 }
                 guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典已跳转") }
@@ -1158,7 +1258,7 @@ extension BrowserEngine {
                 if images {
                     guard !visible.isEmpty else { scan.notices.append(t.label+" · 本屏没有可见卡片"); break }
                     do {
-                        let shot=try await screenshot()
+                        guard let shot=frame else { throw StudioError("未取得本屏样图") }
                         let quality=await Task.detached(priority:.userInitiated){ QualityCheck.scan(shot,minimum:200) }.value
                         guard quality.passed else { throw StudioError(quality.problem ?? "样图画面不完整") }
                         let titles=visible.prefix(5).compactMap { $0["title"] as? String }.joined(separator:"、")
@@ -1755,7 +1855,7 @@ extension BrowserEngine {
     fileprivate func atlasSamples(for artist:String,limit:Int) async throws -> [ArtistSample] {
         let expected=PromptBuilder.artistKey(artist)
         let state=try await waitForPage(pendingContent,stage:"等待画师样图",visual:true)
-        guard let prior=evidenceMoment,state.sameScreen(as:prior) else { return [] }
+        guard let prior=evidenceMoment,state.sameViewport(as:prior) else { return [] }
         let js = #"""
         const out=[];
         for(const card of document.querySelectorAll('article.card')){
@@ -1788,7 +1888,7 @@ extension BrowserEngine {
         """#
         let raw=try await javascript(js,arguments:["name":expected.replacingOccurrences(of:"_",with:" "),"limit":limit])
         let after=try await moment(visual:true)
-        guard after.sameScreen(as:state),after.imagesReady,after.media==state.media else { return [] }
+        guard after.sameFrame(as:state) else { return [] }
         var rows=[ArtistSample](),frame:UIImage?
         for row in raw as? [[String:Any]] ?? [] {
             guard let tags=row["prompt"] as? String,ArtistSample.belongs(tags,to:artist),
@@ -1815,7 +1915,7 @@ extension BrowserEngine {
             }
         }
         let final=try await moment(visual:true)
-        guard final.sameScreen(as:state),final.imagesReady,final.media==state.media else { return [] }
+        guard final.sameFrame(as:state) else { return [] }
         return rows
     }
 }
@@ -1884,13 +1984,9 @@ extension BrowserEngine {
 
 
     private func visualPixels(detail:Bool) async throws -> [(VisualCard,String)] {
-        let listing=try await snapshot(visibleOnly:true)
-        guard listing["active"] as? Bool==detail else { throw StudioError("法典详情状态已变化") }
-        let shot=try await screenshot()
-        guard let pixels=shot.cgImage,let rows=try await javascript(Self.visualRows) as? [[String:Any]],
-              let expected=evidenceMoment else { throw StudioError("未取得法典作品") }
-        let now=try await moment(visual:true)
-        guard expected.sameScreen(as:now),now.imagesReady,!now.busy else { throw StudioError("法典已翻页，已丢弃旧图") }
+        let observation=try await observedPage(requireImage:true,atlasDetail:detail)
+        let rows=observation.rows,listing=observation.page
+        guard let pixels=observation.image?.cgImage else { throw StudioError("未取得法典作品") }
         var items=[(VisualCard,String)]()
         for row in rows {
             guard let raw=row["key"] as? String, let title=row["title"] as? String,

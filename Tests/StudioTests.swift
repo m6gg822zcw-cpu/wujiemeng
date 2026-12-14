@@ -3936,3 +3936,146 @@ extension RecipeWorkflowTests {
         await store.flush()
     }
 }
+
+#if DEBUG
+extension AtlasTests {
+    @MainActor private func shiftingGallery() async throws -> BrowserEngine {
+        let png=try XCTUnwrap(qualityFixture().pngData()).base64EncodedString()
+        return try await fixture("""
+        <select id="codexSelect"><option>v5</option></select><span id="codexBtnText">v5</span>
+        <input id="search" value="">
+        <article class="card" data-id="top"><h3 class="card-title">first work</h3>
+        <img id="work" width="270" height="205" src="data:image/png;base64,\(png)">
+        <button class="card-detail-btn">open</button><p class="card-tags">artist:old</p></article>
+        <div style="height:3000px"></div>
+        <article class="card" id="below-fold"><div class="card-title">offscreen</div></article>
+        """)
+    }
+
+    @MainActor func testCaptureRefreshesBothLabelsAndPixelsAfterLazyReplacement() async throws {
+        let browser=try await shiftingGallery()
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true;browser.releasePage() }
+        var captures=0
+        browser.afterCaptureForTesting={ page in
+            captures+=1
+            if captures==1 {
+                _=try await page.evaluateJavaScript("""
+                document.querySelector('.card-title').textContent='second work';
+                document.querySelector('.card-tags').textContent='artist:fresh';
+                const i=document.getElementById('work'), c=document.createElement('canvas');
+                c.width=300;c.height=240;
+                const g=c.getContext('2d');g.fillStyle='blue';g.fillRect(0,0,300,240);
+                i.removeAttribute('src');i.dataset.src=c.toDataURL('image/png');
+                setTimeout(()=>{i.src=i.dataset.src},650);true
+                """)
+            }
+        }
+        let shot=try await browser.observedPage(requireImage:true,atlasDetail:false)
+        XCTAssertEqual(captures,2)
+        let cards=try XCTUnwrap(shot.page["cards"] as? [[String:Any]])
+        XCTAssertEqual(cards.first?["prompt"] as? String,"artist:fresh")
+        XCTAssertEqual(shot.rows.first?["title"] as? String,"second work")
+        XCTAssertNoThrow(try browser.evidence(for:"artist:fresh"))
+        XCTAssertThrowsError(try browser.evidence(for:"artist:old"))
+        let rect=try XCTUnwrap(shot.rows.first)
+        let pixels=try XCTUnwrap(shot.image?.cgImage)
+        let x=(try XCTUnwrap(rect["x"] as? Double))+(try XCTUnwrap(rect["w"] as? Double))/2
+        let y=(try XCTUnwrap(rect["y"] as? Double))+(try XCTUnwrap(rect["h"] as? Double))/2
+        let sample=try XCTUnwrap(pixels.cropping(to:CGRect(x:x*Double(pixels.width),y:y*Double(pixels.height),width:4,height:4).integral))
+        var rgba=[UInt8](repeating:0,count:4)
+        try rgba.withUnsafeMutableBytes { (bytes:UnsafeMutableRawBufferPointer) in
+            let ctx=try XCTUnwrap(CGContext(data:bytes.baseAddress,width:1,height:1,bitsPerComponent:8,bytesPerRow:4,
+                space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue|CGBitmapInfo.byteOrder32Big.rawValue))
+            ctx.draw(sample,in:CGRect(x:0,y:0,width:1,height:1))
+        }
+        XCTAssertGreaterThan(rgba[2],190)
+        XCTAssertLessThan(rgba[0],60)
+        XCTAssertLessThan(rgba[1],85)
+        print("CAPTURE_PAIR_OK attempts=\(captures) pixel=\(rgba)")
+    }
+
+    @MainActor func testVisualCropRetriesMovementButIgnoresChangesBelowViewport() async throws {
+        let browser=try await shiftingGallery()
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true;browser.releasePage() }
+        var calls=0
+        browser.afterCaptureForTesting={ view in
+            calls+=1
+            if calls==1 { _=try await view.evaluateJavaScript("document.getElementById('work').style.transform='translateY(22px)';true") }
+            _=try await view.evaluateJavaScript("document.querySelector('#below-fold .card-title').textContent+=' more';true")
+        }
+        let items=try await browser.nextVisualScreen(index:0,views:3)
+        XCTAssertEqual(calls,2)
+        XCTAssertEqual(items?.count,1)
+        XCTAssertEqual(items?.first?.title,"first work")
+        print("CAPTURE_GEOMETRY_OK attempts=\(calls)")
+    }
+
+    @MainActor func testCaptureRejectsNewSearchScopeWhileRechecking() async throws {
+        let browser=try await shiftingGallery()
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true;browser.releasePage() }
+        var attempts=0
+        browser.afterCaptureForTesting={ view in
+            attempts+=1
+            _=try await view.evaluateJavaScript("document.querySelector('#search').value='different';true")
+        }
+        do {
+            _=try await browser.observedPage(requireImage:true)
+            XCTFail("Accepted another search's screenshot")
+        } catch let issue as StudioError {
+            XCTAssertTrue(issue.message.contains("网页已切换"))
+        }
+        XCTAssertEqual(attempts,1)
+        XCTAssertThrowsError(try browser.evidence(for:"artist:old"))
+    }
+
+    @MainActor func testUnstableViewportHasFiniteBudgetAndNoStaleArtist() async throws {
+        let browser=try await shiftingGallery()
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true;browser.releasePage() }
+        var calls=0
+        browser.afterCaptureForTesting={ view in
+            calls+=1
+            _=try await view.evaluateJavaScript("document.getElementById('work').width+=1;true")
+        }
+        do {
+            _=try await browser.nextVisualScreen(index:0,views:3)
+            XCTFail("Unstable observations cannot be used as evidence")
+        } catch is PageReadTimeout {}
+        XCTAssertEqual(calls,4)
+        XCTAssertTrue(browser.waitingStage.isEmpty)
+        XCTAssertThrowsError(try browser.evidence(for:"artist:old"))
+        print("CAPTURE_LIMIT_OK attempts=\(calls)")
+    }
+
+    @MainActor func testBrowserPaneProgressPreservesWebViewHeight() async throws {
+        let browser=try await shiftingGallery(),store=StudioStore()
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window=UIWindow(windowScene:scene)
+        let host=UIHostingController(rootView:BrowserPane(store:store,browser:browser))
+        window.rootViewController=host
+        window.isHidden=false
+        defer { window.isHidden=true;browser.releasePage() }
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for:.milliseconds(300))
+        let height=browser.webView.bounds.height
+        XCTAssertGreaterThan(height,100)
+        let read=Task { try await browser.observedPage(requireImage:true) }
+        for _ in 0..<100 where browser.imageProgress.isEmpty {
+            try await Task.sleep(for:.milliseconds(20))
+        }
+        XCTAssertFalse(browser.imageProgress.isEmpty)
+        try await Task.sleep(for:.milliseconds(85))
+        host.view.layoutIfNeeded()
+        let during=browser.webView.bounds.height
+        _=try await read.value
+        try await Task.sleep(for:.milliseconds(100))
+        host.view.layoutIfNeeded()
+        XCTAssertEqual(height,during,accuracy:1)
+        XCTAssertEqual(height,browser.webView.bounds.height,accuracy:1)
+        print("CAPTURE_HEIGHT_OK before=\(height) during=\(during) after=\(browser.webView.bounds.height)")
+    }
+}
+#endif

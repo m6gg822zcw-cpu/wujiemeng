@@ -877,15 +877,13 @@ import Combine
         return page
     }
     private func browserObservation(query: String = "", imageRequested: Bool? = nil) async throws -> ToolResult {
-        var page = pageSummary(try await browser.snapshot(query:query,visibleOnly:true))
-        await browser.pointer.point(in:browser.webView,at:"#lightbox.is-open h2,.card-title,h1,h2,main p,article p",action:"读取页面")
-        let expected=page["visibleImageCount"] as? Int ?? 0
-        if expected==0 && imageRequested != true {
-            page["screenshotStatus"]="text_only"
-            return ToolResult(payload:page)
-        }
         do {
-            let image=try await browser.screenshot()
+            let observation=try await browser.observedPage(query:query,requireImage:imageRequested==true)
+            var page=pageSummary(observation.page)
+            guard let image=observation.image else {
+                page["screenshotStatus"]="text_only"
+                return ToolResult(payload:page)
+            }
             let check=await Task.detached(priority:.userInitiated){ QualityCheck.scan(image,minimum:200) }.value
             guard check.passed else { throw StudioError(check.problem ?? "网页画面不可读") }
             page["screenshotStatus"]="available"
@@ -2997,7 +2995,17 @@ extension AgentEngine {
                 if api.usage.remaining<=reserve { store.log("法典视觉","保留组装和实测预算");break }
                 let index=visualIndex
                 stage="法典视觉 · 第 \(index+1) 屏"
-                guard let all=try await browser.nextVisualScreen(index:index,views:views) else { break }
+                let all:[VisualCard]
+                do {
+                    guard let captured=try await browser.nextVisualScreen(index:index,views:views) else { break }
+                    all=captured
+                } catch let issue as PageReadTimeout {
+                    try ensureRun(s)
+                    guard browser.webView.url?.host=="novelai.quicktagcloud.com" else { throw issue }
+                    visualIndex+=1
+                    store.log("跳过未稳定画面","第 \(index+1) 屏 · "+issue.localizedDescription)
+                    continue
+                }
                 visualIndex+=1
                 screens+=1
                 let fresh=all.filter { visualSeen.insert($0.key).inserted }
