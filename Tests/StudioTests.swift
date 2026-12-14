@@ -4290,6 +4290,11 @@ final class DualStyleIndexTests:XCTestCase {
             XCTAssertNotNil(db.artists[name],name)
             XCTAssertTrue(Set(features).isSubset(of:allowed),name)
         }
+        let light=try StyleDatabase.Query.parse(["光影"])
+        let expanded=db.search(light)
+        XCTAssertEqual(expanded.count,5)
+        XCTAssertTrue(expanded.allSatisfy { $0.matched.first?.hasPrefix("初筛·")==true })
+        XCTAssertEqual(light.terms.map(\.label),["光影"])
         let q=try StyleDatabase.Query.parse(["逆光","lineless","mika pikazo","artist:ask_(askzy)"])
         let hits=db.search(q)
         XCTAssertEqual(hits.count,5)
@@ -4377,5 +4382,69 @@ final class DualStyleIndexTests:XCTestCase {
         cfg.evo.picking = .combined
         cfg.evo.styleIndex=false
         do { _=try await engine.execute(tool,args:args,settings:cfg);XCTFail("disabled index escaped") } catch {}
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testStyleAnalysisLooksUpBothLayersAndKeepsOnlyGroundedTags() async throws {
+        let store=StudioStore()
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer { store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil }
+        var cfg=Settings()
+        cfg.model="dual-style-fixture"
+        cfg.automaticParameters=false
+        cfg.evo.webDiscovery=false
+        cfg.evo.publicSearch=false
+        cfg.danbooru=DanPreferences(enabled:false)
+        cfg.useModelCache=false
+        cfg.maxRounds=2
+        store.settings=cfg
+        store.replaceReference(qualityFixture())
+        store.goal="核对主辅画法"
+        var requests=0
+        MockProtocol.handler={ request in
+            requests+=1
+            var raw=request.httpBody
+            if raw==nil,let stream=request.httpBodyStream {
+                stream.open();defer { stream.close() }
+                var bytes=[UInt8](repeating:0,count:8192),data=Data()
+                while true {
+                    let n=stream.read(&bytes,maxLength:bytes.count)
+                    if n<=0 { break }
+                    data.append(contentsOf:bytes.prefix(n))
+                }
+                raw=data
+            }
+            let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(raw)) as? [String:Any])
+            if body["tools"]==nil {
+                let answer = #"{"is_fused_style":true,"base_percent":65,"features":[{"term":"赛璐璐","layer":"base","region":"脸部","confidence":94},{"term":"细线","layer":"base","region":"轮廓","confidence":91},{"term":"厚涂","layer":"secondary","region":"背景","confidence":86},{"term":"逆光","layer":"secondary","region":"背景","confidence":87}]}"#
+                return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":answer]]]]))
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let parts=try XCTUnwrap(messages[1]["content"] as? [[String:Any]])
+            let text=try XCTUnwrap(parts.first?["text"] as? String)
+            let context=try XCTUnwrap(try JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any])
+            let db=try XCTUnwrap(context["双库检索"] as? [String:Any])
+            let candidates=try XCTUnwrap(db["candidates"] as? [[String:Any]])
+            XCTAssertTrue(candidates.contains { $0["layer"] as? String=="辅风格" })
+            let options=try XCTUnwrap(context["本轮候选"] as? [[String:Any]])
+            let artists=options.prefix(2).map { ["id":$0["id"] as? String ?? "","weight":1.1] as [String:Any] }
+            return try self.reply("assemble_recipe",["name":"双库","scene":"cloud","style":"masterpiece, backlighting, nonsense_unknown_wujietest","negative":"bad quality","artists":artists])
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                               dan:DanAPI(transport:DisabledDanTransport()),readKey:{ $0=="model" ? "fixture":"" })
+        agent.start()
+        defer { agent.stop() }
+        for _ in 0..<240 where agent.running { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(requests,2,store.notice)
+        let result=try XCTUnwrap(store.recipe,store.notice)
+        XCTAssertEqual(result.scene,"cloud")
+        XCTAssertEqual(result.negative,"bad quality")
+        XCTAssertFalse(result.style.contains("masterpiece"))
+        XCTAssertFalse(result.style.contains("nonsense_unknown_wujietest"))
+        XCTAssertEqual(result.styleEvidence?.layers.percent,65)
+        XCTAssertTrue(result.styleEvidence?.verified.isEmpty==true)
+        XCTAssertEqual(agent.attempts,0)
     }
 }

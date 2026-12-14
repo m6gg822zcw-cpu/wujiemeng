@@ -413,7 +413,7 @@ import Combine
                 }
             }
         }
-        if baseline==nil, !research, let photo=references.first, s.inference != nil || s.evo.grading || s.automatedTests || s.evo.allowsSearch || s.evo.webDiscovery==true {
+        if baseline==nil, !research, let photo=references.first, s.inference != nil || s.evo.grading || s.automatedTests || s.evo.allowsSearch || s.evo.webDiscovery==true || (s.evo.useStyleIndex && s.evo.webDiscovery==false) {
             try await discover([],photo:photo,trace:traceCandidate,settings:s,cross:cross,context:&context)
         }
         if s.reviewTextOnly {
@@ -2414,7 +2414,8 @@ extension AgentEngine {
             let base=layers?.base.terms ?? []
             let secondary=refill ? [] : (layers?.secondary.terms ?? [])
             var query=StyleDatabase.Query()
-            query.terms = refill ? terms : styleProfile.goal + (base.isEmpty ? terms:base)
+            let hasEvidence = !styleProfile.observations.isEmpty || !styleProfile.hints.isEmpty || !styleProfile.goal.isEmpty
+            query.terms = refill ? terms : styleProfile.goal + (base.isEmpty ? (hasEvidence ? terms:[]) : base)
             let batch=try await searchStyle(query,secondary:secondary,settings:s,interactive:false)
             try ensureRun(s)
             collect(batch.leads,"双库")
@@ -3320,6 +3321,7 @@ extension AgentEngine {
                 probes+=1
                 if let n=try await checkStyleWord(entry.name,artist:true,settings:s) { row["danbooru_posts"]=n }
             }
+            row["feature_status"]=hit.matched.contains(where:{ $0.hasPrefix("初筛·") }) ? "关联词扩展，仅供初筛":"索引线索"
             row["tag_check"]=tagEvents["a:"+entry.name].map { $0>0 ? "D 站精确命中":"D 站未命中" } ?? "仅名录"
             rows.append(row)
             leads.append(lead)

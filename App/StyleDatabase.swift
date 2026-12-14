@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Counts from different snapshots have different coverage. Never sum or rank by them.
 struct StyleDatabase {
@@ -84,14 +85,26 @@ struct StyleDatabase {
     func rank(terms:[PaintTerm],part:String,excluding:Set<String>=[])->[Hit] {
         let requested=Set(terms.map(\.label))
         guard !requested.isEmpty else { return [] }
+        // Broader and adjacent search terms aid discovery only. Never carry
+        // expansion terms into image observations, verified tags or weights.
+        let expansions:[String:[String]]=[
+            "光影":["逆光","轮廓光","明暗对照","侧光","顶光","漫射光","体积光","柔光","斑驳光"],
+            "暗调":["明暗对照","低饱和"],"刮刀笔触":["油画","可见笔触","厚重纹理"],
+            "透光散射":["半透明","逆光"],"锐利高光":["高光","金属质感"],
+            "90年代":["复古","赛璐璐"],"色差":["颗粒","复古"],
+            "厚涂":["细腻厚涂","块面厚涂","可见笔触"],"线稿":["细线","粗线","排线","彩色线稿"],
+            "半写实":["日系半写实","写实插画"]]
+        let related=Set(requested.flatMap { expansions[$0] ?? [] }).subtracting(requested)
         var scores=[(Int,Hit)]()
         for (key,traits) in profiles {
             guard !excluding.contains(key),let entry=artists[key] else { continue }
             let matched=traits.filter { requested.contains($0) }
-            guard !matched.isEmpty else { continue }
+            let near=traits.filter { related.contains($0) }
+            guard !matched.isEmpty || !near.isEmpty else { continue }
             let axes=Set(matched.map(StyleRecognitionPlugin.axis))
             let score=matched.reduce(0) { $0+(StyleRecognitionPlugin.broad.contains($1) ? 1:4) }+axes.count*2
-            scores.append((score,Hit(entry:entry,matched:matched,part:part)))
+            let terms=matched.isEmpty ? near.map { "初筛·"+$0 }:matched
+            scores.append((score*4+min(3,near.count),Hit(entry:entry,matched:terms,part:part)))
         }
         return scores.sorted { $0.0 == $1.0 ? $0.1.entry.name<$1.1.entry.name : $0.0>$1.0 }.map { $0.1 }
     }
