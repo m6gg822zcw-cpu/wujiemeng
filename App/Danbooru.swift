@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import ImageIO
 
 enum DanKind:String, CaseIterable, Identifiable {
     case posts, artist, tag, character
@@ -132,12 +133,70 @@ final class DanRedirectPolicy:NSObject,URLSessionTaskDelegate {
 }
 
 // This isolated session never receives private server, NAI or chat API credentials.
+// Only validated public image bytes are held in RAM. No account data is
+// cached. Honor restrictive HTTP directives and never re-encode a source file.
+struct SampleMemory {
+    private struct Entry {
+        let data: Data
+        let expiry: TimeInterval
+    }
+    private var entries = [String:Entry]()
+    private var age = [String]()
+    private(set) var size = 0
+    private(set) var hits = 0
+    let capacity: Int
+    init(capacity: Int = 24 * 1024 * 1024) { self.capacity = capacity }
+
+    private mutating func remove(_ key:String) {
+        size -= entries.removeValue(forKey:key)?.data.count ?? 0
+        age.removeAll { $0 == key }
+    }
+    mutating func read(_ key:String, now:TimeInterval) -> Data? {
+        guard let entry = entries[key] else { return nil }
+        guard now < entry.expiry else { remove(key); return nil }
+        age.removeAll { $0 == key }
+        age.append(key)
+        hits += 1
+        return entry.data
+    }
+    mutating func store(_ data:Data, key:String, now:TimeInterval, control:String, ageSeconds:Int = 0) {
+        remove(key)
+        let flags = control.lowercased().replacingOccurrences(of:" ",with:"")
+        guard !flags.contains("no-store"), !flags.contains("no-cache"), !flags.contains("private"),
+              !data.isEmpty, data.count <= capacity, data.count <= 6*1024*1024 else { return }
+        var seconds = 600
+        for item in flags.split(separator:",") where item.hasPrefix("max-age=") {
+            seconds = min(seconds, Int(item.dropFirst(8)) ?? 0)
+        }
+        guard seconds > max(0,ageSeconds),
+              let source = CGImageSourceCreateWithData(data as CFData,[kCGImageSourceShouldCache:false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source).rawValue == 0 else { return }
+        while (size + data.count > capacity || age.count >= 48), let first = age.first { remove(first) }
+        entries[key] = Entry(data:data, expiry:now + Double(seconds - max(0,ageSeconds)))
+        size += data.count
+        age.append(key)
+    }
+}
+
 actor PublicDanTransport:DanTransport {
     static let shared=PublicDanTransport()
     private var pool: ResearchSessionPool
+    private var mediaPool: ResearchSessionPool
     private var ready=ContinuousClock.now
     private var retryAfter=ContinuousClock.now
     private var cache=[String:(Date,Data)]()
+    private var pictures = SampleMemory()
+    private var inFlight = Set<String>()
+    private var generation = 0
+    var imageHits: Int { pictures.hits }
+    func clearImages() { pictures = SampleMemory() }
+    func resetDownloads() {
+        generation &+= 1
+        clearImages()
+        cache.removeAll()
+        pool.reset()
+        mediaPool.reset()
+    }
     init() {
         let conf=URLSessionConfiguration.ephemeral
         conf.httpShouldSetCookies=false
@@ -147,22 +206,60 @@ actor PublicDanTransport:DanTransport {
         conf.timeoutIntervalForRequest=12
         conf.timeoutIntervalForResource=20
         pool = ResearchSessionPool(conf)
+        let media = URLSessionConfiguration.ephemeral
+        media.httpShouldSetCookies=false
+        media.urlCredentialStorage=nil
+        media.httpCookieStorage=nil
+        media.urlCache=nil
+        media.timeoutIntervalForRequest=15
+        media.timeoutIntervalForResource=45
+        media.httpMaximumConnectionsPerHost=3
+        mediaPool = ResearchSessionPool(media)
     }
     func get(_ url:URL,image:Bool) async throws -> Data {
         guard (image ? DanAPI.validCDN(url) : DanAPI.validEndpoint(url)) else { throw StudioError("拒绝未知的 D 站地址") }
         try Task.checkCancellation()
         let key=url.absoluteString
+        let ticket=generation
         if !image,let item=cache[key],item.0>Date() { return item.1 }
+        if image {
+            // Waiters recheck the cache after a peer completes. Cancellation of
+            // one caller cannot cancel a transfer another caller already owns.
+            while true {
+                let budget = await ResearchNode.shared.imageBudget
+                try Task.checkCancellation()
+                guard ticket == generation else { throw CancellationError() }
+                if let data=pictures.read(key,now:ProcessInfo.processInfo.systemUptime) { return data }
+                if inFlight.count < budget && !inFlight.contains(key) { inFlight.insert(key); break }
+                try await Task.sleep(for:.milliseconds(120))
+            }
+        }
+        defer { if image { inFlight.remove(key) } }
+        do { return try await request(url, image:image, ticket:ticket) }
+        catch let failure as URLError where image && [.networkConnectionLost,.timedOut,.cannotConnectToHost].contains(failure.code) {
+            try Task.checkCancellation()
+            guard ticket == generation else { throw CancellationError() }
+            try await Task.sleep(for:.milliseconds(550))
+            return try await request(url, image:true, ticket:ticket)
+        }
+    }
+
+    private func request(_ url:URL,image:Bool,ticket:Int) async throws -> Data {
+        guard ticket == generation else { throw CancellationError() }
+        let key=url.absoluteString
         guard ContinuousClock.now>=retryAfter else { throw StudioError("D 站限流中，请稍后再试") }
         let turn=max(ready,ContinuousClock.now)
         ready=turn.advanced(by:.seconds(1))
         try await Task.sleep(until:turn,clock:.continuous)
+        let route = await ResearchNode.shared.route
+        try Task.checkCancellation()
+        guard ticket == generation else { throw CancellationError() }
         guard ContinuousClock.now>=retryAfter else { throw StudioError("D 站限流中，请稍后再试") }
         var req=URLRequest(url:url)
         req.setValue(DanAPI.userAgent,forHTTPHeaderField:"User-Agent")
         req.setValue(image ? "image/jpeg,image/png,image/webp" : "application/json",forHTTPHeaderField:"Accept")
-        let route = await ResearchNode.shared.route
-        let (bytes,res)=try await pool.session(for:route).bytes(for:req)
+        let session = image ? mediaPool.session(for:route?.samples) : pool.session(for:route)
+        let (bytes,res)=try await session.bytes(for:req)
         guard let http=res as? HTTPURLResponse else { throw StudioError("D 站没有返回有效响应") }
         if http.statusCode==429 {
             let wait=Int(http.value(forHTTPHeaderField:"Retry-After") ?? "") ?? 60
@@ -175,12 +272,18 @@ actor PublicDanTransport:DanTransport {
         guard (image ? ["image/jpeg","image/png","image/webp"].contains(mime) : mime=="application/json"),
               http.expectedContentLength<=Int64(limit) else { throw StudioError("D 站响应过大或格式不符") }
         var data=Data()
+        if http.expectedContentLength>0 { data.reserveCapacity(Int(http.expectedContentLength)) }
         for try await byte in bytes {
             guard data.count<limit else { throw StudioError("D 站文件超出上限") }
             data.append(byte)
         }
         try Task.checkCancellation()
-        if !image {
+        guard ticket == generation else { throw CancellationError() }
+        if image {
+            pictures.store(data,key:key,now:ProcessInfo.processInfo.systemUptime,
+                           control:http.value(forHTTPHeaderField:"Cache-Control") ?? "",
+                           ageSeconds:Int(http.value(forHTTPHeaderField:"Age") ?? "0") ?? 0)
+        } else {
             cache=cache.filter { $0.value.0>Date() }
             if cache.count>=8,let oldest=cache.min(by:{$0.value.0<$1.value.0}) { cache[oldest.key]=nil }
             cache[key]=(Date().addingTimeInterval(120),data)
@@ -190,7 +293,7 @@ actor PublicDanTransport:DanTransport {
 }
 
 struct DanAPI {
-    static let userAgent="WujieAtelier/2.8.1 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
+    static let userAgent="WujieAtelier/2.9.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
     let transport:DanTransport
     init(transport:DanTransport=PublicDanTransport.shared) { self.transport=transport }
     static let host="danbooru.donmai.us"
@@ -292,24 +395,43 @@ struct DanAPI {
             if rows.count<40 || page>=1000 { break }
             results.nextPage=page+1
         }
+        // Fetch bounded groups, then score in discovery order so jitter cannot
+        // change the selected artists or the per-page coverage.
+        let ordered = DiscoveryOrder.interleave(candidates)
+        let maxAttempts = min(ordered.count,max(9,4*target))
         var attempts=0
-        for (post,url,page) in DiscoveryOrder.interleave(candidates) {
+        while results.samples.count < target && attempts < maxAttempts {
             try Task.checkCancellation()
-            if results.samples.count>=target || attempts>=max(9,4*target) { break }
-            attempts+=1
-            let data:Data
-            do { data=try await transport.get(url,image:true) }
-            catch is CancellationError { throw CancellationError() }
-            catch let e as StudioError where e.message.contains("限流") { throw e }
-            catch { results.unavailable+=1; continue }
-            try Task.checkCancellation()
-            guard let (image,quality)=QualityCheck.sample(data,strict:options.strict),
-                  referenceHash.map({ ($0 ^ quality.fingerprint).nonzeroBitCount>4 }) ?? true,
-                  !results.samples.contains(where:{ ($0.quality.fingerprint ^ quality.fingerprint).nonzeroBitCount<=4 }) else {
-                results.rejected+=1
-                continue
+            let width = await ResearchNode.shared.imageBudget
+            let count = min(width, target - results.samples.count, maxAttempts - attempts)
+            let batch = Array(ordered[attempts..<(attempts+count)])
+            attempts += count
+            let images = try await withThrowingTaskGroup(of:(Int,Data?).self, returning:[Int:Data].self) { group in
+                for (index,row) in batch.enumerated() {
+                    let url = row.1
+                    group.addTask {
+                        do { return (index,try await transport.get(url,image:true)) }
+                        catch is CancellationError { throw CancellationError() }
+                        catch let e as StudioError where e.message.contains("限流") { throw e }
+                        catch { try Task.checkCancellation(); return (index,nil) }
+                    }
+                }
+                var found = [Int:Data]()
+                for try await (index,bytes) in group { found[index]=bytes }
+                return found
             }
-            results.samples.append(DanSample(post:post,image:image,quality:quality,page:page))
+            for (index,row) in batch.enumerated() {
+                try Task.checkCancellation()
+                let (post,_,page)=row
+                guard let data=images[index] else { results.unavailable+=1; continue }
+                guard let (image,quality)=QualityCheck.sample(data,strict:options.strict),
+                      referenceHash.map({ ($0 ^ quality.fingerprint).nonzeroBitCount>4 }) ?? true,
+                      !results.samples.contains(where:{ ($0.quality.fingerprint ^ quality.fingerprint).nonzeroBitCount<=4 }) else {
+                    results.rejected+=1
+                    continue
+                }
+                results.samples.append(DanSample(post:post,image:image,quality:quality,page:page))
+            }
         }
         try Task.checkCancellation()
         return results

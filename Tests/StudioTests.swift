@@ -1080,6 +1080,38 @@ final class PrivateInferenceTests: XCTestCase {
         defer { session.invalidateAndCancel() }
         _ = try? await session.data(from:deniedURL)
         XCTAssertGreaterThan(tunnel.counters.denied,0,"URLSession 未到达 SSH 节点 " + tunnel.counters.failure)
+        let mediaConfig = URLSessionConfiguration.ephemeral
+        mediaConfig.urlCredentialStorage = nil
+        mediaConfig.timeoutIntervalForResource = 10
+        let mediaRoute = route.samples
+        XCTAssertNotEqual(mediaRoute.port,route.port)
+        XCTAssertFalse(mediaRoute.configuration.allowFailover)
+        mediaConfig.proxyConfigurations = [mediaRoute.configuration]
+        let mediaSession = URLSession(configuration:mediaConfig)
+        defer { mediaSession.invalidateAndCancel() }
+        _ = try? await mediaSession.data(from:deniedURL)
+        XCTAssertGreaterThan(tunnel.counters.mediaOpens,0)
+        XCTAssertEqual(tunnel.counters.readyLinks,2)
+        let reconnects = tunnel.counters.reconnects
+        tunnel.suspend()
+        try await Task.sleep(for:.milliseconds(100))
+        tunnel.resume()
+        for _ in 0..<50 where tunnel.counters.channelMS == nil { try await Task.sleep(for:.milliseconds(60)) }
+        XCTAssertNotNil(tunnel.counters.channelMS)
+        XCTAssertEqual(tunnel.counters.reconnects,reconnects)
+        #if DEBUG
+        tunnel.simulateMediaLoss()
+        for _ in 0..<50 where tunnel.counters.readyLinks != 1 { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertEqual(tunnel.counters.readyLinks,1)
+        _ = try await ResearchNode.probe(route,tunnel:tunnel)
+        XCTAssertEqual(tunnel.counters.reconnects,reconnects)
+        let opens = tunnel.counters.mediaOpens
+        _ = try? await mediaSession.data(from:deniedURL)
+        XCTAssertGreaterThan(tunnel.counters.mediaOpens,opens)
+        XCTAssertEqual(tunnel.counters.readyLinks,2)
+        XCTAssertEqual(tunnel.counters.reconnects,reconnects+1)
+        print("RESEARCH_POOL_RECOVERY_OK links=\(tunnel.counters.readyLinks) recovered=\(tunnel.counters.reconnects)")
+        #endif
         let before = tunnel.counters.denied
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -3452,5 +3484,57 @@ extension AtlasTests {
         let routed=try await engine.routeWebEvidence(result,tool:"read_page",settings:settings)
         XCTAssertEqual(requests,1);XCTAssertNil(routed.image);XCTAssertTrue(routed.frames.isEmpty)
         XCTAssertTrue((routed.payload["visual_observations"] as? String)?.contains("蓝紫渐变")==true)
+    }
+}
+
+extension PrivateInferenceTests {
+    func testResearchLaneSchedulingAndBackoff() {
+        XCTAssertEqual(ResearchLane.select(media:false,width:3,primary:5,secondary:0),.web)
+        XCTAssertEqual(ResearchLane.select(media:true,width:1,primary:5,secondary:0),.media)
+        XCTAssertEqual(ResearchLane.select(media:true,width:3,primary:1,secondary:0),.extra)
+        XCTAssertTrue(ResearchLane.isImageHost("cdn2.donmai.us:443"))
+        XCTAssertTrue(ResearchLane.isImageHost("img11.example.org:443"))
+        XCTAssertFalse(ResearchLane.isImageHost("www.bing.com:443"))
+        XCTAssertFalse(ResearchLane.isImageHost("novelai.quicktagcloud.com:443"))
+        var metrics = ResearchTunnel.Counters()
+        XCTAssertEqual(metrics.width(at:20),2)
+        metrics.observeChannel(81,now:20)
+        metrics.receive(256*1024,now:20)
+        metrics.receive(256*1024,now:21)
+        XCTAssertEqual(metrics.width(at:21),3)
+        XCTAssertEqual(metrics.rate(at:21),512*1024)
+        metrics.observeChannel(600,now:22)
+        metrics.observeChannel(70,now:23)
+        XCTAssertEqual(metrics.width(at:24),1)
+        XCTAssertEqual(metrics.rate(at:30),0)
+        XCTAssertEqual(metrics.width(at:36),2)
+        metrics.receive(1024,now:37)
+        metrics.receive(2048,now:38)
+        XCTAssertEqual(metrics.width(at:38),1)
+    }
+
+    func testMemoryBudgetAndCacheControlsKeepSourceBytes() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size:CGSize(width:50,height:50),format:format).image { context in
+            UIColor.cyan.setFill()
+            context.fill(CGRect(x:0,y:0,width:50,height:50))
+        }
+        let data=try XCTUnwrap(image.pngData())
+        var memory=SampleMemory(capacity:data.count*2)
+        memory.store(data,key:"a",now:0,control:"max-age=20")
+        memory.store(data,key:"b",now:0,control:"")
+        XCTAssertEqual(memory.read("a",now:1),data)
+        memory.store(data,key:"c",now:2,control:"")
+        XCTAssertNil(memory.read("b",now:3))
+        XCTAssertEqual(memory.size,data.count*2)
+        XCTAssertNil(memory.read("a",now:20))
+        XCTAssertEqual(memory.hits,1)
+        for header in ["no-store","private","no-cache","max-age=0"] {
+            memory.store(data,key:"d",now:21,control:header)
+            XCTAssertNil(memory.read("d",now:21))
+        }
+        memory.store(Data("not an image".utf8),key:"bad",now:22,control:"")
+        XCTAssertNil(memory.read("bad",now:22))
     }
 }

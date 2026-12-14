@@ -48,6 +48,17 @@ enum NodeTestSite: CaseIterable, Sendable {
     @Published private(set) var startupError = ""
     private var tunnel: ResearchTunnel?
     private var restored = false
+    private var atlasStore: WKWebsiteDataStore?
+    private var publicStore: WKWebsiteDataStore?
+    var snapshot: ResearchTunnel.Counters { tunnel?.counters ?? .init() }
+    var imageBudget: Int { enabled ? snapshot.imageLimit : 2 }
+    func checkLatency() { tunnel?.checkLatency() }
+
+    private func resetCaches() {
+        atlasStore = nil
+        publicStore = nil
+        Task { await PublicDanTransport.shared.resetDownloads() }
+    }
 
     var enabled: Bool { route != nil }
 
@@ -70,7 +81,7 @@ enum NodeTestSite: CaseIterable, Sendable {
     func activate(_ input: ResearchAddress, test: Bool = true,
                   progress: @escaping (String) -> Void = { _ in }) async throws -> String {
         let next = try input.checked()
-        if test, next == address, let tunnel, let route, tunnel.counters.forwarded {
+        if test, next == address, let tunnel, let route {
             return try await Self.probe(route, tunnel: tunnel, progress: progress)
         }
         let candidate = try ResearchTunnel(next)
@@ -89,6 +100,7 @@ enum NodeTestSite: CaseIterable, Sendable {
             startupError = ""
             UserDefaults.standard.set(data, forKey: storageKey)
             previous?.stop()
+            resetCaches()
             return report
         } catch {
             candidate.stop()
@@ -103,9 +115,11 @@ enum NodeTestSite: CaseIterable, Sendable {
         startupError = ""
         tunnel?.stop()
         tunnel = nil
+        resetCaches()
     }
 
     func suspend() { tunnel?.suspend() }
+    func resume() { tunnel?.resume() }
 
     @discardableResult
     static func probe(_ route: ResearchRoute, tunnel: ResearchTunnel,
@@ -170,11 +184,21 @@ enum NodeTestSite: CaseIterable, Sendable {
         throw StudioError("SSH 已接通 · " + result.issues.joined(separator:" · "))
     }
 
-    func apply(to config: WKWebViewConfiguration) {
+    func apply(to config: WKWebViewConfiguration, publicPage: Bool = false) {
         guard let route else { return }
-        let isolated = WKWebsiteDataStore.nonPersistent()
-        isolated.proxyConfigurations = [route.configuration]
-        config.websiteDataStore = isolated
+        // Reuse the ephemeral HTTP image cache across page recreations. Different
+        // stores for public research and atlas, neither shared with leisure browsing.
+        if let existing = publicPage ? publicStore : atlasStore {
+            config.websiteDataStore = existing
+        } else {
+            let isolated = WKWebsiteDataStore.nonPersistent()
+            isolated.proxyConfigurations = [route.configuration]
+            config.websiteDataStore = isolated
+            if publicPage { publicStore = isolated } else { atlasStore = isolated }
+        }
+        let script = WKUserScript(source: BrowserEngine.imagePriorityScript,
+                                  injectionTime:.atDocumentStart, forMainFrameOnly:true, in:.defaultClient)
+        config.userContentController.addUserScript(script)
     }
 }
 
@@ -184,6 +208,11 @@ struct ResearchSessionPool {
     private var active: URLSession?
     private let configuration: URLSessionConfiguration
     init(_ configuration: URLSessionConfiguration) { self.configuration = configuration }
+    mutating func reset() {
+        active?.invalidateAndCancel()
+        active = nil
+        lastRoute = nil
+    }
     mutating func session(for route: ResearchRoute?) -> URLSession {
         if let active, route == lastRoute { return active }
         active?.invalidateAndCancel()
@@ -219,6 +248,13 @@ struct ResearchNodeSettings: View {
                 if !node.startupError.isEmpty { Text(node.startupError).foregroundStyle(.orange) }
             } footer: {
                 Text("法典、公开网页、社区画师串和 D 站检索与样图通过节点访问。模型 API、生图、私有反推和独立「浏览」页使用各自的连接。")
+            }
+            if node.enabled {
+                Section {
+                    NodeTelemetry(compact:false)
+                } footer: {
+                    Text("延迟为复用 SSH 时打开转发通道的耗时。下载统计检索流量，样图缓存计数仅含客户端直接下载的样图。")
+                }
             }
             Section("配对设备") {
                 Button("复制本机 SSH 公钥") {
@@ -289,5 +325,84 @@ struct ResearchNodeSettings: View {
             else if let saved = savedSSH { useServer(saved) }
         }
         .onDisappear { pending?.cancel() }
+    }
+}
+
+// The two views poll their own snapshots, so network activity never repaints the
+// WebKit container or publishes byte counters through the entire studio model.
+struct NodeTelemetry: View {
+    let compact: Bool
+    @ObservedObject private var node = ResearchNode.shared
+    @Environment(\.scenePhase) private var phase
+    @State private var state = ResearchTunnel.Counters()
+    @State private var stamp = ProcessInfo.processInfo.systemUptime
+    @State private var hits = 0
+
+    private var latency: String {
+        guard state.readyLinks > 0, let ms = state.channelMS, stamp - state.sampledAt < 18 else { return "—" }
+        return "\(ms) ms"
+    }
+    private var rate: String {
+        let value = Double(state.rate(at:stamp)) / 1024
+        if value >= 1024 { return String(format:"%.1f MiB/s",value/1024) }
+        return String(format:"%.0f KiB/s",value)
+    }
+    private var accent: Color {
+        state.readyLinks == 0 ? .secondary : (state.width(at:stamp)==1 ? .orange : Theme.cyan)
+    }
+    var body: some View {
+        Group {
+            if compact {
+                HStack(spacing:8) {
+                    Image(systemName:"waveform.path.ecg").foregroundStyle(accent)
+                    Text("SSH \(state.readyLinks)/3")
+                    Text(latency)
+                    Spacer(minLength:2)
+                    Text("↓ \(rate)")
+                    Text("↻ \(state.reconnects)").foregroundStyle(.secondary)
+                }
+                .font(.caption2.monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.78)
+                .padding(.horizontal,18).padding(.vertical,3)
+                .accessibilityElement(children:.combine)
+            } else {
+                VStack(alignment:.leading,spacing:10) {
+                    HStack {
+                        Label("隧道实时状态",systemImage:"waveform.path.ecg").foregroundStyle(accent)
+                        Spacer()
+                        Text("SSH \(state.readyLinks) / 3").font(.caption.monospacedDigit())
+                    }
+                    HStack(spacing:12) {
+                        metric("通道延迟",latency)
+                        metric("下载",rate)
+                        metric("已重连","\(state.reconnects) 次")
+                    }
+                    Text("网页 \(state.activeStreams - state.mediaStreams)  ·  图片 \(state.mediaStreams)  ·  排队 \(state.queueDepth)  ·  样图并发 \(state.width(at:stamp))")
+                        .font(.caption.monospacedDigit())
+                    Text("\(state.lastEvent)  ·  样图缓存命中 \(hits) 次")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical,5)
+            }
+        }
+        .task(id:node.route?.port) {
+            var tick = 0
+            while !Task.isCancelled {
+                if phase == .active {
+                    stamp = ProcessInfo.processInfo.systemUptime
+                    state = node.snapshot
+                    if !compact { hits = await PublicDanTransport.shared.imageHits }
+                    if tick % 8 == 0 && stamp - state.sampledAt > 4 { node.checkLatency() }
+                    tick += 1
+                }
+                do { try await Task.sleep(for:.seconds(1)) } catch { return }
+            }
+        }
+    }
+
+    private func metric(_ label:String, _ value:String) -> some View {
+        VStack(alignment:.leading,spacing:4) {
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.monospacedDigit().weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+        }.frame(maxWidth:.infinity,alignment:.leading)
     }
 }

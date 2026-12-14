@@ -698,6 +698,53 @@ private struct PageExpectation {
 }
 
 extension BrowserEngine {
+    // Only hint at load order. The page owns src/srcset, responsive variants
+    // and original links. Do not proxy image bodies through JavaScript.
+    static let imagePriorityScript = #"""
+    (()=>{
+        if (globalThis.__wujieViewport || !globalThis.IntersectionObserver) return;
+        const watched = new WeakSet();
+        const priority = (img,visible)=>{
+            if(img.complete && img.naturalWidth>0) return;
+            if('fetchPriority' in img) img.fetchPriority=visible?'high':'low';
+            if(visible && img.loading==='lazy') img.loading='eager';
+        };
+        const observer=new IntersectionObserver(entries=>{
+            for(const entry of entries){
+                const img=entry.target;
+                if(entry.isIntersecting) priority(img,true);
+                else priority(img,false);
+            }
+        },{rootMargin:'32px'});
+        const watch=img=>{
+            if(watched.has(img) || img.closest('nav,header,button,.avatar'))return;
+            watched.add(img);
+            if(!img.hasAttribute('loading') && img.closest('article.card,figure,.artwork,main picture')) {
+                img.loading='lazy';
+            }
+            observer.observe(img);
+        };
+        const scan=n=>{
+            if(n.nodeType!==1)return;
+            if(n.tagName==='IMG')watch(n);
+            else n.querySelectorAll('img').forEach(watch);
+        };
+        const changes=new MutationObserver(batch=>{
+            for(const change of batch){
+                for(const n of change.addedNodes)scan(n);
+                for(const n of change.removedNodes){
+                    if(n.nodeType!==1 || n.isConnected)continue;
+                    const forget=img=>{observer.unobserve(img);watched.delete(img);};
+                    if(n.tagName==='IMG')forget(n);else n.querySelectorAll('img').forEach(forget);
+                }
+            }
+        });
+        changes.observe(document,{childList:true,subtree:true});
+        if(document.documentElement)scan(document.documentElement);
+        globalThis.__wujieViewport={observer,changes};
+    })();
+    """#
+
     fileprivate static let artworkTargets = "#lightbox.is-open img,article.card img,figure img,article img,main img,#b_results img,.results img,body > img,figure,picture,.artwork,[role='img'],[data-artwork-pending]"
     // This inspects the result area in the isolated client world. DOM IDs written by
     // snapshotScript and spinners or images outside the result viewport do not affect it.
@@ -776,6 +823,7 @@ extension BrowserEngine {
     if(visual){
         const decoded=globalThis.__wujieDecodedImages??=new WeakMap();
         const retries=globalThis.__wujieMediaRetry??=new WeakMap();
+        let boost=typeof imageBudget==='number' ? imageBudget : 2;
         for(const img of imgs){
             const url=img.currentSrc||img.getAttribute('src')||'';
             const lazy=img.dataset.src||img.dataset.lazySrc||img.dataset.original||'';
@@ -787,8 +835,11 @@ extension BrowserEngine {
             if(typeof viaNode!=='undefined' && viaNode){
                 if(!img.complete || pendingSource || (!url&&lazy)){
                     pendingDownloads++;
-                    if(img.loading==='lazy')img.loading='eager';
-                    if('fetchPriority' in img && img.fetchPriority!=='high')img.fetchPriority='high';
+                    if(boost>0){
+                        boost--;
+                        if(img.loading==='lazy')img.loading='eager';
+                        if('fetchPriority' in img && img.fetchPriority!=='high')img.fetchPriority='high';
+                    }
                 }else if(!placeholder && img.naturalWidth===0 && img.src.startsWith('https://') &&
                          img.src===url && !img.srcset && !img.closest('picture')){
                     // Retry only the original URL of a failed, visible image. Never restart a running download.
@@ -845,7 +896,7 @@ extension BrowserEngine {
         let epoch = generation
         let vocabulary=PaintTerm.all.first { $0.search==term }
         let aliases=vocabulary.map { [$0.label]+$0.aliases } ?? []
-        guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"aliases":aliases,"visual":visual,"viaNode":usesNode]) as? [String:Any] else {
+        guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"aliases":aliases,"visual":visual,"viaNode":usesNode,"imageBudget":ResearchNode.shared.imageBudget]) as? [String:Any] else {
             throw StudioError("网页状态不可读")
         }
         guard generation == epoch else { throw CancellationError() }
@@ -1332,7 +1383,7 @@ struct ResearchVisit {
     private lazy var web:WKWebView = {
         let c=WKWebViewConfiguration()
         c.websiteDataStore = .nonPersistent()
-        ResearchNode.shared.apply(to: c)
+        ResearchNode.shared.apply(to: c, publicPage:true)
         c.defaultWebpagePreferences.allowsContentJavaScript=false
         c.preferences.javaScriptCanOpenWindowsAutomatically=false
         let w=WKWebView(frame:CGRect(x:0,y:0,width:1024,height:760),configuration:c)
@@ -1425,7 +1476,7 @@ struct ResearchVisit {
             try Task.checkCancellation()
             guard active === navigation,web.url==source else { throw StudioError("样图所属网页已变化") }
             guard let state=try await web.callAsyncJavaScript(BrowserEngine.readinessScript,
-                arguments:["expectedTerm":"","aliases":[String](),"visual":true,"viaNode":viaNode],in:nil,contentWorld:.defaultClient) as? [String:Any] else {
+                arguments:["expectedTerm":"","aliases":[String](),"visual":true,"viaNode":viaNode,"imageBudget":ResearchNode.shared.imageBudget],in:nil,contentWorld:.defaultClient) as? [String:Any] else {
                 throw StudioError("无法读取样图加载状态")
             }
             return PageMoment(state,epoch:0)

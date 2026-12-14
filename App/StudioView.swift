@@ -67,6 +67,9 @@ struct StudioView: View {
                         .frame(maxWidth:.infinity,maxHeight:.infinity).background(Theme.paper)
                 }
             }
+            if researchNode.enabled && (agent.running || store.tab == 1) {
+                NodeTelemetry(compact:true)
+            }
             if agent.running { runningBar }
             bottomBar
         }
@@ -90,6 +93,7 @@ struct StudioView: View {
         } message: { Text(store.notice) }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             Diagnostics.shared.mark("系统内存警告")
+            Task { await PublicDanTransport.shared.clearImages() }
             if leisure.hasPage {
                 leisure.endSession()
                 leisure.error="内存不足，已释放浏览页。"
@@ -111,7 +115,7 @@ struct StudioView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Diagnostics.shared.mark("恢复前台"); store.learning.refresh() }
+            if phase == .active { researchNode.resume(); Diagnostics.shared.mark("恢复前台"); store.learning.refresh() }
             if phase == .background {
                 researchNode.suspend()
                 Diagnostics.shared.mark("进入后台")
