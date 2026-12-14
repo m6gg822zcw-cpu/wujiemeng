@@ -1,0 +1,31 @@
+[Unit]
+Description=Wujiemeng research HTTPS relay (loopback only)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B /opt/wujiemeng-web/relay.py
+DynamicUser=yes
+User=wujie-relay
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=yes
+UMask=0077
+LimitNOFILE=512
+MemoryMax=192M
+TasksMax=48
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
