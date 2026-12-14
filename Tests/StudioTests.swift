@@ -2534,6 +2534,8 @@ extension RecipeWorkflowTests {
         for _ in 0..<200 where agent.running && agent.awaitingGeneration==nil { try await Task.sleep(nanoseconds:50_000_000) }
         let token=try XCTUnwrap(agent.awaitingGeneration,store.notice+" "+agent.stage)
         XCTAssertEqual(grades,2)
+        XCTAssertEqual(agent.studyAttempts,0)
+        XCTAssertFalse(agent.awaitingStudy)
         XCTAssertEqual(images,0)
         XCTAssertFalse(store.proofLabel(try XCTUnwrap(store.recipe)).contains("最终配方"))
         store.tab=5

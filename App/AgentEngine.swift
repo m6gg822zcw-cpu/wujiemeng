@@ -1272,12 +1272,12 @@ import Combine
             attempts += 1
             let image = try await generate(recipe: recipe, settings: s)
             if let problem=image.0.qualityHold {
-                return ToolResult(payload:["status":"quality_hold","message":problem,"remainingAttempts":s.maxImages<0 ? ("unlimited" as Any) : s.maxImages-attempts,
+                return ToolResult(payload:["status":"quality_hold","message":problem,"remainingAttempts":s.maxImages<0 ? ("unlimited" as Any) : max(0,s.maxImages-attempts-studyAttempts),
                                            "instruction":"测图已保存，禁止评价、调权或自动重试此样本，结束本次任务。"],done:true)
             }
             visibleTestIDs.insert(image.0.id)
             var payload:[String:Any]=["image_id":image.0.id.uuidString,"seed":image.0.seed,
-                                      "remainingAttempts":s.maxImages<0 ? ("unlimited" as Any) : s.maxImages-attempts,"serverReview":image.0.serverReview ?? ""]
+                                      "remainingAttempts":s.maxImages<0 ? ("unlimited" as Any) : max(0,s.maxImages-attempts-studyAttempts),"serverReview":image.0.serverReview ?? ""]
             if let lesson=image.0.visualLesson { payload["visualReview"]=lesson.data }
             if let status=image.0.visualStatus { payload["visualStatus"]=status }
             return ToolResult(payload:payload,image:s.reviewTextOnly ? nil : image.1)
@@ -1938,10 +1938,22 @@ extension AgentEngine {
             try Task.checkCancellation()
             guard runRevision==store.referenceRevision,s==store.settings,skip==store.learning.skip else { throw CancellationError() }
         }
-        for (i,artist) in list.enumerated() {
+        // Resolve available evidence for the whole batch before submitting a paid fallback.
+        // A failed grader must never trigger image generation for the rest of the batch.
+        var queue=list
+        var cursor=0
+        while cursor<queue.count {
             try ensureCurrent()
-            guard assessed.insert(PromptBuilder.artistKey(artist)).inserted else { continue }
-            stage="画风核验 \(i+1)/\(list.count) · \(artist)"
+            let artist=queue[cursor]
+            let probing=cursor>=list.count
+            cursor+=1
+            if !probing {
+                guard assessed.insert(PromptBuilder.artistKey(artist)).inserted else { continue }
+                stage="画风核验 \(cursor)/\(list.count) · \(artist)"
+            } else {
+                guard SoloRequest.available(s,used:studyAttempts,tests:attempts) else { break }
+                stage="补充独立样图 · "+artist
+            }
             let requestKeys=(0..<s.evo.studyCount).compactMap { try? SoloRequest(artist,index:$0,base:s).key }
             let flags=[s.evo.selection.rawValue,String(hybridExpanded),String(s.dOptions.enabled),String(s.evo.webDiscovery ?? true),String(s.evo.useStudies)]
             let identity=scope(floor:s.dOptions.minArt)+[artist]+flags+requestKeys
@@ -1951,7 +1963,7 @@ extension AgentEngine {
                 store.log("复用核验",artist+" · 参考图和核验条件相同，不再请求评分")
                 continue
             }
-            let danAllowed=s.dOptions.enabled && (!s.evo.visualFirst || hybridExpanded)
+            let danAllowed = !probing && s.dOptions.enabled && (!s.evo.visualFirst || hybridExpanded)
             var key=ModelCache.digest(try JSONEncoder().encode(scope(floor:s.dOptions.minArt)+[artist]))
             if danAllowed,cache, let old=store.state.assessments?.first(where:{ $0.key==key && $0.artist==artist && $0.model==s.naiModel && $0.fresh }) {
                 matches.append(old)
@@ -1978,7 +1990,8 @@ extension AgentEngine {
                     store.log("画风核验","预留组装预算，跳过未缓存候选")
                     continue
                 }
-                var samples=try await savedStudies(artist,settings:s,reference:fingerprint)
+                var samples=[ArtistSample]()
+                if !probing { samples=try await savedStudies(artist,settings:s,reference:fingerprint) }
                 let reusedSamples = !samples.isEmpty
                 var independent=true
                 if danAllowed && samples.isEmpty {
@@ -1995,8 +2008,17 @@ extension AgentEngine {
                     catch { try ensureCurrent(); store.log("画师独立核验",artist+" · D 站样图暂不可用，检查其他来源") }
                 }
                 if independent {
-                    if samples.isEmpty { samples=try await alternativeSamples(artist,reference:fingerprint,settings:s) }
-                    if samples.isEmpty { samples=try await soloSamples(artist,settings:s,reference:fingerprint) }
+                    if probing {
+                        samples=try await soloSamples(artist,settings:s,reference:fingerprint)
+                    } else if samples.isEmpty {
+                        samples=try await alternativeSamples(artist,reference:fingerprint,settings:s)
+                        try ensureCurrent()
+                        if samples.isEmpty,!readKey("nai").isEmpty,SoloRequest.available(s,used:studyAttempts,tests:attempts) {
+                            queue.append(artist)
+                            store.log("缺少独立样图",artist+" · 优先核对本批已有样图")
+                            continue
+                        }
+                    }
                     try ensureCurrent()
                     if samples.isEmpty {
                         store.log("候选待实测",artist+" · 缺少可单独归属的样图，保留候选供组合实测")
