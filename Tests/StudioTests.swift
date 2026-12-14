@@ -4301,7 +4301,7 @@ final class DualStyleIndexTests:XCTestCase {
         XCTAssertEqual(hits.prefix(2).map(\.entry.name),["mika_pikazo","ask_(askzy)"])
         XCTAssertTrue(hits.allSatisfy { $0.lead != nil })
         XCTAssertTrue(db.search(try StyleDatabase.Query.parse(["artist:made_up_unlisted_fixture_432"])).isEmpty)
-        for words in [[],["https://invalid.net"],["sk-key"],["x@y"],["foo, bar"],Array(repeating:"art",count:13)] {
+        for words in [[],["https://invalid.net"],["sk-key"],["artist:sk-key"],["sk_test"],["x@y"],["foo, bar"],Array(repeating:"art",count:13)] {
             XCTAssertThrowsError(try StyleDatabase.Query.parse(words))
         }
         let test=read(example)

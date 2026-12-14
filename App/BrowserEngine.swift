@@ -1429,7 +1429,7 @@ enum PublicDiscovery {
         let q=raw.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
         guard (2...96).contains(q.count),q.split(separator:" ").count<=14,
               q.range(of:#"^[\p{L}\p{M}\p{N} ._+'()「」\-]+$"#,options:.regularExpression) != nil,
-              q.range(of:#"(?i)(?:\b(?:bearer|password|authorization|token|secret|api[ _-]?key)\b|sk[-_]|[a-z0-9_-]{30,}|[0-9]{8,}|密钥|口令|密码|https?[\s.]|www\.|\.[a-z]{2,}\b)"#,options:.regularExpression)==nil else { return nil }
+              q.range(of:#"(?i)(?:\b(?:bearer|password|authorization|token|secret|api[ _-]?key)\b|(?<![a-z0-9])sk[-_]|[a-z0-9_-]{30,}|[0-9]{8,}|密钥|口令|密码|https?[\s.]|www\.|\.[a-z]{2,}\b)"#,options:.regularExpression)==nil else { return nil }
         return q
     }
     static func allowed(_ u:URL)->Bool {

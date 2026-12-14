@@ -931,7 +931,7 @@ import Combine
         guard names.contains(name) else { return try await executeOne(name,args:args,settings:s) }
         if name=="search_web" {
             let raw=(args["subjects"] as? [String] ?? [])+[(args["query"] as? String ?? "")]
-            for term in raw where term.range(of:#"(?i)(?:https?://|sk[-_]|bearer\s|password|api[_ -]?key|密钥|口令|密码|@|[?=])"#,options:.regularExpression) != nil {
+            for term in raw where term.range(of:#"(?i)(?:https?://|(?<![a-z0-9])sk[-_]|bearer\s|password|api[_ -]?key|密钥|口令|密码|@|[?=])"#,options:.regularExpression) != nil {
                 throw StudioError("请只提交公开短关键词")
             }
         }

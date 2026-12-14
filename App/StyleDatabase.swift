@@ -69,7 +69,7 @@ struct StyleDatabase {
             for input in raw {
                 let val=input.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
                 guard !val.isEmpty,val.utf8.count<=96,
-                      val.range(of:#"(?:https?[:/]|www\.|sk[-_]|bearer|token|password|api[ _-]?key|密钥|口令|密码|[\r\n@?=/\\,，])"#,options:.regularExpression)==nil
+                      val.range(of:#"(?:https?[:/]|www\.|(?<![a-z0-9])sk[-_]|bearer|token|password|api[ _-]?key|密钥|口令|密码|[\r\n@?=/\\,，])"#,options:.regularExpression)==nil
                     else { throw StudioError("只允许独立的公开标签，不要提交网址、原文或凭据") }
                 let word=try DanAPI.word(val)
                 guard seen.insert(word).inserted else { continue }
