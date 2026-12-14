@@ -84,6 +84,7 @@ struct Recipe: Codable, Identifiable {
     var analysis: String
     var parameters: GenerationParameters?
     var targetImageModel: String?
+    var styleEvidence: StyleEvidence?
     var originalPage: String? = nil
     var parentID: UUID? = nil
     var createdAt = Date()

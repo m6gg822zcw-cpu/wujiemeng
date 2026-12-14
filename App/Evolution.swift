@@ -27,6 +27,10 @@ struct EvolutionOptions: Codable, Equatable {
     var allowsSearch:Bool { !atlasOnly && (publicSearch ?? webDiscovery ?? true) }
     var planStyle:Bool?
     var stylePlugin:Bool?
+    var styleIndex:Bool?
+    var styleLive:Bool?
+    var useStyleIndex:Bool { (stylePlugin ?? true) && (styleIndex ?? true) }
+    var checkStyleTags:Bool { useStyleIndex && (styleLive ?? true) && !atlasOnly && mode != .eco }
     var solo:Bool?
     var blend:BlendMode?
     var aliases:[String:String]?

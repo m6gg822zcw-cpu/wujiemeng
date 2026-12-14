@@ -731,6 +731,9 @@ struct RecipePane: View {
                         if !recipe.analysis.isEmpty {
                             Text(recipe.analysis).font(.subheadline).foregroundStyle(.secondary)
                         }
+                        if let evidence=recipe.styleEvidence {
+                            StyleReportView(evidence:evidence,recipe:recipe,library:store.state.artists)
+                        }
                         DisclosureGroup("完整正负面提示词") {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text((try? PromptBuilder.build(recipe, library: store.state.artists)) ?? "")

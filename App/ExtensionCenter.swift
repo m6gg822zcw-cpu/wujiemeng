@@ -21,7 +21,7 @@ struct ExtensionCenter: View {
                 Button(store.huaPiExtension == nil ? "安装画皮 · 画风蒸馏器" : "更新画皮 · 使用内置版本") {
                     installBundled("HuaPiDistiller", ext: "zip")
                 }
-                Button("安装画风识别提示词 · 组装阶段") { installBundled("ArtStyleRecognition") }
+                Button("安装或更新画风识别 2.0 · 组装阶段") { installBundled("ArtStyleRecognition") }
                     .accessibilityIdentifier("installStyleSkill")
                 Button("安装 NAI 画师串制作教程") { installBundled("NAIArtistMix") }
                     .accessibilityIdentifier("installArtistMix")

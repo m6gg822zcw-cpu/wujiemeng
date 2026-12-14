@@ -2,7 +2,11 @@
   "apiVersion": 1,
   "kind": "skill",
   "name": "画风识别",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "entry": "SKILL.md",
-  "hooks": ["analysis", "review"]
+  "hooks": [
+    "analysis",
+    "review"
+  ],
+  "identifier": "com.wujie.style-recognition"
 }

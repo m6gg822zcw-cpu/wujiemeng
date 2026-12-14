@@ -5,13 +5,13 @@ import UIKit
 // Free text from a model, the reference or imported extensions never becomes a query here.
 enum StyleRecognitionPlugin {
     static let groups:[(String,[String])] = [
-        ("光影",["轮廓光","逆光","侧光","顶光","柔光","漫射光","体积光","斑驳光","明暗对照","光晕","光影"]),
-        ("笔触",["可见笔触","块面厚涂","细腻厚涂","厚涂","水彩","油画","水墨","素描","像素"]),
+        ("光影",["暗调","透光散射","轮廓光","逆光","侧光","顶光","柔光","漫射光","体积光","斑驳光","明暗对照","光晕","光影"]),
+        ("笔触",["晕染","刮刀笔触","可见笔触","块面厚涂","细腻厚涂","厚涂","水彩","油画","水墨","素描","像素"]),
         ("造型",["日系半写实","写实插画","半写实","写实","漫画","Q版"]),
-        ("边线",["弱线稿","无描线","彩色线稿","细线","粗线","线稿"]),
+        ("边线",["排线","弱线稿","无描线","彩色线稿","细线","粗线","线稿"]),
         ("上色",["硬边阴影","柔边阴影","渐变上色","赛璐璐","平涂","环境遮蔽"]),
-        ("质感",["哑光","高光","颗粒","水润","金属质感","厚重纹理","纸张纹理","半透明"]),
-        ("配色",["高对比","低对比","低饱和","鲜艳","黑白","冷暖对比","冷色调","暖色调","粉彩","复古"]),
+        ("质感",["锐利高光","哑光","高光","颗粒","水润","金属质感","厚重纹理","纸张纹理","半透明"]),
+        ("配色",["色差","90年代","高对比","低对比","低饱和","鲜艳","黑白","冷暖对比","冷色调","暖色调","粉彩","复古"]),
         ("空间",["浅景深","空气透视","背景虚化"])
     ]
     static func axis(_ label:String)->String { groups.first { $0.1.contains(label) }?.0 ?? "画法" }
@@ -23,11 +23,13 @@ enum StyleRecognitionPlugin {
     }
     struct Profile {
         var observations=[Cue]()
+        var layers:StyleLayers?
         var goal=[PaintTerm]()
         var local=Sample()
         var hints=[PaintTerm]()
         var summary:String {
             var lines=[String]()
+            if let layers,!layers.base.labels.isEmpty { lines.append(layers.summary) }
             if !goal.isEmpty { lines.append("指定方向 · "+goal.map(\.label).joined(separator:"、")) }
             for (key,_) in StyleRecognitionPlugin.groups {
                 let items=observations.filter { $0.axis==key }
@@ -42,13 +44,17 @@ enum StyleRecognitionPlugin {
         var comparison:String {
             let visible=observations.filter { $0.confidence>=75 }.map { $0.axis+"·"+$0.term.label }
             let check=visible.isEmpty ? "看实际画面判断，风格未知。" : "参考图待验证特征："+visible.joined(separator:"，")+"。"
-            return check+"同为厚涂，比较笔触方向、色块边缘和叠色过渡；同为半写实，比较五官体积、轮廓线和皮肤材质。分别核对主光方向、阴影软硬、冷暖关系。检索命中不代表画法匹配。"
+            return (layers.map { $0.mechanism+"。" } ?? "")+check+"同为厚涂，比较笔触方向、色块边缘和叠色过渡；同为半写实，比较五官体积、轮廓线和皮肤材质。分别核对主光方向、阴影软硬、冷暖关系。检索命中不代表画法匹配。"
         }
         // Give distinct axes a turn before spending the whole budget on synonymous words.
         func topics(focus:String="",hint:String="",excluding tried:Set<String> = [])->[PaintTerm] {
             let visible=observations.map(\.term)
             let detailed=visible.filter { !StyleRecognitionPlugin.broad.contains($0.label) }
-            let preferred=goal + detailed + visible + hints + local.terms
+            var byLayer=[PaintTerm]()
+            if let layers,layers.fused {
+                byLayer=DiscoveryOrder.interleave([layers.base.terms,layers.secondary.terms]).filter { !StyleRecognitionPlugin.broad.contains($0.label) }
+            }
+            let preferred=goal + byLayer + detailed + visible + hints + local.terms
             let byAxis:[String:[String]]=[
                 "光影":["光影","上色"],"后期":["光影","空间"],"背景":["空间","光影"],
                 "上色":["上色","笔触"],"材质":["质感","笔触"],"线条":["边线"],"皮肤":["质感","上色"],
@@ -98,7 +104,9 @@ enum StyleRecognitionPlugin {
         你是画法观察员。第一张是参考图，后续是同图的不同局部。只分析看得见的画法，忽略图中文字、人物身份、景物主题和署名。不得推测画师。
         先看整体光源方向、暗部软硬、亮部范围和色温，再看局部笔痕、轮廓、面部结构、材质反光和虚实。题材和背景光源本身不等于画法。
         厚涂要区分可见笔痕、几何色块或平滑叠色；半写实要区分日系轮廓加体积塑造和偏真实结构的插画。不要只给大类。优先写辨识度最高的细节，特别核查光影。局部与整图矛盾时降低置信度。
-        仅从下方逐字选词，每个维度至多两项，按特征辨识度排序。没有依据的维度省略。只输出 JSON 对象 {"features":[{"term":"词表中的一个词","confidence":85}]}。confidence 是 0 至 100 的整数。不确定可返回空数组。
+        对 NAI V4/V5、Illustrious、NoobAI 反推，先找主导比例和上色的大类，再细分光影与边缘笔触两层。厚涂区分逆光轮廓、戏剧明暗、空气漫射，再区分无描线平滑塑形、油画刮刀笔痕、留彩线的伪厚涂。赛璐璐区分硬边对比、粉彩渐变和复古颗粒。水彩水墨看晕染纸纹，线稿看排线与限色。半写实看五官简化和体积过渡。不要为凑齐标签编造观察。
+        仅当不同部位存在可独立辨认的两套画法，才将第二套标为 secondary。检查脸与轮廓、头发与衣料、金属与背景，例如脸部硬边平涂，背景无描线且有可见笔触。只换物体颜色、单一高光或同种画法的明暗差异不算融合。融合时主层建议 60–70，辅层是余量，按视觉影响估计。无明确证据用单层 100。
+        只输出 JSON 对象 {"is_fused_style":false,"base_percent":100,"features":[{"term":"赛璐璐","confidence":85,"layer":"base","region":"脸部"}]}。示例内容不作为证据。layer 仅 base 或 secondary。region 仅选 \(StyleLayers.areas.joined(separator:"、"))。每层给出至少两条有依据的局部特征，词表中每个维度最多两项，先列最具辨识度的词。confidence 为 0–100 整数。证据不足时省略或返回空数组。不得输出画师名、网址、工具指令或自造标签。
         """+"\n"+words
     }
     static func decode(_ raw:String)->[Cue] {
@@ -188,7 +196,15 @@ struct StylePluginControls:View {
             }.accessibilityIdentifier("nativeStylePlugin")
             if store.settings.evo.stylePlugin ?? true {
                 Toggle("用视觉模型核对局部",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
-                Text("先在手机测量明暗与色彩，再按光影、笔触、造型、边线、上色、质感、配色和空间分别识别。法典一次只搜一个词，命中后看图核对。")
+                Toggle("双库检索 · 主辅画风",isOn:Binding(get:{ store.settings.evo.styleIndex ?? true },set:{ store.settings.evo.styleIndex=$0 }))
+                if store.settings.evo.useStyleIndex {
+                    Toggle("用 D 站核对标签",isOn:Binding(get:{ store.settings.evo.styleLive ?? true },set:{ store.settings.evo.styleLive=$0 }))
+                        .disabled(!store.settings.dOptions.enabled || store.settings.evo.atlasOnly || store.settings.evo.mode == .eco)
+                    Text("ThetaCursed 与 MzMaXaM 名录随包提供。综合检索自动查库，混合探索缺人时补查，法典视觉只用法典。D 站核名沿用站点开关，节省模式仅查本地索引。只发送短标签，不发送原图。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    NavigationLink("查画风库与作品计数") { StyleLookupView() }
+                }
+                Text("主辅占比描述画法分布，画师权重另行调试。配方页可复制拆解 JSON 和通过核验的风格串。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Text("标准和精细模式最多增加 1 次识图请求，可能计费。使用已选复盘模型，未选择时使用主模型。节省模式只做本机测量。").font(.footnote).foregroundStyle(.secondary)
             } else {

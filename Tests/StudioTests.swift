@@ -4272,3 +4272,110 @@ extension AtlasTests {
         print("STYLE_SCOPE_OK waited for supplementary search and confirmed empty")
     }
 }
+
+final class DualStyleIndexTests:XCTestCase {
+    private let example = #"{"is_fused_style":true,"base_percent":63,"features":[{"term":"赛璐璐","confidence":94,"layer":"base","region":"脸部"},{"term":"硬边阴影","confidence":93,"layer":"base","region":"脸部"},{"term":"细线","confidence":88,"layer":"base","region":"轮廓"},{"term":"厚涂","confidence":91,"layer":"secondary","region":"背景"},{"term":"逆光","confidence":89,"layer":"secondary","region":"背景"},{"term":"无描线","confidence":86,"layer":"secondary","region":"背景"}]}"#
+    private func read(_ input:String)->StyleLayers {
+        StyleLayers.decode(input,cues:StyleRecognitionPlugin.decode(input))
+    }
+    func testIndexUsesRealCountsAndDistinctFeatureSources() throws {
+        let db=StyleDatabase.shared
+        XCTAssertEqual(db.artists.count,33736)
+        XCTAssertEqual(db.profiles.count,60)
+        XCTAssertEqual(db.artists["wlop"]?.counts["ThetaCursed"],364)
+        XCTAssertEqual(db.artists["ask_(askzy)"]?.counts["MzMaXaM"],466)
+        XCTAssertNil(db.artists["nixeu"]?.counts["MzMaXaM"])
+        let allowed=Set(PaintTerm.all.map(\.label))
+        for (name,features) in db.profiles {
+            XCTAssertNotNil(db.artists[name],name)
+            XCTAssertTrue(Set(features).isSubset(of:allowed),name)
+        }
+        let q=try StyleDatabase.Query.parse(["逆光","lineless","mika pikazo","artist:ask_(askzy)"])
+        let hits=db.search(q)
+        XCTAssertEqual(hits.count,5)
+        XCTAssertEqual(hits.prefix(2).map(\.entry.name),["mika_pikazo","ask_(askzy)"])
+        XCTAssertTrue(hits.allSatisfy { $0.lead != nil })
+        XCTAssertTrue(db.search(try StyleDatabase.Query.parse(["artist:made_up_unlisted_fixture_432"])).isEmpty)
+        for words in [[],["https://invalid.net"],["sk-key"],["x@y"],["foo, bar"],Array(repeating:"art",count:13)] {
+            XCTAssertThrowsError(try StyleDatabase.Query.parse(words))
+        }
+        let test=read(example)
+        var main=StyleDatabase.Query()
+        main.terms=test.base.terms
+        let both=db.search(main,secondary:test.secondary.terms)
+        XCTAssertTrue(both.contains { $0.part=="辅风格" })
+        XCTAssertTrue(both.contains { $0.part=="主风格" })
+        XCTAssertEqual(Set(both.map(\.entry.name)).count,both.count)
+    }
+    func testFusionRequiresRegionalEvidenceAndRealBoolean() {
+        let layers=read(example)
+        XCTAssertTrue(layers.fused)
+        XCTAssertEqual(layers.percent,63)
+        XCTAssertEqual(layers.macro,"赛璐璐")
+        XCTAssertTrue(layers.granular.contains("硬边阴影"))
+        XCTAssertEqual(layers.secondary.areas,["背景"])
+        XCTAssertFalse(read(example.replacingOccurrences(of:"true",with:"1")).fused)
+        XCTAssertFalse(read(example.replacingOccurrences(of:"背景",with:"整体")).fused)
+        XCTAssertFalse(read(example.replacingOccurrences(of:"91",with:"41").replacingOccurrences(of:"86",with:"46")).fused)
+        XCTAssertEqual(read(example.replacingOccurrences(of:"63",with:"96")).percent,65)
+        let single=read(#"{"features":[{"term":"厚涂","confidence":90},{"term":"彩色线稿","confidence":95},{"term":"柔光","confidence":92}]}"#)
+        XCTAssertEqual(single.percent,100)
+        XCTAssertEqual(single.macro,"伪厚涂")
+        XCTAssertFalse(single.fused)
+        XCTAssertTrue(read("not json").base.labels.isEmpty)
+    }
+    func testQualityAndVerifiedAnchorsCannotLeakToNextRecipe() throws {
+        let text="1.2::best quality, backlighting, masterpiece::, [expert shading], (high quality:1.2), {BEST_QUALITY}, cel shading"
+        XCTAssertEqual(StyleFilter.style(text),"1.2::backlighting::, cel shading")
+        let a=ArtistRecord(tag:"artist:wlop",source:"fixture",evidence:"",note:"")
+        let b=ArtistRecord(tag:"artist:nixeu",source:"fixture",evidence:"",note:"")
+        let item=ArtistWeight(id:a.id,weight:1.15,role:"核心")
+        var recipe=Recipe(name:"example",artists:[item,.init(id:b.id,weight:0.9)],scene:"cloud",style:text,negative:"bad quality",analysis:"")
+        let data=StyleEvidence(layers:read(example),verified:[a.id.uuidString:"wlop"],techniqueTags:["cel_shading","backlighting"])
+        let result=data.report(recipe,library:[a,b])
+        XCTAssertEqual(result.verified_artist_anchors.map(\.tag),["wlop"])
+        XCTAssertFalse(result.final_nai_prompt_snippet.contains("nixeu"))
+        XCTAssertFalse(result.final_nai_prompt_snippet.contains("quality"))
+        XCTAssertTrue(result.final_nai_prompt_snippet.contains("1.15::artist:wlop::"))
+        XCTAssertEqual(result.fusion_breakdown.secondary_style.weight_ratio,"0.37")
+        let obj=try XCTUnwrap(try JSONSerialization.jsonObject(with:Data(result.json.utf8)) as? [String:Any])
+        XCTAssertEqual(Set(obj.keys),["macro_category","granular_substyle","is_fused_style","fusion_breakdown","verified_artist_anchors","final_nai_prompt_snippet"])
+        recipe.artists[0].weight=1.35
+        XCTAssertTrue(data.report(recipe,library:[a,b]).final_nai_prompt_snippet.contains("1.35::"))
+        recipe.artists.removeFirst()
+        XCTAssertTrue(data.report(recipe,library:[a,b]).verified_artist_anchors.isEmpty)
+        XCTAssertEqual(recipe.negative,"bad quality")
+    }
+    func testPreciseDanTagRequiresActiveExactTypedMatch() async throws {
+        let raw=Data(#"[{"name":"wlop_extra","category":1,"post_count":123,"is_deprecated":false},{"name":"wlop","category":0,"post_count":10,"is_deprecated":false},{"name":"wlop","category":1,"post_count":11,"is_deprecated":true},{"name":"nixeu","category":1,"post_count":0,"is_deprecated":false},{"name":"artist_ok","category":1,"post_count":42,"is_deprecated":false}]"#.utf8)
+        let dan=DanAPI(transport:DanFixtureTransport(payload:raw,pixels:Data()))
+        let a=try await dan.styleTag("wlop",artist:true)
+        let b=try await dan.styleTag("nixeu",artist:true)
+        let c=try await dan.styleTag("artist ok",artist:true)
+        XCTAssertNil(a)
+        XCTAssertNil(b)
+        XCTAssertEqual(c?.post_count,42)
+    }
+    @MainActor func testNativeStyleToolHonorsModeAndOnlyStagesLocalEvidence() async throws {
+        let s=StudioStore()
+        var cfg=Settings()
+        cfg.danbooru=DanPreferences(enabled:false)
+        let engine=AgentEngine(store:s,browser:BrowserEngine(),dan:DanAPI(transport:DisabledDanTransport()))
+        let tool="search_style_database"
+        XCTAssertTrue(AgentEngine.tools.contains { ($0["function"] as? [String:Any])?["name"] as? String==tool })
+        let args=["query_keywords":["backlighting","impasto","wlop"]]
+        let response=try await engine.execute(tool,args:args,settings:cfg)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(response.payload))
+        let candidates=try XCTUnwrap(response.payload["candidates"] as? [[String:Any]])
+        XCTAssertEqual(candidates.first?["tag"] as? String,"artist:wlop")
+        XCTAssertEqual(candidates.first?["works"] as? Int,364)
+        let staged=try XCTUnwrap(response.payload["artists"] as? [[String:Any]])
+        XCTAssertFalse(staged.isEmpty)
+        XCTAssertTrue(s.state.artists.isEmpty)
+        cfg.evo.picking = .atlas
+        do { _=try await engine.execute(tool,args:args,settings:cfg);XCTFail("atlas-only escaped") } catch {}
+        cfg.evo.picking = .combined
+        cfg.evo.styleIndex=false
+        do { _=try await engine.execute(tool,args:args,settings:cfg);XCTFail("disabled index escaped") } catch {}
+    }
+}

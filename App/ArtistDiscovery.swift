@@ -34,7 +34,7 @@ struct PaintTerm {
         .init("细腻厚涂","smooth_shading",["细腻叠色","柔滑厚涂"]),
         .init("日系半写实","semi_realistic",["二次元半写实"]),
         .init("写实插画","realistic_illustration",["写实系插画"]),
-        .init("弱线稿","faint_lineart",["弱描线"]),.init("无描线","lineless",["无线稿","没骨"]),
+        .init("弱线稿","faint_lineart",["弱描线"]),.init("无描线","lineless",["无线稿","没骨","无描边"]),
         .init("彩色线稿","colored_lineart",["彩色描线"]),
         .init("硬边阴影","hard_shadows",["硬边","硬阴影","硬光"]),
         .init("柔边阴影","soft_shadows",["软边","柔边","柔和阴影"]),
@@ -47,6 +47,10 @@ struct PaintTerm {
         .init("低对比","low_contrast"),.init("冷暖对比","color_contrast",["冷暖反差"]),
         .init("冷色调","cool_colors",["冷调"]),.init("暖色调","warm_colors",["暖调"]),
         .init("浅景深","depth_of_field"),.init("空气透视","atmospheric_perspective",["大气透视"]),
+        .init("排线","crosshatching",["交叉排线"]),.init("晕染","bleeding",["水彩渗色"]),
+        .init("刮刀笔触","palette_knife"),.init("透光散射","subsurface_scattering",["次表面散射"]),
+        .init("色差","chromatic_aberration"),.init("90年代","1990s_(style)"),
+        .init("暗调","low_key",["低调光"]),.init("锐利高光","sharp_highlights"),
         .init("背景虚化","blurry_background",["虚化背景"])
     ]
     var atlasKeywords:[String] {
