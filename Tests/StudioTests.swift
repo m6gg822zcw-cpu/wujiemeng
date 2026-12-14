@@ -3873,7 +3873,7 @@ extension RecipeWorkflowTests {
             }
         }
         let png=try XCTUnwrap(altered(260).pngData())
-        var renders=0,grades=0
+        var renders=0,grades=0,assemblies=0
         MockProtocol.handler={ request in
             if request.url?.host=="render.example.org" { renders+=1;return (200,png) }
             var data=request.httpBody
@@ -3886,7 +3886,17 @@ extension RecipeWorkflowTests {
             let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(data)) as? [String:Any])
             let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
             var text="测试结束"
-            if (messages.first?["content"] as? String)?.contains("post_id")==true {
+            // The tool-calling agent also mentions post_id in its instructions.
+            // Only the independent grader receives a pair of images without tools.
+            if body["tools"] != nil {
+                assemblies+=1
+            } else {
+                XCTAssertTrue((messages.first?["content"] as? String)?.contains("post_id")==true)
+                let parts=try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
+                let images=parts.compactMap { ($0["image_url"] as? [String:Any])?["url"] as? String }
+                XCTAssertEqual(images.count,2)
+                XCTAssertTrue(images.allSatisfy { $0.hasPrefix("data:image/") })
+                XCTAssertNotEqual(images.first,images.last)
                 grades+=1
                 text=#"[{"post_id":1,"quality":90,"severe_defect":false,"scores":[92,90,91,90,90,90,90,90,89,90,90,91]}]"#
             }
@@ -3919,8 +3929,9 @@ extension RecipeWorkflowTests {
         }
         XCTAssertEqual(renders,1)
         XCTAssertEqual(grades,2)
+        XCTAssertEqual(assemblies,3)
         XCTAssertEqual(store.state.assessments?.count,2)
-        print("SOLO_CACHE_OK renders=\(renders) grades=\(grades)")
+        print("SOLO_CACHE_RESULT renders=\(renders) grades=\(grades)")
         store.replaceReference(nil)
         await store.flush()
     }
