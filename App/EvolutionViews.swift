@@ -11,18 +11,18 @@ struct EvolutionView:View {
                 ArtistModePicker(store:store)
                 Text(store.settings.evo.selection.note).font(.footnote).foregroundStyle(.secondary)
             }
+            StylePluginControls(store:store)
             FusionControls(store:store)
             DiscoveryControls(store:store)
             StudyControls(store:store)
             Section("多源画师检索") {
                 if !store.settings.evo.atlasOnly {
                 Toggle("自动查法典和社区画师串",isOn:Binding(get:{ store.settings.evo.webDiscovery ?? true },set:{ store.settings.evo.webDiscovery=$0 }))
-                Toggle("缺少画风词时先看图提词",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
                 }
                 Toggle("允许单画师定稿",isOn:Binding(get:{ store.settings.evo.solo ?? false },set:{ store.settings.evo.solo=$0 }))
                 if !store.settings.evo.visualFirst {
                 Text("独立反推会查本机资料。法典检索按画风词查找同代社区配方，可与全网检索分别开关。启用 D 站后还会按风格查近期作品。同图授权单独管理。").font(.footnote).foregroundStyle(.secondary)
-                Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。按融合模式选择互补画师，未匹配时补搜其他来源并换画师。反推须实测达标才能定稿，未指定复盘模型时由主模型对比原图与测图。").font(.footnote).foregroundStyle(.secondary)
+                Text("按融合模式选择互补画师，未匹配时补搜其他来源并换画师。反推须实测达标才能定稿，未指定复盘模型时由主模型对比原图与测图。").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             Section("画师交叉核验") {
@@ -33,7 +33,7 @@ struct EvolutionView:View {
                     ForEach(Exploration.allCases,id:\.self) { level in Text(level.title).tag(level) }
                 }.pickerStyle(.segmented)
                 Text("每批最多 \(store.settings.evo.verifyCount) 位画师，每位最多 \(mode.samples) 张去重样图").font(.headline)
-                Text("每位画师、每种画风分开查。每个词最多查看 \(mode.pageDepth) 页搜索结果、\(mode.atlasViews) 屏法典。D 站跨页选图，页数不足时分散取样。操作记录可查实际读取页数和样图数量。")
+                Text(store.settings.evo.visualFirst ? "按画风词逐项查询，每批共看最多 \(mode.atlasViews) 屏。无结果时改用英文词，仍无匹配再浏览分册。作品跨词去重。":"每位画师、每种画风分开查。每个词最多查看 \(mode.pageDepth) 页搜索结果、\(mode.atlasViews) 屏法典。D 站跨页选图，页数不足时分散取样。操作记录可查实际读取页数和样图数量。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Text("按首张参考图核验。可用本机同底模的单画师测图、法典中的单画师示例，以及已启用的 D 站作品。各张样图携带来源，复盘模型对照原图评分。未选复盘接口时使用主模型。评分格式有误时会复核一次，补搜和测图会增加请求，可能计费。")
                     .font(.footnote).foregroundStyle(.secondary)

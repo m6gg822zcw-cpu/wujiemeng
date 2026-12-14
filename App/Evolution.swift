@@ -26,6 +26,7 @@ struct EvolutionOptions: Codable, Equatable {
     var showStudies:Bool?
     var allowsSearch:Bool { !atlasOnly && (publicSearch ?? webDiscovery ?? true) }
     var planStyle:Bool?
+    var stylePlugin:Bool?
     var solo:Bool?
     var blend:BlendMode?
     var aliases:[String:String]?
@@ -309,8 +310,8 @@ enum ArtistSelection:String,Codable,CaseIterable {
     var note:String {
         switch self {
         case .combined:return "通过画风词从已启用的来源收集候选。开启交叉核验后可自动补样。"
-        case .atlas:return "按参考图逐屏看法典作品，点开详情核对正面标签。只在法典挑选画师，不从全网、D 站或服务器名单选人。"
-        case .hybrid:return "先看法典作品。合适的候选不足时，再从已启用的来源补充。"
+        case .atlas:return "先按画风词逐项搜索，再看作品，点开详情核对正面标签。只在法典挑选画师，不从全网、D 站或服务器名单选人。"
+        case .hybrid:return "先按光影、笔触等关键词分开查法典并看图。合适的候选不足时，再从已启用的来源补充。"
         }
     }
 }

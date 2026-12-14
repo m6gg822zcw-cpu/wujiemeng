@@ -22,8 +22,37 @@ struct PaintTerm {
         .init("粉彩","pastel_colors",["马卡龙"]),.init("黑白","monochrome"),
         .init("素描","sketch",["草稿"]),.init("像素","pixel_art"),
         .init("漫画","comic",["manga"]),.init("复古","retro_artstyle"),
-        .init("Q版","chibi"),.init("光晕","bloom")
+        .init("Q版","chibi"),.init("光晕","bloom"),
+        .init("轮廓光","rim_lighting",["rim light","边缘光","勾边光"]),
+        .init("侧光","side_lighting",["sidelighting"]),.init("顶光","top_lighting",["光从上方"]),
+        .init("漫射光","diffuse_lighting",["散射光","漫反射光"]),
+        .init("体积光","volumetric_lighting",["god rays","丁达尔"]),
+        .init("斑驳光","dappled_sunlight",["树影光斑","斑驳光影"]),
+        .init("明暗对照","chiaroscuro",["明暗法","强明暗"]),
+        .init("可见笔触","brush_strokes",["笔触明显","笔触感","visible brushstrokes"]),
+        .init("块面厚涂","impasto",["块面感","色块厚涂"]),
+        .init("细腻厚涂","smooth_shading",["细腻叠色","柔滑厚涂"]),
+        .init("日系半写实","semi_realistic",["二次元半写实"]),
+        .init("写实插画","realistic_illustration",["写实系插画"]),
+        .init("弱线稿","faint_lineart",["弱描线"]),.init("无描线","lineless",["无线稿","没骨"]),
+        .init("彩色线稿","colored_lineart",["彩色描线"]),
+        .init("硬边阴影","hard_shadows",["硬边","硬阴影","硬光"]),
+        .init("柔边阴影","soft_shadows",["软边","柔边","柔和阴影"]),
+        .init("渐变上色","gradient_shading",["渐变色","渐层上色"]),
+        .init("环境遮蔽","ambient_occlusion",["环境光遮蔽"]),
+        .init("哑光","matte",["磨砂"]),.init("高光","specular_highlights",["镜面反射"]),
+        .init("颗粒","film_grain",["颗粒感"]),.init("水润","glossy",["湿润感"]),
+        .init("金属质感","metallic",["金属感"]),.init("厚重纹理","textured",["粗糙质感"]),
+        .init("纸张纹理","paper_texture",["纸纹"]),.init("半透明","translucent"),
+        .init("低对比","low_contrast"),.init("冷暖对比","color_contrast",["冷暖反差"]),
+        .init("冷色调","cool_colors",["冷调"]),.init("暖色调","warm_colors",["暖调"]),
+        .init("浅景深","depth_of_field"),.init("空气透视","atmospheric_perspective",["大气透视"]),
+        .init("背景虚化","blurry_background",["虚化背景"])
     ]
+    var atlasKeywords:[String] {
+        var seen=Set<String>()
+        return [label,search].filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
     func matches(_ raw:String)->Bool {
         let clean=raw.lowercased().replacingOccurrences(of:"_",with:" ")
         return ([label,search]+aliases).contains { v in

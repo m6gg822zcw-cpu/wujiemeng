@@ -4079,3 +4079,152 @@ extension AtlasTests {
     }
 }
 #endif
+
+extension DiscoveryTests {
+    func testStylePluginValidatesFineVocabularyAndConfidence() throws {
+        let raw=#"{"features":[{"term":"厚涂","confidence":83},{"term":"轮廓光","confidence":94},{"term":"可见笔触","confidence":87},{"term":"轮廓光","confidence":99},{"term":"水彩","confidence":90},{"term":"粗线","confidence":61},{"term":"颗粒","confidence":49},{"term":"金属质感","confidence":true},{"term":"https://example.com","confidence":97},{"term":"artist:bogus","confidence":100},{"term":"厚涂,逆光","confidence":100}]}"#
+        let cues=StyleRecognitionPlugin.decode(raw)
+        XCTAssertEqual(cues.map(\.term.label),["厚涂","轮廓光","可见笔触","粗线"])
+        XCTAssertTrue(StyleRecognitionPlugin.decode("no response").isEmpty)
+        XCTAssertEqual(Set(StyleRecognitionPlugin.groups.flatMap { $0.1 }),Set(PaintTerm.all.map(\.label)))
+        XCTAssertEqual(Set(PaintTerm.all.map(\.word)).count,PaintTerm.all.count)
+        let terms=StyleRecognitionPlugin.requested("细腻厚涂、轮廓光、日系半写实，不要平涂")
+        XCTAssertEqual(terms.map(\.label),["细腻厚涂","轮廓光","日系半写实"])
+        XCTAssertEqual(terms[1].atlasKeywords,["轮廓光","rim lighting"])
+        XCTAssertFalse(cues.flatMap { $0.term.atlasKeywords }.contains { $0.contains(",") || $0.contains(":") })
+    }
+    func testStylePlanSeparatesLightingBrushAndRenderingAndTargetsWeakAxis() throws {
+        var profile=StyleRecognitionPlugin.Profile()
+        profile.observations=StyleRecognitionPlugin.decode(#"{"features":[{"term":"厚涂","confidence":95},{"term":"半写实","confidence":92},{"term":"块面厚涂","confidence":89},{"term":"逆光","confidence":90},{"term":"硬边阴影","confidence":82},{"term":"轮廓光","confidence":88}]}"#)
+        let words=profile.visualTopics(mode:.standard)
+        XCTAssertEqual(words.map(\.label),["块面厚涂","逆光","硬边阴影"])
+        let second=profile.visualTopics(mode:.standard,focus:"光影",hint:"轮廓光偏弱",excluding:Set(words.map(\.word)))
+        XCTAssertEqual(second.first?.label,"轮廓光")
+        XCTAssertTrue(Set(words.map(\.word)).isDisjoint(with:second.map(\.word)))
+        profile.goal=StyleRecognitionPlugin.requested("光影，水彩")
+        XCTAssertEqual(profile.visualTopics(mode:.eco).map(\.label),["光影","水彩"])
+        var smooth=StyleRecognitionPlugin.Profile()
+        smooth.observations=StyleRecognitionPlugin.decode(#"{"features":[{"term":"厚涂","confidence":90},{"term":"细腻厚涂","confidence":90},{"term":"柔光","confidence":90},{"term":"日系半写实","confidence":90}]}"#)
+        XCTAssertEqual(smooth.visualTopics(mode:.standard).map(\.label),["细腻厚涂","柔光","日系半写实"])
+        XCTAssertTrue(StyleRecognitionPlugin.Profile().visualTopics(mode:.standard).contains { $0.label=="光影" })
+        print("STYLE_PLAN_OK",words.map(\.label),second.map(\.label))
+    }
+    func testStylePluginLocalPatchesAreDistinctAndBudgetAware() throws {
+        let image=qualityFixture()
+        let sample=StyleRecognitionPlugin.measure(image,patches:2)
+        XCTAssertEqual(sample.crops.count,2)
+        XCTAssertNotEqual(sample.crops.first?.pngData(),sample.crops.last?.pngData())
+        XCTAssertTrue(sample.terms.contains { $0.label=="高对比" })
+        XCTAssertFalse(sample.description.isEmpty)
+        let local=StyleRecognitionPlugin.measure(image,patches:0)
+        XCTAssertTrue(local.crops.isEmpty)
+        XCTAssertEqual(local.description,sample.description)
+        XCTAssertFalse(local.terms.contains { ["半写实","厚涂","逆光"].contains($0.label) })
+        print("STYLE_LOCAL_OK",sample.description)
+    }
+}
+
+extension AtlasTests {
+    @MainActor func testVisualSearchTypesOneKeywordAtATimeAndOpensDecodedWork() async throws {
+        let png=try XCTUnwrap(qualityFixture().pngData()).base64EncodedString()
+        let browser=try await fixture("""
+        <select id="codexSelect"><option>v4.5</option><option selected>v5</option></select><span id="codexBtnText">v5</span>
+        <input id="search" type="search"><output role="status"></output>
+        <article class="card" data-id="1"><div class="card-title">old</div><img width="280" height="200">
+        <div class="card-path">v5 › examples</div>
+        <button class="card-detail-btn" onclick="openWork()">详情</button><div class="card-tags">artist:old</div></article>
+        <div id="lightbox" hidden style="position:fixed;inset:0;background:white">
+          <button id="lightboxClose" onclick="this.parentNode.hidden=true;this.parentNode.classList.remove('is-open')">关闭</button>
+          <div id="lightboxTitle">目标作品</div><img width=320 height=240 src="data:image/png;base64,\(png)">
+          <div id="lightboxTags">artist:verified</div><div id="lightboxNegative">artist:excluded</div>
+        </div>
+        <script>
+        window.queries=[];
+        function openWork(){const box=document.querySelector('#lightbox');box.hidden=false;box.classList.add('is-open')}
+        document.querySelector('#search').oninput=e=>{
+          const word=e.target.value;window.queries.push(word);
+          const item=document.querySelector('article'),pic=item.querySelector('img');
+          setTimeout(()=>{
+            const miss=word==='轮廓光';
+            item.hidden=miss;
+            document.querySelector('output').textContent=miss?'没有匹配结果':'';
+            if(miss)return;
+            item.querySelector('.card-title').textContent=word+' illustration';
+            item.querySelector('.card-tags').textContent='artist:preview';
+            item.dataset.id=word;
+            pic.removeAttribute('src');
+            setTimeout(()=>{pic.src=document.querySelector('#lightbox img').src},850)
+          },420);
+        }
+        </script>
+        """)
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true;browser.releasePage() }
+        try await browser.prepareVisualBook(model:Settings.full5,clearSearch:false)
+        let light=try XCTUnwrap(PaintTerm.all.first { $0.label=="轮廓光" })
+        var seen=Set<String>()
+        for q in light.atlasKeywords+["厚涂"] {
+            let hit=try await browser.enterAtlasKeyword(q)
+            if q=="轮廓光" { XCTAssertFalse(hit);continue }
+            XCTAssertTrue(hit)
+            let batch=try await browser.nextVisualScreen(index:0,views:3,keyword:q)
+            let item=try XCTUnwrap(batch?.first)
+            XCTAssertTrue(seen.insert(item.key).inserted)
+            XCTAssertEqual(item.title,q+" illustration")
+            let detail=try await browser.inspectWork(item)
+            XCTAssertEqual(detail.tags,["artist:verified"])
+        }
+        let trail=try await browser.webView.evaluateJavaScript("window.queries") as? [String]
+        XCTAssertEqual(trail,["轮廓光","rim lighting","厚涂"])
+        XCTAssertEqual(seen.count,2)
+        do {
+            _=try await browser.nextVisualScreen(index:0,views:3,keyword:"rim lighting")
+            XCTFail("Accepted stale search")
+        } catch let err as StudioError { XCTAssertTrue(err.message.contains("检索词")) }
+        print("STYLE_WEBKIT_OK",trail ?? [],seen.count)
+    }
+
+    @MainActor func testVisualSearchRejectsUnchangedCardsWhenOnlyInputChanged() async throws {
+        let browser=try await fixture("""
+        <input id="search"><article class="card"><h3 class="card-title">old</h3><div class="card-tags">artist:wrong</div></article>
+        """)
+        defer { browser.releasePage() }
+        _=try await browser.snapshot()
+        browser.readinessTimeout = .seconds(1)
+        do { _=try await browser.enterAtlasKeyword("光影");XCTFail("Stale list accepted") }
+        catch is PageReadTimeout {}
+        XCTAssertThrowsError(try browser.evidence(for:"artist:wrong"))
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor func testLiveVisualLightingSearchOpensARealQuickTagResult() async throws {
+        let browser=BrowserEngine()
+        let window=try visibleWindow(browser.webView)
+        defer { window.isHidden=true;browser.releasePage() }
+        do {
+            try await browser.navigate(Settings.atlas)
+            try await browser.prepareVisualBook(model:Settings.full5,clearSearch:false)
+        } catch { throw XCTSkip("QuickTag book unavailable: "+error.localizedDescription) }
+        let term=try XCTUnwrap(PaintTerm.all.first { $0.label=="光影" })
+        var status=[String]()
+        for q in term.atlasKeywords+["逆光","backlighting"] {
+            do {
+                guard try await browser.enterAtlasKeyword(q) else { status.append(q+" empty");continue }
+                let entered=try await browser.webView.evaluateJavaScript("document.querySelector('#search').value") as? String
+                XCTAssertEqual(entered,q)
+                let rows=try await browser.nextVisualScreen(index:0,views:3,keyword:q) ?? []
+                status.append(q+" pixels="+String(rows.count))
+                for card in rows.prefix(2) {
+                    do {
+                        let work=try await browser.inspectWork(card)
+                        XCTAssertFalse(work.tags.isEmpty)
+                        print("STYLE_LIVE_OK",status,"detail tags",work.tags.count)
+                        return
+                    } catch { status.append(error.localizedDescription) }
+                }
+            } catch { status.append(q+" "+error.localizedDescription) }
+        }
+        throw XCTSkip("QuickTag lighting examples unavailable: "+status.joined(separator:" / "))
+    }
+    #endif
+}

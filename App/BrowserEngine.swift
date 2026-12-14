@@ -1013,8 +1013,8 @@ extension BrowserEngine {
     private func moment(term: String = "", visual: Bool = false) async throws -> PageMoment {
         try Task.checkCancellation()
         let epoch = generation
-        let vocabulary=PaintTerm.all.first { $0.search==term }
-        let aliases=vocabulary.map { [$0.label]+$0.aliases } ?? []
+        let vocabulary=PaintTerm.all.first { $0.search==term || $0.label==term }
+        let aliases=vocabulary.map { [$0.label,$0.search]+$0.aliases } ?? []
         guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"aliases":aliases,"visual":visual,"viaNode":usesNode,"imageBudget":ResearchNode.shared.imageBudget]) as? [String:Any] else {
             throw StudioError("网页状态不可读")
         }
@@ -1187,7 +1187,43 @@ extension BrowserEngine {
         return moved as? String ?? "end"
     }
 
-    func scanAtlas(_ source:ArtistSource,topics:[PaintTerm],model:String,views:Int,images:Bool,sampleArtist:String?=nil,sampleLimit:Int=3) async throws -> AtlasScan {
+    // Both visual selection and regular discovery submit the site's own input.
+    // An unchanged, unconfirmed list is never used for a newly entered word.
+    @discardableResult
+    func enterAtlasKeyword(_ keyword:String) async throws -> Bool {
+        try Task.checkCancellation()
+        guard webView.url?.host=="novelai.quicktagcloud.com", hasCurrentDocument else { throw StudioError("法典页面不可用") }
+        let before=try await moment(term:keyword)
+        guard !before.detail else { throw StudioError("请先返回法典作品列表") }
+        if keyword.isEmpty && before.query.isEmpty && before.ready && !before.busy && before.empty.isEmpty {
+            return true
+        }
+        discardPageEvidence()
+        let action=keyword.isEmpty ? "返回分册":"搜索 "+String(keyword.prefix(24))
+        await pointer.point(in:webView,at:"#search,#mobileSearchBtn",action:action,dwell:true)
+        try Task.checkCancellation()
+        guard generation==before.epoch else { throw CancellationError() }
+        let ok=try await javascript("""
+        if(location.hostname!=='novelai.quicktagcloud.com')return false;
+        const e=document.querySelector('#search');
+        if(!(e instanceof HTMLInputElement)||!['text','search'].includes(e.type))return false;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,term);
+        for(const event of ['input','change'])e.dispatchEvent(new Event(event,{bubbles:true}));
+        return true;
+        """,arguments:["term":keyword])
+        guard ok as? Bool==true else { throw StudioError("法典搜索框暂不可读") }
+        try begin(.search(keyword),before:before)
+        let stage=keyword.isEmpty ? "恢复法典分册":"等待“"+keyword+"”检索结果"
+        let maxWait=min(readinessTimeout,usesNode ? .seconds(12) : .seconds(8))
+        let result=try await waitForPage(pendingContent,stage:stage,deadline:.now+maxWait)
+        pendingContent=PageExpectation()
+        guard result.quick,!result.detail,result.query==keyword,webView.url?.host=="novelai.quicktagcloud.com" else {
+            throw StudioError("法典检索范围已改变")
+        }
+        return result.empty.isEmpty
+    }
+
+    func scanAtlas(_ source:ArtistSource,topics:[PaintTerm],model:String,views:Int,images:Bool,sampleArtist:String?=nil,sampleLimit:Int=3,styleAliases:Bool=false) async throws -> AtlasScan {
         var scan=AtlasScan()
         guard source.id=="quicktag", webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典页面不可用") }
         attach()
@@ -1199,28 +1235,18 @@ extension BrowserEngine {
         var streams=[[ArtistLead]]()
         for t in topics {
             try Task.checkCancellation()
-            let before = try await moment(term:t.search)
-            await pointer.point(in:webView,at:"#search,#mobileSearchBtn",action:"输入检索词",dwell:true)
-            try Task.checkCancellation()
-            let ok=try await javascript("""
-            if(location.hostname!=='novelai.quicktagcloud.com')return false;
-            const e=document.querySelector('#search');
-            if(!(e instanceof HTMLInputElement)||!['text','search'].includes(e.type))return false;
-            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,term);
-            for(const event of ['input','change'])e.dispatchEvent(new Event(event,{bubbles:true}));
-            return true;
-            """,arguments:["term":t.search])
-            guard ok as? Bool==true else { throw StudioError("法典搜索框暂不可读") }
-            try begin(.search(t.search),before:before)
             var seen=Set<String>(),seenViews=Set<String>(),lane=[ArtistLead]()
-            do {
-                let results = try await settle("等待“"+t.label+"”检索结果")
-                if !results.empty.isEmpty { streams.append([]); continue }
-            } catch let timeout as PageReadTimeout {
-                scan.notices.append(timeout.localizedDescription)
-                streams.append([])
-                continue
+            var matched=false
+            let queries=styleAliases ? [t.search,t.label] : [t.search]
+            var tried=Set<String>()
+            for keyword in queries where tried.insert(keyword).inserted {
+                do {
+                    if try await enterAtlasKeyword(keyword) { matched=true;break }
+                } catch let timeout as PageReadTimeout {
+                    scan.notices.append(timeout.localizedDescription)
+                }
             }
+            if !matched { streams.append([]);continue }
             for i in 0..<views {
                 try Task.checkCancellation()
                 let previous = try await moment()
@@ -1975,7 +2001,7 @@ extension BrowserEngine {
             const text=sel=>card.querySelector(sel)?.textContent?.trim()||'';
             const title=text(box?'#lightboxTitle':'.card-title');
             const key=[card.dataset.id||'',title,text('.card-path'),text('.card-tags').slice(0,512),img.currentSrc||img.src].join('|');
-            results.push({key,title,id:button?.getAttribute('data-wujie-id')||'',x:x/vw,y:y/vh,w:w/vw,h:h/vh});
+            results.push({key,title,path:text('.card-path'),id:button?.getAttribute('data-wujie-id')||'',x:x/vw,y:y/vh,w:w/vw,h:h/vh});
             break;
         }
     }
@@ -1987,8 +2013,12 @@ extension BrowserEngine {
         let observation=try await observedPage(requireImage:true,atlasDetail:detail)
         let rows=observation.rows,listing=observation.page
         guard let pixels=observation.image?.cgImage else { throw StudioError("未取得法典作品") }
+        let book=listing["book"] as? String ?? ""
+        let books=listing["books"] as? [String] ?? []
         var items=[(VisualCard,String)]()
         for row in rows {
+            if !detail,let path=row["path"] as? String,let origin=path.components(separatedBy:" › ").first,
+               !book.isEmpty,books.contains(origin),origin != book { continue }
             guard let raw=row["key"] as? String, let title=row["title"] as? String,
                   let x=row["x"] as? Double,let y=row["y"] as? Double,
                   let w=row["w"] as? Double,let h=row["h"] as? Double else { continue }
@@ -2002,7 +2032,7 @@ extension BrowserEngine {
         return items
     }
 
-    func prepareVisualBook(model:String) async throws {
+    func prepareVisualBook(model:String,clearSearch:Bool=true) async throws {
         guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("请先打开画师法典") }
         attach()
         _=try await waitForPage(PageExpectation(change:.display),stage:"等待法典界面")
@@ -2015,26 +2045,23 @@ extension BrowserEngine {
         let books=try await javascript("return Array.from(document.querySelector('#codexSelect')?.options||[]).filter(o=>!o.disabled).map(o=>o.textContent.trim())") as? [String] ?? []
         guard let match=ArtistPool.preferredBook(books,model:model) else { throw StudioError("法典没有与当前底模匹配的分册") }
         if current.book != match { try await selectCodex(match) }
-        let before=try await moment()
-        if !before.query.isEmpty {
-            _=try await javascript("""
-            const input=document.querySelector('#search');
-            input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));
-            """)
-            try begin(.search(""),before:before)
-            _=try await settle("清除法典检索词")
-        }
+        if clearSearch { try await enterAtlasKeyword("") }
         let ready=try await moment()
-        guard ready.book.contains(match),ready.query.isEmpty else { throw StudioError("法典分册或检索范围不匹配") }
+        guard ready.book.contains(match),(!clearSearch || ready.query.isEmpty) else { throw StudioError("法典分册或检索范围不匹配") }
     }
 
-    func nextVisualScreen(index:Int,views:Int) async throws -> [VisualCard]? {
+    func nextVisualScreen(index:Int,views:Int,keyword:String?=nil) async throws -> [VisualCard]? {
         try Task.checkCancellation()
         let prior=try await moment()
+        if let keyword,prior.query != keyword { throw StudioError("法典检索词已变化，放弃旧结果") }
         let move=try await advanceAtlas(index,total:views,continuous:true)
         if move=="end" { return nil }
         try begin(move=="top" ? .content:move=="scroll" ? .manualScroll:.page,before:prior)
         let items=try await visualPixels(detail:false)
+        if let keyword,evidenceMoment?.query != keyword || evidenceMoment?.book != prior.book {
+            discardPageEvidence()
+            throw StudioError("法典检索词或分册已变化，放弃旧结果")
+        }
         return items.map { $0.0 }
     }
 

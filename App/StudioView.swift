@@ -267,7 +267,7 @@ struct Workbench: View {
                 }
                 ArtistModePicker(store:store)
                 if store.settings.evo.visualFirst {
-                    Label(store.reference==nil ? "请先选择参考图":"法典逐屏看图 · "+store.settings.evo.mode.title+" · 缺图空跑上限 "+String(store.settings.evo.canProbe ? store.settings.evo.studyLimit:0)+" 张",systemImage:"eye")
+                    Label(store.reference==nil ? "请先选择参考图":"法典逐词搜图 · "+store.settings.evo.mode.title+" · 缺图空跑上限 "+String(store.settings.evo.canProbe ? store.settings.evo.studyLimit:0)+" 张",systemImage:"eye")
                         .font(.caption).foregroundStyle(Theme.cyan)
                 }
                 Button { agent.start() } label: {
@@ -275,6 +275,14 @@ struct Workbench: View {
                         .font(.headline).frame(maxWidth:.infinity,minHeight:50)
                         .background(Theme.action,in:Capsule()).foregroundStyle(Theme.paper)
                 }.buttonStyle(.plain).disabled(store.busy || loadingPhoto || (store.settings.evo.visualFirst && store.reference==nil) || (store.reference==nil && store.goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
+                if agent.discoveryRevision == store.referenceRevision, !agent.styleReport.isEmpty {
+                    DisclosureGroup {
+                        Text(agent.styleReport).font(.footnote).textSelection(.enabled)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                    } label: {
+                        Label("本次画风识别",systemImage:"paintbrush.pointed").font(.subheadline).foregroundStyle(Theme.cyan)
+                    }
+                }
                 if agent.discoveryRevision == store.referenceRevision, !agent.discoverySummary.isEmpty {
                     Text(agent.discoverySummary).font(.footnote).textSelection(.enabled)
                 }

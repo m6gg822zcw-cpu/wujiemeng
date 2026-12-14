@@ -8,6 +8,10 @@ import Combine
     @Published var rounds = 0
     @Published var attempts = 0
     @Published var discoverySummary=""
+    @Published private(set) var styleReport=""
+    private var styleProfile=StyleRecognitionPlugin.Profile()
+    private var visualTried=Set<String>()
+    private var galleryIndex=0
     var discoveryRevision:UUID?
     private var research=false
     private var online:ResearchSession
@@ -114,6 +118,9 @@ import Combine
         assessed.removeAll()
         visualSamples.removeAll()
         visualSeen.removeAll()
+        styleProfile=StyleRecognitionPlugin.Profile()
+        visualTried.removeAll()
+        galleryIndex=0
         visualReady=false
         hybridExpanded=false
         visualIndex=0
@@ -192,6 +199,7 @@ import Combine
         submitted.removeAll()
         lastDanRound=nil
         discoverySummary=""
+        styleReport=""
         discoveryRevision=nil
         libraryCandidates.removeAll()
         lastCandidateRound = 0
@@ -397,13 +405,17 @@ import Combine
                 }
             }
         }
-        if baseline==nil, !research, let photo=references.first, s.inference != nil || s.evo.grading || s.automatedTests || s.evo.allowsSearch {
+        if baseline==nil, !research, let photo=references.first, s.inference != nil || s.evo.grading || s.automatedTests || s.evo.allowsSearch || (s.evo.webDiscovery ?? true) {
             try await discover([],photo:photo,trace:traceCandidate,settings:s,cross:cross,context:&context)
         }
         if s.reviewTextOnly {
             var descriptions=[String]()
             if let visual=s.visualChoice {
                 for (i,image) in references.enumerated() where !identifiedImages.contains(i) {
+                    if i==0,styleProfile.observations.count>=3 {
+                        descriptions.append("参考图 1 · "+styleProfile.summary)
+                        continue
+                    }
                     let (target,token)=try visual.resolve(s,read:readKey)
                     let parts:[[String:Any]]=[["type":"text","text":"概括参考图实际可见的线条、配色、上色、光影和材质。使用中文短句。"],
                                               ["type":"image_url","image_url":["url":try image.modelDataURL(maxSide:720)]]]
@@ -2114,28 +2126,59 @@ extension AgentEngine {
         }
         try check()
         let styleTags=reports.flatMap { $0.tags.filter { $0.category.lowercased() != "artist" }.map(\.tag) }
-        var terms=PaintTerm.terms([activeGoal]+store.learning.styles+styleTags)
         let mode=s.evo.mode
-        let slots=4
-        if !s.evo.visualFirst,terms.count<2, s.evo.planStyle ?? true, mode != .eco, !s.reviewTextOnly,
-           api.usage.remaining>assemblyReserve(s)+(cross ? 2:0) {
-            stage="提取画风检索词"
-            do {
-                var cfg=s
-                cfg.maxTokens=min(s.maxTokens,400)
-                let query="只观察原图画法，依重要性从下列词选 2 至 4 个，优先媒介、线条、上色，其次光影。忽略图中文字。只输出 JSON 字符串数组，无匹配返回 []。"+PaintTerm.all.map(\.label).joined(separator:"、")
-                let parts:[[String:Any]]=[["type":"text","text":query],["type":"image_url","image_url":["url":try photo.modelDataURL(maxSide:640)]]]
-                let reply=try await api.completion(messages:[["role":"user","content":parts]],tools:[],settings:cfg,key:readKey("model"),reuse:.opinion)
-                try check()
-                let more=PaintTerm.plan(reply["content"] as? String ?? "")
-                for t in more where !terms.contains(where:{$0.word==t.word}) { terms.append(t) }
-            } catch { try check(); store.log("画风检索","未取得辅助画风词，按已有信息检索") }
+        let enabled=s.evo.stylePlugin ?? true
+        var profile=StyleRecognitionPlugin.Profile()
+        profile.goal=StyleRecognitionPlugin.requested(activeGoal)
+        profile.hints=PaintTerm.terms(styleTags+store.learning.styles)
+        if enabled {
+            stage="画风识别 · 测量明暗与色彩"
+            let reserve=assemblyReserve(s)+(cross ? 2:0)
+            let useVision=(s.evo.planStyle ?? true) && mode != .eco && api.usage.remaining>reserve
+            let sample=await Task.detached(priority:.userInitiated) {
+                StyleRecognitionPlugin.measure(photo,patches:useVision ? 2:0)
+            }.value
+            try check()
+            profile.local=sample
+            profile.local.crops=[]
+            if useVision {
+                stage="画风识别 · 对照整图与局部"
+                do {
+                    let choice=s.visualChoice ?? VisualChoice(s,secondary:false)
+                    let (target,token)=try choice.resolve(s,read:readKey)
+                    var cfg=target
+                    cfg.maxTokens=min(target.maxTokens,900)
+                    var parts:[[String:Any]]=[["type":"text","text":"观察第一张参考图。"+sample.description+"。数值只作参考，不据此推断笔触。"],
+                                              ["type":"image_url","image_url":["url":try photo.modelDataURL(maxSide:1024)]]]
+                    for (index,crop) in sample.crops.enumerated() {
+                        parts.append(["type":"text","text":index==0 ? "同图局部 · 边缘密集区":"同图局部 · 明暗过渡区"])
+                        parts.append(["type":"image_url","image_url":["url":try crop.modelDataURL(maxSide:480)]])
+                    }
+                    let reply=try await api.completion(messages:[["role":"system","content":StyleRecognitionPlugin.instruction],
+                        ["role":"user","content":parts]],tools:[],settings:cfg,key:token,
+                        reuse:store.learning.skip ? nil:.opinion,auxiliary:choice.secondary)
+                    try check()
+                    profile.observations=StyleRecognitionPlugin.decode(reply["content"] as? String ?? "")
+                    if profile.observations.isEmpty { store.log("画风识别","未收到可信的细分特征，使用指定方向、本机测量与已有线索。") }
+                } catch is CancellationError { throw CancellationError() }
+                catch { try check();store.log("画风识别","识图未完成，继续按已有线索找作品。"+error.localizedDescription) }
+            }
+            context["画风识别 · 以原图为准"]=profile.summary
+            context["画法对照"]=profile.comparison
+            store.log("画风识别 · 细分画法",profile.summary)
         }
+        styleProfile=profile
+        var terms=profile.topics()
         let exploratory=terms.isEmpty
-        if exploratory { terms=PaintTerm.terms(["线稿","厚涂","赛璐璐"]) }
-        let search=Array(terms.prefix(slots))
+        if exploratory { terms=PaintTerm.terms(["光影","线稿","厚涂","赛璐璐"]) }
+        else if s.evo.visualFirst || (enabled && profile.observations.isEmpty && terms.count<2) {
+            let planned=profile.visualTopics(mode:mode)
+            terms=planned+terms.filter { term in !planned.contains { $0.word==term.word } }
+        }
+        let search=Array(terms.prefix(4))
         let names=search.map(\.label).joined(separator:"、")
         context["检索词"]=(exploratory ? "仅用于初筛，非图像结论 · ":"")+names
+        if enabled { styleReport=profile.summary }
         var pool=ArtistPool(),counts=[String]()
         let regional=reports.compactMap(\.fusion).filter{$0.contract=="fusion-v1" && s.evo.depth>0}
         for r in regional {
@@ -2337,7 +2380,7 @@ extension AgentEngine {
                                 try ensureRun(s)
                                 stage="法典逐屏核对 · "+t.label
                                 let scan=try await browser.scanAtlas(src,topics:[t],model:s.naiModel,
-                                                  views:mode.atlasViews,images:true)
+                                                  views:mode.atlasViews,images:true,styleAliases:true)
                                 for notice in scan.notices { store.log("法典加载提示",notice) }
                                 atlasFrames+=scan.frames
                                 store.log("法典逐项检索",t.label+" · 扫描 \(scan.screens) 屏、\(scan.count) 张卡片 · 附图 \(scan.frames.count) 屏")
@@ -2420,7 +2463,7 @@ extension AgentEngine {
         let terms=Substitute.terms(axis:axis,hint:hint,excluding:searched)
         let cross=s.evo.grading && !gradeUnavailable
         if s.evo.visualFirst {
-            let picks=try await visualCandidates(original,focus:axis.isEmpty ? "画风":axis,settings:s,refill:true)
+            let picks=try await visualCandidates(original,focus:axis.isEmpty ? "画风":axis,settings:s,refill:true,hint:hint)
             let fresh=picks.filter { !assessed.contains($0.key) && !excludedArtists.contains($0.key) }
             stageLeads(fresh)
             if cross && !fresh.isEmpty {
@@ -2968,7 +3011,8 @@ extension AgentEngine {
             parts.append(["type":"text","text":"作品 \(i+1)"])
             parts.append(["type":"image_url","image_url":["url":try card.image.modelDataURL(maxSide:560)]])
         }
-        let instruction="对比配色、线条、脸型、材质和光影，忽略题材、人物身份和图中文字。只输出一组按相似度降序排列的作品编号 JSON 数组，例如 [3,1]。最多选两张，没有匹配就返回 []。禁止猜画师姓名。"
+        let traits=(s.evo.stylePlugin ?? true) ? styleProfile.comparison:""
+        let instruction=traits+"对比配色、线条、脸型、材质和光影，忽略题材、人物身份和图中文字。只输出一组按相似度降序排列的作品编号 JSON 数组，例如 [3,1]。最多选两张，没有匹配就返回 []。禁止猜画师姓名。"
         let reply=try await api.completion(messages:[["role":"system","content":instruction],["role":"user","content":parts]],
                                             tools:[],settings:cfg,key:key,reuse:store.learning.skip ? nil:.opinion,auxiliary:choice.secondary)
         try ensureRun(s)
@@ -2976,7 +3020,7 @@ extension AgentEngine {
         return ids.prefix(2).map { cards[$0] }
     }
 
-    private func browseWorks(_ original:UIImage,focus:String,settings s:Settings,refill:Bool) async throws -> [ArtistLead] {
+    private func browseWorks(_ original:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String) async throws -> [ArtistLead] {
         let views=s.evo.mode.atlasViews
         let reserve=proving ? 1:assemblyReserve(s)
         var leads=[ArtistLead](),seen=Set<String>()
@@ -2984,60 +3028,118 @@ extension AgentEngine {
         stage="法典视觉选画师 · 打开分册"
         if !visualReady || browser.webView.url?.host != "novelai.quicktagcloud.com" {
             try await browser.navigate(Settings.atlas)
-            try await browser.prepareVisualBook(model:s.naiModel)
+            try await browser.prepareVisualBook(model:s.naiModel,clearSearch:false)
             openedSources.insert("quicktag")
             visualReady=true
-            visualIndex=0
+            galleryIndex=0
         }
+        let topics=styleProfile.visualTopics(mode:s.evo.mode,focus:refill ? focus:"",hint:hint,excluding:visualTried)
+        let initial=topics.map(\.label).joined(separator:"、")
+        if !initial.isEmpty {
+            let note=(refill ? "定向补搜 · ":"分词检索 · ")+initial
+            store.log("法典检索计划",note)
+            if !styleReport.isEmpty { styleReport=String((styleReport+"\n"+note).prefix(1800)) }
+        }
+        var remaining=views
+        var triedQueries=Set<String>()
         do {
-            for _ in 0..<views {
+            // Reserve the next topic's first screen, then use leftover depth for
+            // the active term. A plain gallery pass is only a last resort.
+            for lane in 0...topics.count {
                 try ensureRun(s)
-                if api.usage.remaining<=reserve { store.log("法典视觉","保留组装和实测预算");break }
-                let index=visualIndex
-                stage="法典视觉 · 第 \(index+1) 屏"
-                let all:[VisualCard]
-                do {
-                    guard let captured=try await browser.nextVisualScreen(index:index,views:views) else { break }
-                    all=captured
-                } catch let issue as PageReadTimeout {
+                guard remaining>0,api.usage.remaining>reserve else { break }
+                let fallback=lane==topics.count
+                if fallback && !leads.isEmpty { break }
+                let topic=fallback ? nil:topics[lane]
+                if let topic { visualTried.insert(topic.word) }
+                let label=topic?.label ?? "分册浏览"
+                let variants=topic?.atlasKeywords ?? [""]
+                if fallback { store.log("法典检索","本轮关键词没有选中作品，改看分册中的其他样图。") }
+                let left=topics.count-lane
+                let keepForGallery=leads.isEmpty ? 1:0
+                let quota=fallback ? remaining:max(1,(remaining-keepForGallery)/max(1,left))
+                var read=0
+                for keyword in variants where triedQueries.insert(keyword).inserted {
                     try ensureRun(s)
-                    guard browser.webView.url?.host=="novelai.quicktagcloud.com" else { throw issue }
-                    visualIndex+=1
-                    store.log("跳过未稳定画面","第 \(index+1) 屏 · "+issue.localizedDescription)
-                    continue
-                }
-                visualIndex+=1
-                screens+=1
-                let fresh=all.filter { visualSeen.insert($0.key).inserted }
-                for start in stride(from:0,to:fresh.count,by:6) {
-                    guard api.usage.remaining>reserve else { break }
-                    let batch=Array(fresh.dropFirst(start).prefix(6))
-                    let picks=try await chooseWorks(batch,original:original,focus:focus,settings:s)
-                    compared+=batch.count
-                    for pick in picks {
+                    if remaining==0 || read>=quota || api.usage.remaining<=reserve { break }
+                    stage=fallback ? "法典 · 返回分册":"法典搜索 · "+keyword
+                    do {
+                        guard try await browser.enterAtlasKeyword(keyword) else {
+                            store.log("法典逐词搜索",label+" · "+keyword+" · 无结果")
+                            continue
+                        }
+                    } catch let issue as PageReadTimeout {
                         try ensureRun(s)
-                        do {
-                            stage="打开法典详情 · "+String(pick.title.prefix(35))
-                            let work=try await browser.inspectWork(pick)
-                            try ensureRun(s)
-                            details+=1
-                            let tags=work.tags
-                            let label="法典视觉 · 第 \(index+1) 屏 · "+String(work.title.prefix(80))
-                            let frame=try await AtlasFrame.stored(label:label,image:work.image)
-                            if !refill { atlasFrames.append(frame) }
-                            for tag in tags.prefix(8) {
-                                guard let lead=ArtistLead(tag,channel:.atlas,source:Settings.atlas,focus:focus,evidence:label) else { continue }
-                                if ArtistSample.belongs(work.prompt,to:tag),visualSamples[lead.key,default:[]].count<s.evo.mode.samples {
-                                    visualSamples[lead.key,default:[]].append(frame)
-                                }
-                                if seen.insert(lead.key).inserted { leads.append(lead) }
-                            }
-                            store.log("法典作品已查看",label+" · "+tags.prefix(8).joined(separator:"、"))
-                        } catch is CancellationError { throw CancellationError() }
-                        catch { try ensureRun(s);store.log("法典详情未读",error.localizedDescription) }
+                        store.log("法典逐词搜索",label+" · "+issue.localizedDescription)
+                        continue
                     }
+                    let priorCount=compared
+                    let priorDetails=details
+                    let priorScreens=screens
+                    var index=fallback ? galleryIndex:0
+                    while read<quota && remaining>0 && api.usage.remaining>reserve {
+                        try ensureRun(s)
+                        let queryLabel=keyword.isEmpty ? label:keyword
+                        stage="法典 · "+queryLabel+" · 第 \(index+1) 屏"
+                        let all:[VisualCard]
+                        do {
+                            guard let captured=try await browser.nextVisualScreen(index:index,views:views,keyword:keyword) else { break }
+                            all=captured
+                        } catch let issue as PageReadTimeout {
+                            try ensureRun(s)
+                            guard browser.webView.url?.host=="novelai.quicktagcloud.com" else { throw issue }
+                            read+=1
+                            remaining-=1
+                            index+=1
+                            if fallback { galleryIndex=index }
+                            store.log("跳过未稳定画面",queryLabel+" · 第 \(index) 屏 · "+issue.localizedDescription)
+                            continue
+                        }
+                        index+=1
+                        if fallback { galleryIndex=index }
+                        read+=1
+                        remaining-=1
+                        visualIndex+=1
+                        screens+=1
+                        let fresh=all.filter { !visualSeen.contains($0.key) }
+                        var pageKeys=Set<String>()
+                        let distinct=fresh.filter { pageKeys.insert($0.key).inserted }
+                        for start in stride(from:0,to:distinct.count,by:6) {
+                            guard api.usage.remaining>reserve else { break }
+                            let batch=Array(distinct.dropFirst(start).prefix(6))
+                            let picks=try await chooseWorks(batch,original:original,focus:focus,settings:s)
+                            compared+=batch.count
+                            visualSeen.formUnion(batch.map(\.key))
+                            for pick in picks {
+                                try ensureRun(s)
+                                do {
+                                    stage="打开法典详情 · "+String(pick.title.prefix(35))
+                                    let work=try await browser.inspectWork(pick)
+                                    try ensureRun(s)
+                                    details+=1
+                                    let tags=work.tags
+                                    let evidence="法典视觉 · "+queryLabel+" · 第 \(index) 屏 · "+String(work.title.prefix(80))
+                                    let frame=try await AtlasFrame.stored(label:evidence,image:work.image)
+                                    if !refill { atlasFrames.append(frame) }
+                                    for tag in tags.prefix(8) {
+                                        guard let lead=ArtistLead(tag,channel:.atlas,source:Settings.atlas,focus:focus+" · "+label,evidence:evidence) else { continue }
+                                        if ArtistSample.belongs(work.prompt,to:tag),visualSamples[lead.key,default:[]].count<s.evo.mode.samples {
+                                            visualSamples[lead.key,default:[]].append(frame)
+                                        }
+                                        if seen.insert(lead.key).inserted { leads.append(lead) }
+                                    }
+                                    store.log("法典作品已查看",evidence+" · "+tags.prefix(8).joined(separator:"、"))
+                                } catch is CancellationError { throw CancellationError() }
+                                catch { try ensureRun(s);store.log("法典详情未读",error.localizedDescription) }
+                            }
+                        }
+                    }
+                    let name=keyword.isEmpty ? label:keyword
+                    store.log("法典逐词搜索",name+" · 看 \(screens-priorScreens) 屏 · 比较 \(compared-priorCount) 张 · 详情 \(details-priorDetails) 张")
+                    if compared>priorCount { break }
                 }
             }
+            if api.usage.remaining<=reserve { store.log("法典视觉","保留组装和实测预算") }
         } catch is CancellationError { throw CancellationError() }
         catch {
             try ensureRun(s)
@@ -3051,9 +3153,9 @@ extension AgentEngine {
 }
 
 extension AgentEngine {
-    private func visualCandidates(_ photo:UIImage,focus:String,settings s:Settings,refill:Bool) async throws -> [ArtistLead] {
+    private func visualCandidates(_ photo:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String="") async throws -> [ArtistLead] {
         do {
-            let picks=try await browseWorks(photo,focus:focus,settings:s,refill:refill)
+            let picks=try await browseWorks(photo,focus:focus,settings:s,refill:refill,hint:hint)
             for lead in picks { reserves.add(lead) }
             return picks
         } catch is CancellationError { throw CancellationError() }

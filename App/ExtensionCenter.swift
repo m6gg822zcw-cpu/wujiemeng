@@ -15,13 +15,14 @@ struct ExtensionCenter: View {
     @State private var pendingDeletion: [AnalysisExtension] = []
     var body: some View {
         List {
+            StylePluginControls(store:store)
             Section {
                 Button { importMode = .single } label: { Label("从文件导入",systemImage:"square.and.arrow.down") }.accessibilityIdentifier("extensionImport")
                 Button("批量导入文件") { importMode = .multiple }
                 Button(store.huaPiExtension == nil ? "安装画皮 · 画风蒸馏器" : "更新画皮 · 使用内置版本") {
                     installBundled("HuaPiDistiller", ext: "zip")
                 }
-                Button("安装画风识别") { installBundled("ArtStyleRecognition") }
+                Button("安装画风识别提示词 · 组装阶段") { installBundled("ArtStyleRecognition") }
                     .accessibilityIdentifier("installStyleSkill")
                 Button("安装 NAI 画师串制作教程") { installBundled("NAIArtistMix") }
                     .accessibilityIdentifier("installArtistMix")
