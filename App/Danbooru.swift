@@ -236,11 +236,11 @@ actor PublicDanTransport:DanTransport {
         }
         defer { if image { inFlight.remove(key) } }
         do { return try await request(url, image:image, ticket:ticket) }
-        catch let failure as URLError where image && [.networkConnectionLost,.timedOut,.cannotConnectToHost].contains(failure.code) {
+        catch let failure as URLError where [.networkConnectionLost,.notConnectedToInternet,.cannotConnectToHost].contains(failure.code) || (image && failure.code == .timedOut) {
             try Task.checkCancellation()
             guard ticket == generation else { throw CancellationError() }
             try await Task.sleep(for:.milliseconds(550))
-            return try await request(url, image:true, ticket:ticket)
+            return try await request(url, image:image, ticket:ticket)
         }
     }
 
@@ -293,7 +293,7 @@ actor PublicDanTransport:DanTransport {
 }
 
 struct DanAPI {
-    static let userAgent="WujieAtelier/2.9.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
+    static let userAgent="WujieAtelier/2.9.1 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
     let transport:DanTransport
     init(transport:DanTransport=PublicDanTransport.shared) { self.transport=transport }
     static let host="danbooru.donmai.us"

@@ -115,7 +115,7 @@ struct StudioView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { researchNode.resume(); Diagnostics.shared.mark("恢复前台"); store.learning.refresh() }
+            if phase == .active { researchNode.resume(); agent.resumePublicSearch(); Diagnostics.shared.mark("恢复前台"); store.learning.refresh() }
             if phase == .background {
                 researchNode.suspend()
                 Diagnostics.shared.mark("进入后台")
@@ -123,7 +123,9 @@ struct StudioView: View {
                 if store.tab != 1 && !agent.running { browser.releasePage() }
                 Task { await store.flush() }
             }
-            if phase == .background && agent.running {
+            if phase == .background && agent.running && agent.pauseSearchIfPossible() {
+                store.log("检索暂挂","短暂切换应用会保留当前网页，20 秒内返回后继续核对。")
+            } else if phase == .background && agent.running {
                 agent.stop(reason: "进入后台，任务已暂停")
                 store.log("暂停", "iOS 进入后台，已停止当前任务，回到前台后可继续优化。")
             }
@@ -396,7 +398,9 @@ private struct ResearchPane: View {
                     case .connecting: ProgressView("正在连接网站")
                     case .reading: ProgressView("正在读取页面")
                     case .images(let ready,let total): ProgressView("样图解码 \(ready)/\(total)")
-                    case .finished: Label("网页已读取",systemImage:"checkmark.circle")
+                    case .listed: Label("已提取搜索列表",systemImage:"list.bullet")
+                    case .textOnly: Label("已读正文 · 无可见样图",systemImage:"doc.text")
+                    case .finished: Label("已读正文和样图",systemImage:"checkmark.circle")
                     case .failed(let message): Text(message).foregroundStyle(.red)
                     case .stopped: Text("网页读取已停止")
                     }

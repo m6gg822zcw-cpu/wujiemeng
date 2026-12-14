@@ -1154,6 +1154,13 @@ final class PrivateInferenceTests: XCTestCase {
         XCTAssertFalse(scan.frames.isEmpty,scan.notices.joined(separator:" / "))
         print("NODE_PIXELS screens=\(scan.screens) frames=\(scan.frames.count) cards=\(scan.count) notices=\(scan.notices)")
         print("NODE_SSH_OK accepted=\(tunnel.counters.accepted) denied=\(tunnel.counters.denied)")
+        #if DEBUG
+        tunnel.suspend()
+        tunnel.simulateNetworkChange()
+        tunnel.resume()
+        let restored=try await ResearchNode.probe(route,tunnel:tunnel)
+        print("NODE_PATH_CHANGE_OK",restored)
+        #endif
         server.fingerprint = "SHA256:" + String(repeating:"A",count:43)
         let bad = try ResearchTunnel(server)
         defer { bad.stop() }
@@ -2635,7 +2642,12 @@ final class PublicResearchTests:XCTestCase {
         let id=try XCTUnwrap(result["id"])
         _=try await engine.execute("search_web",args:q,settings:settings)
         XCTAssertEqual(fixture.engines,[.bing,.duck])
-        XCTAssertEqual(fixture.readCount,0)
+        XCTAssertEqual(fixture.readCount,1)
+        XCTAssertEqual(raw.payload["read_status"] as? String,"read")
+        let first=try XCTUnwrap((raw.payload["opened"] as? [[String:Any]])?.first)
+        XCTAssertEqual(first["id"] as? String,id)
+        XCTAssertTrue((first["excerpt"] as? String)?.contains("studio_fixture_1")==true)
+        XCTAssertFalse((first["excerpt"] as? String)?.contains("not_on_page")==true)
         do { _=try await engine.execute("read_web_result",args:["id":"fake"],settings:settings);XCTFail("invented ID") } catch {}
         let read=try await engine.execute("read_web_result",args:["id":id],settings:settings)
         _=try await engine.execute("read_web_result",args:["id":id],settings:settings)
@@ -2663,18 +2675,31 @@ final class PublicResearchTests:XCTestCase {
 extension PublicResearchTests {
     @MainActor func testPublicSearchAvailability() async throws {
         // Independent of the deterministic contract tests. No accounts or application inputs.
-        let session=ResearchSession(loader:PublicReader())
+        let browser=BrowserEngine(),store=StudioStore()
+        let agent=AgentEngine(store:store,browser:browser)
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window=UIWindow(windowScene:scene)
+        store.tab=1
+        agent.running=true
+        store.busy=true
+        window.rootViewController=UIHostingController(rootView:StudioView(store:store,browser:browser,agent:agent))
+        window.isHidden=false
+        defer { window.isHidden=true;browser.releasePage() }
+        let session=ResearchSession(loader:PublicReader(display:browser))
         let hits: [ResearchHit]
         do { hits=try await session.search("watercolor illustration museum collection",provider:.automatic) }
         catch is PageReadTimeout { throw XCTSkip("Public search providers did not finish loading on this simulator") }
         guard !hits.isEmpty else { throw XCTSkip("Both public engines returned no usable results on this simulator") }
         for hit in hits.prefix(2) {
-            if let article=try? await session.article(hit.id) {
+            do {
+                let article=try await session.article(hit.id)
+                XCTAssertEqual(browser.publicVisit?.address,article.url)
+                XCTAssertTrue(browser.publicVisit?.webView.window === window)
                 XCTAssertFalse(article.text.isEmpty)
                 XCTAssertTrue(PublicDiscovery.allowed(article.url))
                 print("Public search and source read:",hit.engine,article.url.host ?? "",hits.count)
                 return
-            }
+            } catch { print("Public read failed:",hit.url.host ?? "",error.localizedDescription) }
         }
         throw XCTSkip("Search returned results but the sampled sites were unreadable on the runner")
     }
@@ -2788,12 +2813,15 @@ extension PublicResearchTests {
         let agent=AgentEngine(store:store,browser:BrowserEngine(),researchLoader:loader)
         let response=try await agent.execute("search_web",args:["query":"artist:nixeu, artist:myung yi, artist:ciloranko"],settings:store.settings)
         XCTAssertEqual(loader.requests,["nixeu","myung yi","ciloranko"])
-        XCTAssertEqual((response.payload["independent_results"] as? [[String:Any]])?.count,3)
+        let separate=try XCTUnwrap(response.payload["independent_results"] as? [[String:Any]])
+        XCTAssertEqual(separate.count,3)
+        XCTAssertTrue(separate.allSatisfy { $0["read_status"] as? String=="read" })
         _=try await agent.execute("search_web",args:["subjects":["厚涂","水彩","逆光"]],settings:store.settings)
         XCTAssertEqual(Array(loader.requests.suffix(3)),["厚涂","水彩","逆光"])
         let next=try await agent.execute("search_web",args:["subjects":["厚涂"],"page":2],settings:store.settings)
         let found=try XCTUnwrap(next.payload["results"] as? [[String:String]])
         XCTAssertEqual(found.first?["url"],"https://example.org/page2")
+        XCTAssertEqual((next.payload["opened"] as? [[String:Any]])?.first?["url"] as? String,"https://example.org/page2")
         XCTAssertTrue(ResearchProvider.bing.url("ink",page:2)?.absoluteString.contains("first=11")==true)
         XCTAssertTrue(ResearchProvider.duck.url("ink",page:2)?.absoluteString.contains("s=30")==true)
     }
@@ -3536,5 +3564,158 @@ extension PrivateInferenceTests {
         }
         memory.store(Data("not an image".utf8),key:"bad",now:22,control:"")
         XCTAssertNil(memory.read("bad",now:22))
+    }
+}
+
+@MainActor private final class OpeningResearchFixture:ResearchLoading {
+    var events=[String]()
+    var failAll=false
+    var cancel=false
+    var hold=false
+    func results(_ query:String,engine:ResearchProvider) async throws -> [ResearchHit] {
+        events.append("search:"+query)
+        return ["bad","empty","real","next"].map {
+            ResearchHit(title:$0,url:URL(string:"https://example.org/"+$0)!,snippet:"artist:snippet_only",engine:engine.rawValue)
+        }
+    }
+    func focusResult(_ hit:ResearchHit) async { events.append("select:"+hit.title) }
+    func read(_ url:URL) async throws -> ResearchPage {
+        let path=url.lastPathComponent
+        events.append("open:"+path)
+        if cancel { throw CancellationError() }
+        while hold { try await Task.sleep(for:.milliseconds(15)) }
+        if failAll || path=="bad" { throw PageReadTimeout(stage:"读取原文") }
+        if path=="empty" { return ResearchPage(url:url,text:" \n") }
+        let frame=AtlasFrame(label:path,image:UIGraphicsImageRenderer(size:CGSize(width:72,height:81)).image { c in
+            UIColor.blue.setFill();c.fill(CGRect(x:0,y:0,width:72,height:81))
+        })
+        return ResearchPage(url:url,text:"Actual page artist:studio_"+path,frame:frame)
+    }
+}
+
+extension PublicResearchTests {
+    @MainActor func testSearchOpensActualPagesAfterTimeoutAndEmptyBody() async throws {
+        let store=StudioStore()
+        let old=store.settings
+        defer { store.settings=old }
+        var settings=Settings()
+        settings.evo.publicSearch=true
+        settings.evo.mode = .standard
+        store.settings=settings
+        let fixture=OpeningResearchFixture()
+        let engine=AgentEngine(store:store,browser:BrowserEngine(),researchLoader:fixture)
+        let output=try await engine.execute("search_web",args:["subjects":["watercolor"]],settings:settings)
+        XCTAssertEqual(fixture.events,["search:watercolor","select:bad","open:bad","select:empty","open:empty","select:real","open:real","select:next","open:next"])
+        let opened=try XCTUnwrap(output.payload["opened"] as? [[String:Any]])
+        XCTAssertEqual(opened.count,2)
+        XCTAssertEqual((output.payload["failed"] as? [[String:String]])?.count,2)
+        XCTAssertEqual(opened.first?["excerpt"] as? String,"Actual page artist:studio_real")
+        XCTAssertEqual(output.frames.map(\.label),["real","next"])
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(output.payload))
+        let tags=opened.flatMap { $0["artists"] as? [[String:Any]] ?? [] }.compactMap { $0["tag"] as? String }
+        XCTAssertEqual(Set(tags),Set(["artist:studio_real","artist:studio_next"]))
+        let id=try XCTUnwrap(opened.first?["id"] as? String)
+        let more=try await engine.execute("read_web_result",args:["id":id],settings:settings)
+        XCTAssertEqual(more.payload["cached"] as? Bool,true)
+        XCTAssertEqual(fixture.events.filter { $0=="open:real" }.count,1)
+    }
+
+    @MainActor func testUnreadResultsAreRetryableAndCancellationStopsFallback() async throws {
+        let store=StudioStore()
+        let old=store.settings
+        defer { store.settings=old }
+        store.settings=Settings()
+        let fixture=OpeningResearchFixture()
+        fixture.failAll=true
+        let engine=AgentEngine(store:store,browser:BrowserEngine(),researchLoader:fixture)
+        let args=["query":"lineart"]
+        let raw=try await engine.execute("search_web",args:args,settings:store.settings)
+        XCTAssertEqual(raw.payload["read_status"] as? String,"unread")
+        XCTAssertEqual((raw.payload["opened"] as? [[String:Any]])?.count,0)
+        XCTAssertTrue(raw.frames.isEmpty)
+        fixture.failAll=false
+        fixture.cancel=true
+        let before=fixture.events.count
+        do {
+            _=try await engine.execute("search_web",args:args,settings:store.settings)
+            XCTFail("Cancellation ignored")
+        } catch is CancellationError {}
+        XCTAssertEqual(Array(fixture.events.dropFirst(before)),["select:bad","open:bad"])
+        fixture.cancel=false
+        let again=try await engine.execute("search_web",args:args,settings:store.settings)
+        XCTAssertEqual(again.payload["read_status"] as? String,"read")
+    }
+
+    @MainActor func testShortBackgroundPauseKeepsReadOnlyPageWithoutResubmission() async throws {
+        let store=StudioStore()
+        let old=store.settings
+        defer { store.settings=old }
+        store.settings=Settings()
+        let fixture=OpeningResearchFixture()
+        fixture.hold=true
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),researchLoader:fixture)
+        XCTAssertFalse(agent.pauseSearchIfPossible())
+        let work=Task { @MainActor in
+            let result=try await agent.execute("search_web",args:["query":"watercolor"],settings:store.settings)
+            return result.payload["read_status"] as? String
+        }
+        defer { work.cancel() }
+        for _ in 0..<100 where !fixture.events.contains("open:bad") { try await Task.sleep(for:.milliseconds(15)) }
+        XCTAssertTrue(agent.pauseSearchIfPossible())
+        fixture.hold=false
+        try await Task.sleep(for:.milliseconds(180))
+        XCTAssertEqual(fixture.events.last,"open:bad")
+        agent.resumePublicSearch()
+        let status=try await work.value
+        XCTAssertEqual(status,"read")
+        XCTAssertEqual(fixture.events.filter { $0=="search:watercolor" }.count,1)
+        XCTAssertFalse(agent.pauseSearchIfPossible())
+    }
+
+    func testHandoffAndRecoveryOnlyOncePerChangedPath() {
+        var state=ResearchPathState()
+        XCTAssertFalse(state.observe("en0"))
+        XCTAssertFalse(state.observe("en0"))
+        XCTAssertTrue(state.observe("pdp_ip0"))
+        XCTAssertFalse(state.observe(nil))
+        XCTAssertFalse(state.observe(nil))
+        XCTAssertTrue(state.observe("pdp_ip0"))
+        XCTAssertFalse(state.observe("pdp_ip0"))
+    }
+
+    @MainActor func testNoRetryForCredentialAndPolicyFailures() {
+        XCTAssertTrue(PublicReader.transient(URLError(.networkConnectionLost)))
+        XCTAssertFalse(PublicReader.transient(URLError(.serverCertificateUntrusted)))
+        XCTAssertFalse(PublicReader.transient(URLError(.cancelled)))
+        XCTAssertFalse(PublicReader.transient(StudioError("HTTP 403")))
+    }
+
+    @MainActor func testPublicArticleScrollsPastIntroAndUsesOnlyApprovedLazyURL() async throws {
+        let config=WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript=false
+        config.websiteDataStore = .nonPersistent()
+        let view=WKWebView(frame:CGRect(x:0,y:0,width:390,height:700),configuration:config)
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window=UIWindow(windowScene:scene)
+        let controller=UIViewController()
+        window.rootViewController=controller
+        window.isHidden=false
+        controller.view.addSubview(view)
+        defer { window.isHidden=true }
+        view.loadHTMLString("""
+        <meta name='viewport' content='width=device-width,initial-scale=1'>
+        <main><article><h1>Study</h1><p style='height:2400px'>artist:daylight</p>
+        <figure><img width=200 height=190 data-src='/painting.jpg'><img width=130 height=125 data-src='https://127.0.0.1/private'></figure>
+        </article></main>
+        """,baseURL:URL(string:"https://example.org/article"))
+        for _ in 0..<200 where view.isLoading || view.url==nil { try await Task.sleep(for:.milliseconds(25)) }
+        let raw=try await view.callAsyncJavaScript(PublicDiscovery.revealArtJS,arguments:["reveal":true,"approved":[String]()],in:nil,contentWorld:.defaultClient)
+        let urls=try XCTUnwrap(raw as? [String])
+        let approved=urls.compactMap { URL(string:$0) }.filter(PublicDiscovery.allowed)
+        XCTAssertEqual(approved.map(\.absoluteString),["https://example.org/painting.jpg"])
+        let src=try await view.callAsyncJavaScript("return Array.from(document.images).map(el=>el.src)",arguments:[:],in:nil,contentWorld:.defaultClient)
+        XCTAssertEqual(src as? [String],["",""])
+        let body=try await view.callAsyncJavaScript(PublicDiscovery.articleJS,arguments:[:],in:nil,contentWorld:.defaultClient)
+        XCTAssertTrue((body as? String)?.contains("artist:daylight")==true)
     }
 }

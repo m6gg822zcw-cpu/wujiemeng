@@ -70,6 +70,7 @@ enum NodeTestSite: CaseIterable, Sendable {
             let saved = try JSONDecoder().decode(ResearchAddress.self, from: data)
             address = saved
             try await activate(saved, test: false)
+            tunnel?.checkLatency()
         } catch {
             // Preserve the user's routing choice even if the Keychain is temporarily locked.
             route = ResearchRoute(port: 1, password: UUID().uuidString)
@@ -82,7 +83,13 @@ enum NodeTestSite: CaseIterable, Sendable {
                   progress: @escaping (String) -> Void = { _ in }) async throws -> String {
         let next = try input.checked()
         if test, next == address, let tunnel, let route {
-            return try await Self.probe(route, tunnel: tunnel, progress: progress)
+            let snapshot=tunnel.counters
+            let age=ProcessInfo.processInfo.systemUptime-max(snapshot.sampledAt,snapshot.lastTransfer)
+            // Only reuse a demonstrably live transport. On a stale route test
+            // a fresh candidate and preserve the old settings until verified.
+            if snapshot.forwarded && snapshot.failure.isEmpty && age<8 {
+                return try await Self.probe(route, tunnel: tunnel, progress: progress)
+            }
         }
         let candidate = try ResearchTunnel(next)
         do {
@@ -156,24 +163,33 @@ enum NodeTestSite: CaseIterable, Sendable {
         let result = try await NodeTestSite.firstVerified { site in
             var request = URLRequest(url: site.url)
             request.httpMethod = "HEAD"
-            do {
-                let (_, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse else { return "响应格式错误" }
-                guard (200...399).contains(http.statusCode) else { return "HTTP \(http.statusCode)" }
-                let count = tunnel.counters.verified[site.authority, default: 0]
-                guard count > initial.verified[site.authority, default: 0] else { return "未收到节点确认" }
-                return nil
-            } catch let error as URLError where error.code == .timedOut {
-                return "超时"
-            } catch {
-                return "未接通"
+            for attempt in 0...1 {
+                if Task.isCancelled { return "已取消" }
+                do {
+                    let (_, response) = try await session.data(for: request)
+                    guard let http = response as? HTTPURLResponse else { return "响应格式错误" }
+                    guard (200...399).contains(http.statusCode) else { return "HTTP \(http.statusCode)" }
+                    let count = tunnel.counters.verified[site.authority, default: 0]
+                    guard count > initial.verified[site.authority, default: 0] else { return "未收到节点确认" }
+                    return nil
+                } catch let error as URLError {
+                    if error.code == .timedOut { return "超时" }
+                    guard attempt==0,!Task.isCancelled,tunnel.counters.failure.isEmpty,
+                          [.networkConnectionLost,.notConnectedToInternet,.cannotConnectToHost].contains(error.code)
+                    else { return "未接通 (\(error.code.rawValue))" }
+                    try? await Task.sleep(for:.milliseconds(450))
+                } catch { return "未接通" }
             }
+            return "未接通"
         }
         try Task.checkCancellation()
         let ms = Int((ProcessInfo.processInfo.systemUptime - initialTime) * 1000)
         if let site = result.winner { return "\(site.label)经节点验证成功 · \(ms) 毫秒" }
 
         let state = tunnel.counters
+        if !state.connected && !state.failure.isEmpty {
+            throw StudioError("节点未启用 · "+state.failure)
+        }
         if !state.connected {
             throw StudioError("SSH 连接失败，请核对主机和外部 SSH 端口 · \(ms) 毫秒")
         }

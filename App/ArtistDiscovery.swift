@@ -288,20 +288,25 @@ struct StyleTrials {
         queries[key]=[]
         return []
     }
+    func isCached(_ id:String)->Bool { documents[id] != nil }
     func article(_ id:String) async throws -> ResearchPage {
         try Task.checkCancellation()
         guard let item=sources[id] else { throw StudioError("请使用本轮可读取的搜索结果编号") }
         if let page=documents[id] { return page }
         do {
+            guard PublicDiscovery.allowed(item.url) else { throw StudioError("搜索结果网址不可用") }
             await loader.focusResult(item)
+            try Task.checkCancellation()
             let page=try await loader.read(item.url)
             try Task.checkCancellation()
             guard PublicDiscovery.allowed(page.url) else { throw StudioError("无法核对来源") }
+            guard !page.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { throw StudioError("网页无可核对的正文") }
             if documents.count>=12,let key=documents.keys.first { documents[key]=nil }
             documents[id]=page
             return page
         } catch is CancellationError { throw CancellationError() }
         catch let timeout as PageReadTimeout { throw timeout }
+        catch let issue as StudioError { try Task.checkCancellation();throw issue }
         catch {
             try Task.checkCancellation()
             throw StudioError("该网页暂时无法读取，可重试或查看其他结果")

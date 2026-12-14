@@ -69,6 +69,18 @@ enum ResearchLane: Int, CaseIterable, Sendable {
     }
 }
 
+// Ignore repeated reports of the same path. A return on the same interface
+// after loss of service still needs a fresh transport check.
+struct ResearchPathState {
+    private var last:String?
+    private var interrupted=false
+    mutating func observe(_ path:String?) -> Bool {
+        guard let path else { interrupted=true;return false }
+        defer { last=path; interrupted=false }
+        return interrupted || (last != nil && last != path)
+    }
+}
+
 // Keep the three parent connections and all their children confined to one NIO
 // event loop. Snapshots contain numbers and fixed messages, never destinations.
 final class ResearchTunnel: @unchecked Sendable {
@@ -156,6 +168,10 @@ final class ResearchTunnel: @unchecked Sendable {
         var tcp = false
         var ready = false
         var lastOK: TimeInterval = 0
+        var lastDelivery: TimeInterval = 0
+        var consecutiveMisses=0
+        var probeID=0
+        var pathChanged=false
         var probe: Scheduled<Void>?
         var idle: Scheduled<Void>?
         var users = 0
@@ -180,6 +196,9 @@ final class ResearchTunnel: @unchecked Sendable {
     private var startingMedia = 0
     private var backgroundSince: TimeInterval?
     private var grace: Scheduled<Void>?
+    private let pathMonitor=NWPathMonitor()
+    private var pathState=ResearchPathState()
+    private var changedWhileAsleep=false
     private var stopped = false
     private var sleeping = false
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -216,6 +235,15 @@ final class ResearchTunnel: @unchecked Sendable {
             let page = try await listen(media:false)
             let samples = try await listen(media:true)
             try Task.checkCancellation()
+            pathMonitor.pathUpdateHandler = { [weak self] path in
+                guard let self else { return }
+                let names=path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map { $0.name }.sorted()
+                let key:String? = path.status == .satisfied ? names.joined(separator:","):nil
+                self.loop.execute {
+                    if self.pathState.observe(key) { self.networkChanged() }
+                }
+            }
+            pathMonitor.start(queue:DispatchQueue(label:"wujie.research.path"))
             return ResearchRoute(port:page, password:password, mediaPort:samples)
         } catch {
             stop()
@@ -226,6 +254,7 @@ final class ResearchTunnel: @unchecked Sendable {
     func stop() {
         loop.execute {
             self.stopped = true
+            self.pathMonitor.cancel()
             self.grace?.cancel()
             self.grace = nil
             for listener in self.listeners { listener.close(promise:nil) }
@@ -256,11 +285,34 @@ final class ResearchTunnel: @unchecked Sendable {
             self.backgroundSince = nil
             if !self.sleeping && self.now - left >= 20 { self.disconnect() }
             self.sleeping = false
-            self.checkLiveLinks()
+            if self.changedWhileAsleep {
+                self.changedWhileAsleep=false
+                self.networkChanged()
+            } else { self.checkLiveLinks() }
         }
     }
 
+    private func networkChanged() {
+        guard !stopped else { return }
+        guard backgroundSince == nil, !sleeping else { changedWhileAsleep=true;return }
+        penalty("网络已切换，重新核验 SSH")
+        stats.withLock { $0.channelMS=nil }
+        for link in Array(links.values) {
+            if link.users==0 {
+                retire(link,recover:link.ready)
+            } else {
+                // Do not interrupt a download that survived a network handoff.
+                link.pathChanged=true
+                link.probe?.cancel()
+                link.probe=nil
+                link.probeID+=1
+            }
+        }
+        checkLiveLinks()
+    }
+
     #if DEBUG
+    func simulateNetworkChange() { loop.execute { self.networkChanged() } }
     func simulateMediaLoss() {
         loop.execute { self.links[.media]?.future.whenSuccess { $0.close(promise:nil) } }
     }
@@ -361,6 +413,8 @@ final class ResearchTunnel: @unchecked Sendable {
         let reconnected = recovering.remove(link.lane) != nil
         link.ready = true
         link.lastOK = now
+        link.consecutiveMisses=0
+        link.pathChanged=false
         stats.withLock {
             if reconnected { $0.reconnects += 1 }
             if reused { $0.observeChannel(elapsed, now:link.lastOK) }
@@ -382,18 +436,20 @@ final class ResearchTunnel: @unchecked Sendable {
         guard link.probe == nil, links[link.lane] === link, !stopped, backgroundSince == nil else { return }
         let began = now
         let reused = link.ready
+        link.probeID+=1
+        let ticket=link.probeID
         link.probe = loop.scheduleTask(in:.seconds(reused ? 5 : 11)) { [weak self,weak link] in
-            guard let self, let link else { return }
+            guard let self, let link,link.probeID==ticket else { return }
             self.probeFailed(link, since:began, retry:retry)
         }
         link.future.whenComplete { [weak self,weak link] result in
-            guard let self, let link, self.links[link.lane] === link else { return }
+            guard let self, let link, self.links[link.lane] === link,link.probeID==ticket else { return }
             do {
                 let parent = try result.get()
                 let openedChild = try self.forward(parent) { child in child.eventLoop.makeSucceededFuture(()) }
                 openedChild.whenComplete { [weak self,weak link] opened in
                     if case .success(let child) = opened { child.close(promise:nil) }
-                    guard let self, let link, self.links[link.lane] === link, link.probe != nil else { return }
+                    guard let self, let link, self.links[link.lane] === link, link.probeID==ticket, link.probe != nil else { return }
                     if case .success = opened {
                         link.probe?.cancel()
                         link.probe = nil
@@ -405,12 +461,19 @@ final class ResearchTunnel: @unchecked Sendable {
     }
 
     private func probeFailed(_ link: Link, since start: TimeInterval, retry: Bool) {
+        link.probe?.cancel()
         link.probe = nil
-        guard links[link.lane] === link, link.lastOK <= start else { return }
+        guard links[link.lane] === link, link.lastOK <= start, link.lastDelivery <= start else { return }
         penalty("通道探测超时")
-        // A failed health probe cannot tear down an ongoing download.
-        guard link.users == 0 else { return }
-        let again = retry && link.ready && link.lane == .web && backgroundSince == nil
+        link.consecutiveMisses+=1
+        // An idle HTTP/2 stream can keep users > 0 indefinitely. Require
+        // two missed probes or a path change, and no new bytes in this probe.
+        if link.users>0 && !link.pathChanged && link.consecutiveMisses<2 {
+            if retry && link.ready { probe(link,retry:false) }
+            return
+        }
+        guard link.users==0 || (link.ready && now-link.lastDelivery>4) else { return }
+        let again = link.ready && link.lane == .web && backgroundSince == nil
         retire(link, recover:link.ready)
         if again { probe(connection(.web), retry:false) }
     }
@@ -541,6 +604,12 @@ final class ResearchTunnel: @unchecked Sendable {
                               self.links[lane] === link else { remote.close(promise:nil); return }
                         front.deadline?.cancel()
                         front.deadline = nil
+                        front.onDelivery = { [weak self, weak link] in
+                            guard let self,let link else { return }
+                            link.lastDelivery=self.now
+                            link.consecutiveMisses=0
+                            link.pathChanged=false
+                        }
                         front.remote = remote
                         link.active += 1
                         if front.media { self.stats.withLock { $0.mediaOpens += 1 } }
@@ -572,6 +641,7 @@ private final class ConnectReader: ChannelInboundHandler, @unchecked Sendable {
     let credential: String
     private var bytes = Data()
     var opening = false
+    var onDelivery:(() -> Void)?
     private var timeout: Scheduled<Void>?
     var remote: Channel?
     weak var local: Channel?
@@ -676,6 +746,7 @@ private final class NodeReply: ChannelInboundHandler {
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let buffer = unwrapInboundIn(data)
         guard front?.remote === context.channel else { return }
+        if buffer.readableBytes>0 { front?.onDelivery?() }
         if ready { owner.received(buffer.readableBytes) }
         if !ready {
             header.append(contentsOf: buffer.readableBytesView.prefix(1024))
