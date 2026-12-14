@@ -312,7 +312,7 @@ final class AtlasTests: XCTestCase {
         <button class="card-detail-btn" onclick="const x=document.querySelector('#lightbox');x.hidden=false;x.classList.add('is-open');">查看详情</button>
         <div class="card-tags">artist:example</div></article>
         <div id="lightbox" hidden><h2 id="lightboxTitle">画师串</h2>
-        <pre id="lightboxTags">1.2::artist:example::, 0.8::artist:second::, <span class="tag-zh-en">watercolor</span><span class="tag-zh-zh">水彩</span></pre>
+        <pre id="lightboxTags">1.2::artist:example::, 0.8::artist:second::, 0.9::artist:variant_0123::, <span class="tag-zh-en">watercolor</span><span class="tag-zh-zh">水彩</span></pre>
         <pre id="lightboxNegative">blurry</pre></div>
         """
         browser.webView.loadHTMLString(fixture, baseURL: URL(string: Settings.atlas))
@@ -331,10 +331,12 @@ final class AtlasTests: XCTestCase {
         try await browser.click(XCTUnwrap(cards.first?["detailID"] as? String))
         let detail = try await browser.snapshot()
         let weights = try XCTUnwrap(detail["weights"] as? [[String: Any]])
-        XCTAssertEqual(weights.count,2)
+        XCTAssertEqual(weights.count,3)
         XCTAssertEqual(weights.first?["weight"] as? Double,1.2)
-        XCTAssertEqual(weights.last?["tag"] as? String,"artist:second")
-        XCTAssertEqual(detail["positive"] as? String,"1.2::artist:example::, 0.8::artist:second::, watercolor")
+        XCTAssertEqual(weights[1]["tag"] as? String,"artist:second")
+        XCTAssertEqual(weights.last?["tag"] as? String,"artist:variant_0123")
+        XCTAssertEqual(weights.last?["weight"] as? Double,0.9)
+        XCTAssertEqual(detail["positive"] as? String,"1.2::artist:example::, 0.8::artist:second::, 0.9::artist:variant_0123::, watercolor")
         XCTAssertEqual(detail["negative"] as? String,"blurry")
         XCTAssertNoThrow(try browser.evidence(for:"artist:example"))
         XCTAssertThrowsError(try browser.evidence(for:"invented"))
@@ -3799,8 +3801,10 @@ final class VisualPickingTests:XCTestCase {
         let markup="""
         <meta name='viewport' content='width=device-width,initial-scale=1'>
         <select id='codexSelect'><option>v5</option></select><span id='codexBtnText'>v5</span><input id='search'>
+        <div style='height:235px'></div>
         <article class='card'><h3 class='card-title'>Visible work</h3><img width=300 height=225 src='\(url)'>
         <button class='card-detail-btn' onclick="showArt()">Open</button><div class='card-tags'>artist:preview</div></article>
+        <div style='height:1300px'></div>
         <div id='lightbox' hidden style='position:fixed;inset:0;background:white'>
         <button id="lightboxClose" onclick="const box=document.querySelector('#lightbox');box.hidden=true;box.classList.remove('is-open')">Close</button>
         <h2 id='lightboxTitle'>Detail work</h2><img width=344 height=258 src='\(url)'>
@@ -3812,7 +3816,11 @@ final class VisualPickingTests:XCTestCase {
         try await browser.prepareVisualBook(model:Settings.full5)
         let selection=try await browser.nextVisualScreen(index:0,views:3)
         let card=try XCTUnwrap(selection?.first)
+        let initialY=try await view.evaluateJavaScript("window.scrollY") as? Double
         let work=try await browser.inspectWork(card)
+        let restoredY=try await view.evaluateJavaScript("window.scrollY") as? Double
+        XCTAssertNotNil(initialY)
+        XCTAssertEqual(initialY,restoredY)
         XCTAssertEqual(work.tags,["artist:confirmed"])
         XCTAssertEqual(work.title,"Detail work")
         let current=try await browser.snapshot()

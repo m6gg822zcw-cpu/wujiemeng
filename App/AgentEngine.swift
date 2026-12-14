@@ -334,7 +334,7 @@ import Combine
                 context["Danbooru"]="本轮仅使用法典选人"
             }
         }
-        if s.evo.cross && !s.dOptions.enabled { store.log("多源检索","D 站已关闭，候选使用单画师样图核验，成图对照原图独立评分。") }
+        if !s.evo.visualFirst && s.evo.cross && !s.dOptions.enabled { store.log("多源检索","D 站已关闭，候选使用单画师样图核验，成图对照原图独立评分。") }
         var traceCandidate:String?
         if baseline==nil,!s.evo.visualFirst,s.dOptions.enabled,s.dOptions==store.settings.dOptions,
            let photo=store.reference,photo===references.first,
@@ -502,8 +502,9 @@ import Combine
                 (round>1 || (recentSamples.isEmpty && available.contains { !serverNames.contains(PromptBuilder.artistKey($0["tag"] as? String ?? "")) }))
             // Let the model read sources before narrowing the tool list to assembly.
             let explorationRounds=s.evo.mode == .maximum ? 15 : (s.evo.mode == .standard ? 10:6)
-            let canSearch=research && (s.evo.allowsSearch || (s.evo.webDiscovery ?? true)) && round<=explorationRounds && !nearLimit && api.usage.remaining>assemblyReserve(s)
-            let assembling = assembledIDs.isEmpty && (reviewedDraft != nil || (!available.isEmpty && ((ready && !canSearch) || nearLimit || (enoughBrowsing && !canSearch) || api.usage.remaining<=assemblyReserve(s))))
+            let visualSelectionComplete=research && s.evo.visualFirst && !hybridExpanded
+            let canSearch=research && !visualSelectionComplete && (s.evo.allowsSearch || (s.evo.webDiscovery ?? true)) && round<=explorationRounds && !nearLimit && api.usage.remaining>assemblyReserve(s)
+            let assembling = assembledIDs.isEmpty && (reviewedDraft != nil || (!available.isEmpty && (visualSelectionComplete || (ready && !canSearch) || nearLimit || (enoughBrowsing && !canSearch) || api.usage.remaining<=assemblyReserve(s))))
             var request = messages
             if assembledIDs.isEmpty && (assembling || nearLimit) {
                 var progress: [String: Any] = ["剩余模型轮数": limit<=0 ? ("unlimited" as Any) : remaining, "本轮有来源的候选": available]
@@ -1942,7 +1943,7 @@ extension AgentEngine {
             guard assessed.insert(PromptBuilder.artistKey(artist)).inserted else { continue }
             stage="画风核验 \(i+1)/\(list.count) · \(artist)"
             let requestKeys=(0..<s.evo.studyCount).compactMap { try? SoloRequest(artist,index:$0,base:s).key }
-            let flags=[s.evo.selection.rawValue,String(s.dOptions.enabled),String(s.evo.webDiscovery ?? true),String(s.evo.useStudies)]
+            let flags=[s.evo.selection.rawValue,String(hybridExpanded),String(s.dOptions.enabled),String(s.evo.webDiscovery ?? true),String(s.evo.useStudies)]
             let identity=scope(floor:s.dOptions.minArt)+[artist]+flags+requestKeys
             let localScope=ModelCache.digest(try JSONEncoder().encode(identity))
             if cache,let graded=store.state.assessments?.first(where:{ $0.referenceScope==localScope && $0.fresh && $0.artist==artist && $0.model==s.naiModel }) {
@@ -1950,7 +1951,7 @@ extension AgentEngine {
                 store.log("复用核验",artist+" · 参考图和核验条件相同，不再请求评分")
                 continue
             }
-            let danAllowed=s.dOptions.enabled && !s.evo.visualFirst
+            let danAllowed=s.dOptions.enabled && (!s.evo.visualFirst || hybridExpanded)
             var key=ModelCache.digest(try JSONEncoder().encode(scope(floor:s.dOptions.minArt)+[artist]))
             if danAllowed,cache, let old=store.state.assessments?.first(where:{ $0.key==key && $0.artist==artist && $0.model==s.naiModel && $0.fresh }) {
                 matches.append(old)
@@ -2476,7 +2477,7 @@ extension AgentEngine {
         var next=base
         var edits=[String]()
         var exhausted=false
-        // Make one new search for the weakest area before using spare candidates.
+        // Only explicit replacement modes perform a fresh search before trying spare candidates.
         // Never reuse someone just removed from any slot or named in the negative prompt.
         if !adding && !s.evo.targeted {
             try await replenish(axis:axis,hint:hint,original:original,settings:s)

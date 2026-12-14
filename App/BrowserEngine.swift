@@ -312,9 +312,17 @@ import Network
         return captured
     }
 
-    func click(_ id: String) async throws {
+    func click(_ id: String,visualKey:String?=nil) async throws {
         let before = try await moment()
-        await pointer.point(in:webView,at:"[data-wujie-id='"+id+"']",action:"点击",scrollIntoView:true,dwell:true)
+        if let visualKey {
+            // Never recenter the list for a visible work. That would skip the next row after closing its detail.
+            await pointer.point(in:webView,at:"article.card:has([data-wujie-id='"+id+"'])",action:"查看作品",dwell:true)
+            let current=try await javascript(Self.visualRows) as? [[String:Any]] ?? []
+            guard let row=current.first(where:{ $0["id"] as? String==id }),let raw=row["key"] as? String,
+                  ModelCache.digest(Data(raw.utf8))==visualKey else { throw StudioError("作品已变化，请重新选择") }
+        } else {
+            await pointer.point(in:webView,at:"[data-wujie-id='"+id+"']",action:"点击",scrollIntoView:true,dwell:true)
+        }
         try Task.checkCancellation()
         let result = try await javascript("""
         const el = document.querySelector('[data-wujie-id="' + id + '"]');
@@ -322,8 +330,8 @@ import Network
         const text=(el.getAttribute('aria-label')||el.innerText||'').trim();
         const page=el.matches('[rel="next"],[rel="prev"],.pagination button,.pagination a')||/下一页|上一页|next page|previous page/i.test(text);
         const detail=el.matches('.card-detail-btn,.zoom-btn,#lightboxNext,#lightboxPrev,#lightboxClose');
-        el.scrollIntoView({block:'center'}); el.click(); return page?'page':detail?'detail':el.href?'page':'content';
-        """, arguments: ["id": id])
+        if(!keepPosition)el.scrollIntoView({block:'center'}); el.click(); return page?'page':detail?'detail':el.href?'page':'content';
+        """, arguments: ["id": id,"keepPosition":visualKey != nil])
         guard let kind = result as? String else { throw StudioError("页面元素已变化，请重新读取页面") }
         try begin(kind == "page" ? .page : kind == "detail" ? .detail : .content,before:before)
         try await settle("等待点击后的内容")
@@ -442,8 +450,11 @@ import Network
       for(const part of String(prompt).split(/(-?(?:\\d+(?:\\.\\d+)?|\\.\\d+)::|::|[{},\\[\\]，\\n])/)){
         if(!part)continue;
         if(part.endsWith('::')){
+          // A number adjacent to a tag is its suffix, not the next weight.
+          const suffix=part!=='::' && word.trim().length>0;
+          if(suffix)word+=part.slice(0,-2);
           flush();
-          if(part==='::'){if(numeric.length)numeric.pop();else groups.length=0;}
+          if(part==='::'||suffix){if(numeric.length)numeric.pop();else groups.length=0;}
           else numeric.push(Number(part.slice(0,-2)));
         }else if(part==='{'||part==='['){flush();groups.push(part);}
         else if(part==='}'||part===']'){flush();groups.pop();}
@@ -1941,7 +1952,7 @@ extension BrowserEngine {
         }
         guard let id=matched?["id"] as? String,!id.isEmpty,id.allSatisfy(\.isNumber) else { throw StudioError("原作品已移出视野，未使用旧编号") }
         do {
-            try await click(id)
+            try await click(id,visualKey:chosen.key)
             let details=try await visualPixels(detail:true)
             guard let (art,prompt)=details.first,!prompt.isEmpty,!ArtistLead.positive(prompt).isEmpty else { throw StudioError("详情缺少已加载的作品或正面画师标签") }
             let check=await Task.detached(priority:.userInitiated) { QualityCheck.scan(art.image,minimum:160) }.value
