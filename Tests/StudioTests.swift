@@ -1043,6 +1043,30 @@ final class PrivateInferenceTests: XCTestCase {
         XCTAssertTrue(direct.configuration.proxyConfigurations.isEmpty)
         try await ResearchNode.probe(route,tunnel:tunnel)
         XCTAssertGreaterThan(tunnel.counters.accepted,0)
+        let baseline = tunnel.counters.accepted
+        let browser = BrowserEngine {
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            config.websiteDataStore.proxyConfigurations = [route.configuration]
+            return config
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene:scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        controller.view.addSubview(browser.webView)
+        browser.webView.frame = controller.view.bounds
+        controller.view.layoutIfNeeded()
+        defer { window.isHidden = true; browser.releasePage() }
+        try await browser.navigate(Settings.atlas)
+        let source = try XCTUnwrap(Settings().artistSources.first { $0.id == "quicktag" })
+        let scan = try await browser.scanAtlas(source,topics:[PaintTerm("nixeu","nixeu")],
+                                               model:Settings.full5,views:2,images:true)
+        XCTAssertGreaterThan(tunnel.counters.accepted,baseline)
+        XCTAssertTrue(scan.leads.contains { $0.key == "nixeu" },scan.notices.joined(separator:" / "))
+        XCTAssertFalse(scan.frames.isEmpty,scan.notices.joined(separator:" / "))
+        print("NODE_PIXELS screens=\(scan.screens) frames=\(scan.frames.count) cards=\(scan.count) notices=\(scan.notices)")
         print("NODE_SSH_OK accepted=\(tunnel.counters.accepted) denied=\(tunnel.counters.denied)")
         server.fingerprint = "SHA256:" + String(repeating:"A",count:43)
         let bad = try ResearchTunnel(server)

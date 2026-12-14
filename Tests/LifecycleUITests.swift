@@ -131,11 +131,13 @@ extension LifecycleUITests {
         defer { app.terminate() }
         let menu = app.buttons["settingsMenu"]
         XCTAssertTrue(menu.waitForExistence(timeout:20))
-        menu.tap()
+        let rect = menu.frame
+        XCTAssertTrue(app.frame.contains(rect))
+        app.coordinate(withNormalizedOffset:.zero).withOffset(CGVector(dx:rect.midX,dy:rect.midY)).tap()
         let settings = app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "连接与参数")).firstMatch
         XCTAssertTrue(settings.waitForExistence(timeout:8))
         settings.tap()
-        let link = app.buttons["检索节点"]
+        let link = app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "检索节点")).firstMatch
         XCTAssertTrue(link.waitForExistence(timeout:8))
         link.tap()
         XCTAssertTrue(app.buttons["复制本机 SSH 公钥"].waitForExistence(timeout:8))
