@@ -3316,6 +3316,33 @@ extension AtlasTests {
 }
 
 extension AtlasTests {
+    @MainActor func testNodeFinishesDelayedArtworkInTheSameViewport() async throws {
+        let route = ResearchRoute(port:1,password:"fixture")
+        let browser = BrowserEngine {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .nonPersistent()
+            cfg.websiteDataStore.proxyConfigurations = [route.configuration]
+            return cfg
+        }
+        let window = try visibleWindow(browser.webView)
+        defer { window.isHidden = true; browser.releasePage() }
+        let url = "https://example.org/delayed"
+        let page = "<meta name='viewport' content='width=device-width,initial-scale=1'><main><h1>Example</h1><figure><img width='260' height='240' data-src='delayed.png'></figure></main>"
+        browser.webView.loadHTMLString(page,baseURL:URL(string:url))
+        try await waitForFixture(browser,at:url)
+        let pixels = try XCTUnwrap(qualityFixture().pngData()).base64EncodedString()
+        let snapshot = try await browser.snapshot(visibleOnly:true)
+        XCTAssertEqual(snapshot["visibleImageCount"] as? Int,1)
+        browser.readinessTimeout = .seconds(2)
+        _ = try await browser.webView.evaluateJavaScript("setTimeout(()=>{const i=document.querySelector('figure img');i.removeAttribute('data-src');i.src='data:image/png;base64,"+pixels+"'},2300); true")
+        let start = ContinuousClock.now
+        let image = try await browser.screenshot()
+        XCTAssertGreaterThan(ContinuousClock.now - start, .seconds(2))
+        XCTAssertGreaterThan(image.size.width,150)
+        let width = try await browser.webView.evaluateJavaScript("document.querySelector('figure img').naturalWidth")
+        XCTAssertGreaterThan(width as? Int ?? 0,100)
+    }
+
     @MainActor func testArtworkOnlyFigureWithCSSBackgroundReturnsPixels() async throws {
         let browser=BrowserEngine(), store=StudioStore()
         let window=try visibleWindow(browser.webView)

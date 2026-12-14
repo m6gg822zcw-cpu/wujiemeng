@@ -1,11 +1,13 @@
 import SwiftUI
 import WebKit
 import Combine
+import Network
 
 @MainActor final class BrowserEngine: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let pointer=PagePointer()
     @Published private(set) var imageProgress=""
     private var instance: WKWebView?
+    private var usesNode = false
     private let makeConfiguration: @MainActor () -> WKWebViewConfiguration
     init(configuration: @escaping @MainActor () -> WKWebViewConfiguration = { WKWebViewConfiguration() }) {
         makeConfiguration = configuration
@@ -22,6 +24,7 @@ import Combine
         if let instance { return instance }
         let config = makeConfiguration()
         ResearchNode.shared.apply(to: config)
+        usesNode = !config.websiteDataStore.proxyConfigurations.isEmpty
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -608,12 +611,14 @@ import Combine
 }
 
 private struct PageMoment {
+    let pendingDownloads: Int
     let document, content, screen, query, book, empty, media, render, page, position: String
     let epoch, expectedImages, decodedImages: Int
     let ready, displayable, complete, busy, hasMatch, quick, imagesReady: Bool
 
     init(_ raw: [String:Any], epoch: Int) {
         self.epoch = epoch
+        pendingDownloads = raw["pendingDownloads"] as? Int ?? 0
         expectedImages=raw["expectedImages"] as? Int ?? 0
         decodedImages=raw["decodedImages"] as? Int ?? 0
         func string(_ key: String) -> String { raw[key] as? String ?? "" }
@@ -767,9 +772,10 @@ extension BrowserEngine {
     const outerPending=pendingHolders.filter(el=>!pendingHolders.some(parent=>parent!==el&&parent.contains(el)));
     const blankSlots=quick&&!detail?visibleCards.filter(c=>!c.querySelector('img')&&!backgrounds.some(item=>c.contains(item.el))).length:outerPending.length;
     const expectedImages=imgs.length+backgrounds.length+blankSlots;
-    let pictures=[],decodedImages=0,imagesReady=blankSlots===0;
+    let pictures=[],decodedImages=0,imagesReady=blankSlots===0,pendingDownloads=0;
     if(visual){
         const decoded=globalThis.__wujieDecodedImages??=new WeakMap();
+        const retries=globalThis.__wujieMediaRetry??=new WeakMap();
         for(const img of imgs){
             const url=img.currentSrc||img.getAttribute('src')||'';
             const lazy=img.dataset.src||img.dataset.lazySrc||img.dataset.original||'';
@@ -778,6 +784,25 @@ extension BrowserEngine {
             const placeholder=pendingSource||(lazy&&(!url||/^(?:data:)|(?:placeholder|spacer|blank\.(?:gif|png))/i.test(url))&&url!==lazy)||
                               /(?:^|\/)(?:placeholder|spacer|transparent|blank)(?:[._-]|$)/i.test(url);
             pictures.push(url);
+            if(typeof viaNode!=='undefined' && viaNode){
+                if(!img.complete || pendingSource || (!url&&lazy)){
+                    pendingDownloads++;
+                    if(img.loading==='lazy')img.loading='eager';
+                    if('fetchPriority' in img && img.fetchPriority!=='high')img.fetchPriority='high';
+                }else if(!placeholder && img.naturalWidth===0 && img.src.startsWith('https://') &&
+                         img.src===url && !img.srcset && !img.closest('picture')){
+                    // Retry only the original URL of a failed, visible image. Never restart a running download.
+                    let retry=retries.get(img);
+                    if(!retry||retry.url!==url){
+                        retry={url,after:Date.now()+1200,used:false};
+                        retries.set(img,retry);
+                    }
+                    if(!retry.used && Date.now()>=retry.after){
+                        retry.used=true;
+                        img.src=url;
+                    }
+                }
+            }
             if(placeholder||!url||!img.complete||img.naturalWidth<=16||img.naturalHeight<=16){imagesReady=false;continue;}
             let state=decoded.get(img);
             if(!state||state.url!==url||(!state.done&&state.retryAt&&Date.now()>=state.retryAt)){
@@ -809,7 +834,7 @@ extension BrowserEngine {
         (!bareShell&&!!(genericText||expectedImages||main?.querySelector('img,canvas,video')||empty)));
     return {document:globalThis.__wujieDocument??=(Date.now()+'-'+Math.random()),content:hash(content),screen:hash(viewport),
         query:q('#search')?.value||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
-        empty,media:hash(pictures.join('|')),ready,displayable,complete:document.readyState==='complete',busy,quick,imagesReady,expectedImages,decodedImages,render:String(tracker?.revision||0),
+        empty,media:hash(pictures.join('|')),ready,displayable,complete:document.readyState==='complete',busy,quick,imagesReady,expectedImages,decodedImages,pendingDownloads,render:String(tracker?.revision||0),
         page:txt(q('.pagination [aria-current="page"],nav [aria-current="page"],.pagination .active')),
         position:String(Math.round((q('#lightbox.is-open #lightboxScroll')||pane&&pane!==document.body&&pane||document.scrollingElement)?.scrollTop||0)),
         hasMatch:terms.length>0&&keys.some(k=>terms.some(t=>compact(k).includes(t)))};
@@ -820,7 +845,7 @@ extension BrowserEngine {
         let epoch = generation
         let vocabulary=PaintTerm.all.first { $0.search==term }
         let aliases=vocabulary.map { [$0.label]+$0.aliases } ?? []
-        guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"aliases":aliases,"visual":visual]) as? [String:Any] else {
+        guard let state = try await javascript(Self.readinessScript, arguments: ["expectedTerm":term,"aliases":aliases,"visual":visual,"viaNode":usesNode]) as? [String:Any] else {
             throw StudioError("网页状态不可读")
         }
         guard generation == epoch else { throw CancellationError() }
@@ -830,7 +855,8 @@ extension BrowserEngine {
     @discardableResult
     private func waitForPage(_ expectation: PageExpectation, stage: String, visual: Bool = false,
                              deadline: ContinuousClock.Instant? = nil) async throws -> PageMoment {
-        let end = deadline ?? (.now + readinessTimeout)
+        let usualEnd = deadline ?? (.now + readinessTimeout)
+        var end = usualEnd
         let epoch = generation
         let ticket = UUID()
         waitTicket = ticket
@@ -848,7 +874,12 @@ extension BrowserEngine {
                     let current = try await moment(term:expectation.term,visual:visual)
                     guard generation == epoch else { throw CancellationError() }
                     if visual {
-                        let note="样图解码 "+String(current.decodedImages)+"/"+String(current.expectedImages)
+                        if usesNode, deadline == nil, current.pendingDownloads > 0, end == usualEnd {
+                            // A single, bounded extension for the current viewport, never for a new page.
+                            end = usualEnd + min(readinessTimeout, .seconds(20))
+                        }
+                        let prefix = ContinuousClock.now >= usualEnd ? "节点仍在加载样图 " : "样图解码 "
+                        let note=prefix+String(current.decodedImages)+"/"+String(current.expectedImages)
                         if imageProgress != note { imageProgress=note }
                     }
                     if current.busy || !current.ready { sawLoading = true }
@@ -870,7 +901,7 @@ extension BrowserEngine {
             } else { previous = nil; sawLoading = true }
             try await Task.sleep(for:.milliseconds(100))
         }
-        throw PageReadTimeout(stage:stage)
+        throw PageReadTimeout(stage:stage,detail:visual && !imageProgress.isEmpty ? imageProgress : nil)
     }
 
     private func begin(_ change: PageChange, before: PageMoment) throws {
@@ -1387,12 +1418,14 @@ struct ResearchVisit {
     }
 
     private func artwork(at source:URL, navigation:WKNavigation) async throws -> AtlasFrame? {
-        let end=ContinuousClock.now + .seconds(20)
+        let viaNode = !web.configuration.websiteDataStore.proxyConfigurations.isEmpty
+        let usualEnd = ContinuousClock.now + .seconds(20)
+        var end = usualEnd
         func inspect() async throws -> PageMoment {
             try Task.checkCancellation()
             guard active === navigation,web.url==source else { throw StudioError("样图所属网页已变化") }
             guard let state=try await web.callAsyncJavaScript(BrowserEngine.readinessScript,
-                arguments:["expectedTerm":"","aliases":[String](),"visual":true],in:nil,contentWorld:.defaultClient) as? [String:Any] else {
+                arguments:["expectedTerm":"","aliases":[String](),"visual":true,"viaNode":viaNode],in:nil,contentWorld:.defaultClient) as? [String:Any] else {
                 throw StudioError("无法读取样图加载状态")
             }
             return PageMoment(state,epoch:0)
@@ -1402,6 +1435,7 @@ struct ResearchVisit {
         var lastProgress=""
         while ContinuousClock.now<end {
             let state=try await inspect()
+            if viaNode, state.pendingDownloads > 0 { end = usualEnd + .seconds(20) }
             if state.expectedImages==0 {
                 if !state.complete || state.busy { try await Task.sleep(for:.milliseconds(125)); continue }
                 if previous==nil { return nil }
