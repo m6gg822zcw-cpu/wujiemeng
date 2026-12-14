@@ -4090,7 +4090,7 @@ extension DiscoveryTests {
         XCTAssertEqual(Set(PaintTerm.all.map(\.word)).count,PaintTerm.all.count)
         let terms=StyleRecognitionPlugin.requested("细腻厚涂、轮廓光、日系半写实，不要平涂")
         XCTAssertEqual(terms.map(\.label),["细腻厚涂","轮廓光","日系半写实"])
-        XCTAssertEqual(terms[1].atlasKeywords,["轮廓光","rim lighting"])
+        XCTAssertEqual(terms[1].atlasKeywords,["轮廓光","rim lighting","光影"])
         XCTAssertFalse(cues.flatMap { $0.term.atlasKeywords }.contains { $0.contains(",") || $0.contains(":") })
     }
     func testStylePlanSeparatesLightingBrushAndRenderingAndTargetsWeakAxis() throws {
@@ -4163,7 +4163,7 @@ extension AtlasTests {
         try await browser.prepareVisualBook(model:Settings.full5,clearSearch:false)
         let light=try XCTUnwrap(PaintTerm.all.first { $0.label=="轮廓光" })
         var seen=Set<String>()
-        for q in light.atlasKeywords+["厚涂"] {
+        for q in Array(light.atlasKeywords.prefix(2))+["厚涂"] {
             let hit=try await browser.enterAtlasKeyword(q)
             if q=="轮廓光" { XCTAssertFalse(hit);continue }
             XCTAssertTrue(hit)
@@ -4214,6 +4214,13 @@ extension AtlasTests {
                 XCTAssertEqual(entered,q)
                 let rows=try await browser.nextVisualScreen(index:0,views:3,keyword:q) ?? []
                 status.append(q+" pixels="+String(rows.count))
+                let diag=try await browser.webView.evaluateJavaScript("""
+                (()=>{let card=document.querySelector('article.card'),img=card?.querySelector('img'),r=img?.getBoundingClientRect();
+                return [document.querySelector('#searchScopeBtn')?.dataset.scope||'',document.querySelector('#codexBtnText')?.innerText||'',
+                document.querySelectorAll('article.card').length,img?.naturalWidth||0,Math.round(r?.top||0),Math.round(r?.height||0),
+                r?document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)?.className||'':'',card?.querySelector('.card-path')?.innerText?.slice(0,50)||''].join('|')})()
+                """)
+                print("STYLE_LIVE_SCOPE",q,diag as? String ?? "")
                 for card in rows.prefix(2) {
                     do {
                         let work=try await browser.inspectWork(card)
@@ -4227,4 +4234,41 @@ extension AtlasTests {
         throw XCTSkip("QuickTag lighting examples unavailable: "+status.joined(separator:" / "))
     }
     #endif
+}
+
+extension AtlasTests {
+    @MainActor func testVisualScopeSelectsCurrentBookAndWaitsForChineseSupplement() async throws {
+        let browser=try await fixture("""
+        <select id="codexSelect"><option>v5</option></select><span id="codexBtnText">v5</span>
+        <button id="searchScopeBtn" data-scope="site" onclick="this.dataset.scope='codex'">本书</button>
+        <input id="search"><main><div id="searchStatusLive" role="status"></div>
+        <span class="search-filter-chip-label"></span>
+        <article class="card"><h3 class="card-title">old</h3><div class="card-tags">artist:stale</div></article></main>
+        <script>
+        document.querySelector('#search').oninput=e=>{
+          const query=e.target.value,card=document.querySelector('article'),status=document.querySelector('#searchStatusLive');
+          card.hidden=true;
+          document.querySelector('.search-filter-chip-label').textContent='关键词 '+query;
+          status.textContent='已加载的数据中没有匹配结果。正在补充中文对照匹配…';
+          setTimeout(()=>{
+            if(query==='光影' && document.querySelector('#searchScopeBtn').dataset.scope==='codex') {
+              card.querySelector('.card-title').textContent='光影';
+              card.querySelector('.card-tags').textContent='artist:result';
+              card.hidden=false;status.textContent='';
+            } else { status.textContent='0 条图片结果。 调整关键词或减少筛选条件。' }
+          },920)
+        }
+        </script>
+        """)
+        defer { browser.releasePage() }
+        try await browser.prepareVisualBook(model:Settings.full5,clearSearch:false)
+        let hit=try await browser.enterAtlasKeyword("光影")
+        XCTAssertTrue(hit)
+        _=try await browser.snapshot()
+        XCTAssertNoThrow(try browser.evidence(for:"artist:result"))
+        let none=try await browser.enterAtlasKeyword("细腻厚涂")
+        XCTAssertFalse(none)
+        XCTAssertThrowsError(try browser.evidence(for:"artist:result"))
+        print("STYLE_SCOPE_OK waited for supplementary search and confirmed empty")
+    }
 }

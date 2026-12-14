@@ -51,7 +51,16 @@ struct PaintTerm {
     ]
     var atlasKeywords:[String] {
         var seen=Set<String>()
-        return [label,search].filter { !$0.isEmpty && seen.insert($0).inserted }
+        var phrases=[label,search]
+        switch label {
+        case "块面厚涂","细腻厚涂","可见笔触":phrases.append("厚涂")
+        case "日系半写实","写实插画":phrases.append("半写实")
+        case "轮廓光","侧光","顶光","体积光","柔光","漫射光","斑驳光","明暗对照":phrases.append("光影")
+        case "弱线稿","彩色线稿","粗线","细线":phrases.append("线稿")
+        case "硬边阴影","柔边阴影":phrases.append("阴影")
+        default:break
+        }
+        return phrases.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
     func matches(_ raw:String)->Bool {
         let clean=raw.lowercased().replacingOccurrences(of:"_",with:" ")

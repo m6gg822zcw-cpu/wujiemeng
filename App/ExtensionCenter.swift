@@ -15,7 +15,6 @@ struct ExtensionCenter: View {
     @State private var pendingDeletion: [AnalysisExtension] = []
     var body: some View {
         List {
-            StylePluginControls(store:store)
             Section {
                 Button { importMode = .single } label: { Label("从文件导入",systemImage:"square.and.arrow.down") }.accessibilityIdentifier("extensionImport")
                 Button("批量导入文件") { importMode = .multiple }
@@ -66,6 +65,7 @@ struct ExtensionCenter: View {
                     save(items)
                 }
             }
+            StylePluginControls(store:store)
             Section("插件接口 v1") {
                 Text("analyze(input)").font(.body.monospaced())
                 Text("输入含 phase、goal、draft 和 reference。参考图含缩略图 dataURL 与 8 × 8 RGB 采样。返回文字或 JSON，供模型在指定阶段使用。")

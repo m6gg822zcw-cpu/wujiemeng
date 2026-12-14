@@ -571,7 +571,8 @@ import Network
           const title=clean(card.querySelector('.card-title'));
           const prompt=clean(card.querySelector('.card-tags')).slice(0,2400);
           const path=clean(card.querySelector('.card-path'));
-          const btn=card.querySelector('.card-detail-btn')||card.querySelector('.zoom-btn');
+          const buttons=Array.from(card.querySelectorAll('.card-detail-btn,.zoom-btn'));
+          const btn=buttons.find(visible)||buttons[0];
           const id=btn?mark(btn,'查看详情 '+title):'';
           cards.push({title:title.slice(0,130),prompt,path,detailID:id,onScreen});
           readArtists(prompt);
@@ -714,7 +715,7 @@ import Network
 
 private struct PageMoment {
     let pendingDownloads: Int
-    let document, content, screen, query, book, empty, media, render, page, position: String
+    let document, content, screen, query, book, empty, media, render, page, position, scope: String
     let epoch, expectedImages, decodedImages: Int
     let ready, displayable, complete, busy, hasMatch, quick, imagesReady, detail: Bool
 
@@ -732,6 +733,7 @@ private struct PageMoment {
         position = string("position")
         screen = string("screen")
         query = string("query")
+        scope = string("scope")
         book = string("book")
         empty = string("empty")
         media = string("media")
@@ -751,7 +753,7 @@ private struct PageMoment {
     func sameScreen(as old: Self) -> Bool { sameContent(as: old) && screen == old.screen }
     func sameLocation(as old:Self)->Bool {
         epoch==old.epoch && document==old.document && quick==old.quick && detail==old.detail &&
-        page==old.page && book==old.book && query==old.query && (!detail || content==old.content)
+        page==old.page && scope==old.scope && book==old.book && query==old.query && (!detail || content==old.content)
     }
     func sameViewport(as old:Self)->Bool {
         // An infinite list may append rows below the fold during a valid screen capture.
@@ -884,8 +886,12 @@ extension BrowserEngine {
                r.left<Math.min(innerWidth,clip.right)&&r.right>Math.max(0,clip.left);
     };
     const status=all('[role="status"],#status,#empty,#emptyState,.empty-state,.no-results,[data-empty],.no-results__message').filter(shown);
-    const emptyText=status.map(e=>txt(e)).find(s=>/无匹配|没有.{0,8}(结果|条目|匹配)|未找到|未搜索到|暂无.{0,5}(结果|条目)|没有更多|no (more )?(results|matches)|nothing found/i.test(s))||'';
-    const busy=all('[aria-busy="true"],[role="progressbar"],.skeleton,.spinner,.loading,[data-loading="true"]').some(inView)||
+    const emptyText=status.map(e=>txt(e)).find(s=>/^\s*0\s*条图片结果|无匹配|没有.{0,8}(结果|条目|匹配)|未找到|未搜索到|暂无.{0,5}(结果|条目)|没有更多|no (more )?(results|matches)|nothing found/i.test(s))||'';
+    const currentWord=q('#search')?.value||'';
+    const appliedWords=quick?all('.search-filter-chip-label').map(txt).filter(t=>t.startsWith('关键词 ')):[];
+    const pendingWord=appliedWords.length>0&&!appliedWords.some(t=>compact(t.slice(4))===compact(currentWord));
+    const matching=quick&&status.some(e=>/正在补充|正在匹配|正在检索/.test(txt(e)));
+    const busy=pendingWord||matching||all('[aria-busy="true"],[role="progressbar"],.skeleton,.spinner,.loading,[data-loading="true"]').some(inView)||
         status.some(e=>inView(e)&&/正在加载|加载中|搜索中|^(loading|searching)\b/i.test(txt(e)))||
         (quick&&/加载中/.test(txt(q('#codexBtnText'))));
     const visibleCards=cards.filter(inView);
@@ -899,7 +905,7 @@ extension BrowserEngine {
     let tracker=globalThis.__wujieResultChanges;
     if(!tracker&&document.body){
         tracker=globalThis.__wujieResultChanges={revision:0};
-        const relevant='.card-title,.card-tags,.card-path,#lightboxTags,#lightboxTitle,[data-empty],.empty-state,.no-results,#emptyState,#empty';
+        const relevant='.card-title,.card-tags,.card-path,#searchStatusLive,.search-filter-chip-label,#lightboxTags,#lightboxTitle,[data-empty],.empty-state,.no-results,#emptyState,#empty';
         const touches=node=>node.nodeType===1&&(node.matches('article.card')||node.matches(relevant)||!!node.querySelector(relevant));
         const observer=new MutationObserver(batch=>{
             if(batch.some(m=>m.target.parentElement?.closest(relevant)||m.target.closest?.(relevant)||
@@ -1003,7 +1009,7 @@ extension BrowserEngine {
         (detail?!!(txt(q('#lightboxTags'))||txt(q('#lightboxTitle'))):cards.some(c=>txt(c.querySelector('.card-tags,.card-title')))||!!empty):
         (!bareShell&&!!(genericText||expectedImages||main?.querySelector('img,canvas,video')||empty)));
     return {document:globalThis.__wujieDocument??=(Date.now()+'-'+Math.random()),content:hash(content),screen:hash(viewport),
-        query:q('#search')?.value||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
+        query:currentWord,scope:q('#searchScopeBtn')?.dataset.scope||'',book:txt(q('#codexBtnText'))||txt(q('#codexSelect option:checked')),
         empty,media:hash(pictures.join('|')),ready,displayable,complete:document.readyState==='complete',busy,quick,detail:!!detail,imagesReady,expectedImages,decodedImages,pendingDownloads,render:String(tracker?.revision||0),
         page:txt(q('.pagination [aria-current="page"],nav [aria-current="page"],.pagination .active')),
         position:String(Math.round((q('#lightbox.is-open #lightboxScroll')||pane&&pane!==document.body&&pane||document.scrollingElement)?.scrollTop||0)),
@@ -1160,7 +1166,10 @@ extension BrowserEngine {
         if(!box)return 'end';
         const before=box.scrollTop, max=Math.max(0,box.scrollHeight-box.clientHeight);
         if(index===0) {
-          box.scrollTo({top:0,behavior:'instant'});
+          const aligned=continuous&&document.querySelector('#searchScopeBtn')?.dataset.scope==='codex'&&document.querySelector('#search')?.value;
+          const clipTop=box===document.scrollingElement?0:box.getBoundingClientRect().top;
+          const start=aligned?Math.max(0,before+cards[0].getBoundingClientRect().top-clipTop-84):0;
+          box.scrollTo({top:Math.min(max,start),behavior:'instant'});
           return 'top';
         }
         if(before>=max-2) {
@@ -1187,12 +1196,50 @@ extension BrowserEngine {
         return moved as? String ?? "end"
     }
 
+    // The site's default global search lists unrelated prompt collections before
+    // the artist dictionary. Select the active book using the site's own control.
+    private func useArtistBookScope() async throws {
+        let before=try await moment()
+        guard before.quick,!before.detail else { throw StudioError("未进入画师词典") }
+        if before.scope.isEmpty || before.scope=="codex" { return }
+        guard before.scope=="site" else { throw StudioError("法典搜索范围无法确认") }
+        await pointer.point(in:webView,at:"#searchScopeBtn,#mobileSearchBtn",action:"搜索当前画师词典",dwell:true)
+        try Task.checkCancellation()
+        guard generation==before.epoch else { throw CancellationError() }
+        _=try await javascript("""
+        const btn=document.querySelector('#searchScopeBtn');
+        if(btn?.dataset.scope==='site')btn.click();
+        """)
+        let end=ContinuousClock.now+min(readinessTimeout,.seconds(5))
+        while ContinuousClock.now<end {
+            try Task.checkCancellation()
+            let state=try await moment()
+            guard generation==before.epoch,state.document==before.document else { throw CancellationError() }
+            if state.scope=="codex" && state.book==before.book && !state.busy { return }
+            try await Task.sleep(for:.milliseconds(100))
+        }
+        throw PageReadTimeout(stage:"切换至当前画师词典")
+    }
+
+    private func dismissAtlasGuide() async throws {
+        _=try await javascript("""
+        const tour=document.querySelector('#onboarding.show');
+        if(tour) {
+            document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true}));
+            if(tour.classList.contains('show'))tour.querySelector('#onboardingSkip')?.click();
+        }
+        const close=document.querySelector('#resumePrompt [data-close]');
+        if(close?.getClientRects().length)close.click();
+        """)
+    }
+
     // Both visual selection and regular discovery submit the site's own input.
     // An unchanged, unconfirmed list is never used for a newly entered word.
     @discardableResult
     func enterAtlasKeyword(_ keyword:String) async throws -> Bool {
         try Task.checkCancellation()
         guard webView.url?.host=="novelai.quicktagcloud.com", hasCurrentDocument else { throw StudioError("法典页面不可用") }
+        try await dismissAtlasGuide()
         let before=try await moment(term:keyword)
         guard !before.detail else { throw StudioError("请先返回法典作品列表") }
         if keyword.isEmpty && before.query.isEmpty && before.ready && !before.busy && before.empty.isEmpty {
@@ -1217,7 +1264,9 @@ extension BrowserEngine {
         let maxWait=min(readinessTimeout,usesNode ? .seconds(12) : .seconds(8))
         let result=try await waitForPage(pendingContent,stage:stage,deadline:.now+maxWait)
         pendingContent=PageExpectation()
-        guard result.quick,!result.detail,result.query==keyword,webView.url?.host=="novelai.quicktagcloud.com" else {
+        guard result.quick,!result.detail,result.query==keyword,
+              before.scope != "codex" || (result.scope=="codex" && result.book==before.book),
+              webView.url?.host=="novelai.quicktagcloud.com" else {
             throw StudioError("法典检索范围已改变")
         }
         return result.empty.isEmpty
@@ -1231,6 +1280,7 @@ extension BrowserEngine {
         let options = try await javascript("return Array.from(document.querySelector('#codexSelect')?.options||[]).filter(o=>!o.disabled).map(o=>o.textContent.trim());")
         let book = ArtistPool.preferredBook(options as? [String] ?? [],model:model)
         if let book,book != initial.book { try await selectCodex(book) }
+        if styleAliases,book != nil { try await useArtistBookScope() }
         var keys=Set<String>()
         var streams=[[ArtistLead]]()
         for t in topics {
@@ -1987,7 +2037,8 @@ extension BrowserEngine {
     const vw=window.visualViewport?.width||innerWidth,vh=window.visualViewport?.height||innerHeight;
     const results=[];
     for(const card of root){
-        const button=card.querySelector('.card-detail-btn,.zoom-btn');
+        const buttons=Array.from(card.querySelectorAll('.card-detail-btn,.zoom-btn'));
+        const button=buttons.find(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0)||buttons[0];
         if(!box&&!button)continue;
         const images=Array.from(card.querySelectorAll('img')).filter(img=>img.complete&&img.naturalWidth>=96&&img.naturalHeight>=96);
         images.sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight);
@@ -2037,14 +2088,16 @@ extension BrowserEngine {
         attach()
         _=try await waitForPage(PageExpectation(change:.display),stage:"等待法典界面")
         _=try await javascript("""
-        for(const sel of ['#onboardingSkip','#resumePrompt [data-close]','#lightbox.is-open #lightboxClose']){
+        for(const sel of ['#lightbox.is-open #lightboxClose']){
             const el=document.querySelector(sel);if(el?.getClientRects().length)el.click();
         }
         """)
+        try await dismissAtlasGuide()
         let current=try await waitForPage(PageExpectation(),stage:"等待画师作品")
         let books=try await javascript("return Array.from(document.querySelector('#codexSelect')?.options||[]).filter(o=>!o.disabled).map(o=>o.textContent.trim())") as? [String] ?? []
         guard let match=ArtistPool.preferredBook(books,model:model) else { throw StudioError("法典没有与当前底模匹配的分册") }
         if current.book != match { try await selectCodex(match) }
+        try await useArtistBookScope()
         if clearSearch { try await enterAtlasKeyword("") }
         let ready=try await moment()
         guard ready.book.contains(match),(!clearSearch || ready.query.isEmpty) else { throw StudioError("法典分册或检索范围不匹配") }
@@ -2054,11 +2107,12 @@ extension BrowserEngine {
         try Task.checkCancellation()
         let prior=try await moment()
         if let keyword,prior.query != keyword { throw StudioError("法典检索词已变化，放弃旧结果") }
+        try await dismissAtlasGuide()
         let move=try await advanceAtlas(index,total:views,continuous:true)
         if move=="end" { return nil }
         try begin(move=="top" ? .content:move=="scroll" ? .manualScroll:.page,before:prior)
         let items=try await visualPixels(detail:false)
-        if let keyword,evidenceMoment?.query != keyword || evidenceMoment?.book != prior.book {
+        if let keyword,evidenceMoment?.query != keyword || evidenceMoment?.book != prior.book || evidenceMoment?.scope != prior.scope {
             discardPageEvidence()
             throw StudioError("法典检索词或分册已变化，放弃旧结果")
         }

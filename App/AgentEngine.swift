@@ -405,7 +405,7 @@ import Combine
                 }
             }
         }
-        if baseline==nil, !research, let photo=references.first, s.inference != nil || s.evo.grading || s.automatedTests || s.evo.allowsSearch || (s.evo.webDiscovery ?? true) {
+        if baseline==nil, !research, let photo=references.first, s.inference != nil || s.evo.grading || s.automatedTests || s.evo.allowsSearch || s.evo.webDiscovery==true {
             try await discover([],photo:photo,trace:traceCandidate,settings:s,cross:cross,context:&context)
         }
         if s.reviewTextOnly {
