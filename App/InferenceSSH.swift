@@ -15,7 +15,7 @@ enum InferenceSSH {
         return String(openSSHPublicKey: key.publicKey)
     }
 
-    private static func deviceKey(create: Bool) throws -> NIOSSHPrivateKey {
+    static func deviceKey(create: Bool) throws -> NIOSSHPrivateKey {
         let stored = Keychain.read(keySlot)
         if !stored.isEmpty {
             guard let bytes = Data(base64Encoded: stored) else { throw StudioError("设备密钥无效") }
@@ -98,7 +98,7 @@ enum InferenceSSH {
     }
 }
 
-private final class TunnelAuth: NIOSSHClientUserAuthenticationDelegate, NIOSSHClientServerAuthenticationDelegate {
+final class TunnelAuth: NIOSSHClientUserAuthenticationDelegate, NIOSSHClientServerAuthenticationDelegate {
     let config: InferenceConnection
     var key: NIOSSHPrivateKey?
     init(_ config: InferenceConnection, _ key: NIOSSHPrivateKey) { self.config = config; self.key = key }
@@ -149,7 +149,7 @@ private final class TunnelErrors: ChannelInboundHandler {
     func errorCaught(context: ChannelHandlerContext, error: Error) { reply.fail(error); context.close(promise:nil) }
 }
 
-private final class TunnelBytes: ChannelDuplexHandler {
+final class TunnelBytes: ChannelDuplexHandler {
     typealias InboundIn = SSHChannelData
     typealias InboundOut = ByteBuffer
     typealias OutboundIn = ByteBuffer

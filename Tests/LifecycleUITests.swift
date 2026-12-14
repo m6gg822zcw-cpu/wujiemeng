@@ -124,6 +124,23 @@ final class LifecycleUITests: XCTestCase {
 }
 
 extension LifecycleUITests {
+    @MainActor func testNodeSettingsUsesDedicatedAccount() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        app.launch()
+        defer { app.terminate() }
+        let menu = app.buttons["settingsMenu"]
+        XCTAssertTrue(menu.waitForExistence(timeout:20))
+        menu.tap()
+        let settings = app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "连接与参数")).firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout:8))
+        settings.tap()
+        let link = app.buttons["检索节点"]
+        XCTAssertTrue(link.waitForExistence(timeout:8))
+        link.tap()
+        XCTAssertTrue(app.buttons["复制本机 SSH 公钥"].waitForExistence(timeout:8))
+        XCTAssertTrue(app.buttons["enableResearchNode"].waitForExistence(timeout:8))
+    }
     @MainActor func testDreamWorkbenchAndResolutionControl() throws {
         let app=XCUIApplication()
         app.launchArguments=["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]

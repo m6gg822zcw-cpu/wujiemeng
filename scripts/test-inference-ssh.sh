@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 dir="$(mktemp -d)"
 fixture=Tests/InferenceCI.json
 cleanup() {
+  test -z "${node_pid:-}" || kill "$node_pid" 2>/dev/null || true
   test ! -f "$dir/sshd.pid" || sudo kill "$(cat "$dir/sshd.pid")" 2>/dev/null || true
   test -z "${http_pid:-}" || kill "$http_pid" 2>/dev/null || true
   echo '{}' > "$fixture"
@@ -47,10 +48,12 @@ KbdInteractiveAuthentication no
 UsePAM no
 AllowUsers $(id -un)
 AllowTcpForwarding local
-PermitOpen 127.0.0.1:8765
+PermitOpen 127.0.0.1:8765 127.0.0.1:18766
 MaxSessions 0
 EOF
 sudo /usr/sbin/sshd -f "$dir/sshd_config" -E "$dir/sshd.log"
+python3 -u server/research-node/relay.py &
+node_pid=$!
 python3 -u - "$dir" <<'PY' &
 from http.server import BaseHTTPRequestHandler,HTTPServer
 import json,sys

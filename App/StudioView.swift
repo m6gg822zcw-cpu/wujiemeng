@@ -14,6 +14,8 @@ struct StudioView: View {
     @ObservedObject var browser: BrowserEngine
     @ObservedObject var agent: AgentEngine
     @StateObject private var leisure=LeisureBrowser()
+    @ObservedObject private var researchNode = ResearchNode.shared
+    @State private var browserRevision = 0
     @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
     @State private var showExtensions = false
@@ -36,6 +38,7 @@ struct StudioView: View {
                             BrowserPane(store: store, browser: browser)
                         }
                     }
+                        .id(browserRevision)
                         .opacity(store.tab == 1 ? 1 : 0.01)
                         .allowsHitTesting(store.tab == 1)
                         .accessibilityHidden(store.tab != 1)
@@ -93,6 +96,10 @@ struct StudioView: View {
             }
             if store.tab != 1 && !agent.running { browser.releasePage() }
         }
+        .onChange(of: researchNode.route) { _, _ in
+            browser.releasePage()
+            browserRevision += 1
+        }
         .onChange(of: store.tab) { _, tab in
             switch tab {
             case 1: Diagnostics.shared.mark("法典页")
@@ -106,6 +113,7 @@ struct StudioView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Diagnostics.shared.mark("恢复前台"); store.learning.refresh() }
             if phase == .background {
+                researchNode.suspend()
                 Diagnostics.shared.mark("进入后台")
                 store.learning.pause()
                 if store.tab != 1 && !agent.running { browser.releasePage() }
@@ -374,7 +382,7 @@ private struct ResearchPane: View {
 
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
-            DreamHeading(title:"画师检索").padding(.horizontal,16)
+            DreamHeading(title:"画师检索",detail:ResearchNode.shared.enabled ? "SSH 节点" : nil).padding(.horizontal,16)
             VStack(alignment:.leading,spacing:6) {
                 Text(visit.title).font(.subheadline.weight(.semibold)).lineLimit(2)
                 Text(visit.address.absoluteString).font(.caption).foregroundStyle(.secondary)
@@ -417,7 +425,7 @@ struct BrowserPane: View {
     @State private var extractionError = ""
     var body: some View {
         VStack(spacing: 0) {
-            DreamHeading(title:"画师检索").padding(.horizontal,16)
+            DreamHeading(title:"画师检索",detail:ResearchNode.shared.enabled ? "SSH 节点" : nil).padding(.horizontal,16)
             HStack {
                 Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
                 TextField(Settings.atlas, text: $address)

@@ -22,7 +22,11 @@ import SwiftUI
                 if store.ready { StudioView(store: store, browser: browser, agent: agent) }
                 else { ProgressView("正在打开工坊…") }
             }
-            .task { await store.restore() }
+            .task {
+                await ResearchNode.shared.restore()
+                await store.restore()
+                if !ResearchNode.shared.startupError.isEmpty { store.notice = ResearchNode.shared.startupError }
+            }
             .onOpenURL { url in
                 guard url.isFileURL else { return }
                 pendingDocuments.append(url)

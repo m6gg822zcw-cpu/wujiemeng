@@ -164,7 +164,9 @@ struct ArtistPool {
         let file=source.id=="mix-v5" ? "v5-confirmed-artist-strings.md":"artist-strings.md"
         let url=URL(string:"https://raw.githubusercontent.com/2332239652/novelai-assistant/master/"+file)!
         let cfg=URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForResource=8
+        let route = await ResearchNode.shared.route
+        cfg.timeoutIntervalForResource = route == nil ? 8 : 25
+        if let route { cfg.proxyConfigurations = [route.configuration] }
         let session=URLSession(configuration:cfg,delegate:DanRedirectPolicy(),delegateQueue:nil)
         defer { session.finishTasksAndInvalidate() }
         let (data,response)=try await session.data(from:url)

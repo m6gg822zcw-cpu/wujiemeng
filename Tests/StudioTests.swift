@@ -1,4 +1,5 @@
 import WebKit
+import Network
 import SwiftUI
 import XCTest
 import UIKit
@@ -1004,6 +1005,54 @@ final class ArtistSourceTests: XCTestCase {
 }
 
 final class PrivateInferenceTests: XCTestCase {
+    @MainActor func testResearchNodeSSHWithURLSessionAndWebKit() async throws {
+        let url = try XCTUnwrap(Bundle(for:Self.self).url(forResource:"InferenceCI",withExtension:"json"))
+        let fixture = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:url))
+        guard let seed = fixture["seed"] else { throw XCTSkip("Use scripts/test-inference-ssh.sh") }
+        let oldKey = Keychain.read(InferenceSSH.keySlot)
+        defer { try? Keychain.write(InferenceSSH.keySlot,value:oldKey) }
+        try Keychain.write(InferenceSSH.keySlot,value:seed)
+        var server = ResearchAddress(host:"127.0.0.1",port:18222,fingerprint:try XCTUnwrap(fixture["pin"]))
+        server.user = try XCTUnwrap(fixture["user"])
+        let tunnel = try ResearchTunnel(server)
+        defer { tunnel.stop() }
+        let route = try await tunnel.start()
+        XCTAssertFalse(route.configuration.allowFailover)
+        let deniedURL = try XCTUnwrap(URL(string:"https://check.wujiemeng.invalid/"))
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCredentialStorage = nil
+        cfg.timeoutIntervalForResource = 12
+        var pool = ResearchSessionPool(cfg)
+        let session = pool.session(for:route)
+        defer { session.invalidateAndCancel() }
+        _ = try? await session.data(from:deniedURL)
+        XCTAssertGreaterThan(tunnel.counters.denied,0,"URLSession 未到达 SSH 节点 " + tunnel.counters.failure)
+        let before = tunnel.counters.denied
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore.proxyConfigurations = [route.configuration]
+        let web = WKWebView(frame:CGRect(x:0,y:0,width:390,height:700),configuration:configuration)
+        defer { web.stopLoading() }
+        web.load(URLRequest(url:deniedURL))
+        for _ in 0..<100 where tunnel.counters.denied == before { try await Task.sleep(for:.milliseconds(100)) }
+        XCTAssertGreaterThan(tunnel.counters.denied,before,"WebKit 未到达 SSH 节点 " + tunnel.counters.failure)
+        XCTAssertTrue(LeisureBrowser().webView.configuration.websiteDataStore.proxyConfigurations.isEmpty)
+        let direct = pool.session(for:nil)
+        defer { direct.invalidateAndCancel() }
+        XCTAssertFalse(session === direct)
+        XCTAssertTrue(direct.configuration.proxyConfigurations.isEmpty)
+        try await ResearchNode.probe(route,tunnel:tunnel)
+        XCTAssertGreaterThan(tunnel.counters.accepted,0)
+        print("NODE_SSH_OK accepted=\(tunnel.counters.accepted) denied=\(tunnel.counters.denied)")
+        server.fingerprint = "SHA256:" + String(repeating:"A",count:43)
+        let bad = try ResearchTunnel(server)
+        defer { bad.stop() }
+        let wrong = try await bad.start()
+        do {
+            try await ResearchNode.probe(wrong,tunnel:bad)
+            XCTFail("Incorrect SSH key pin was accepted")
+        } catch { XCTAssertEqual(bad.counters.accepted + bad.counters.denied,0) }
+    }
     func testStrictHTTPSOriginAndCredentialIsolation() throws {
         var cfg = InferenceConnection()
         cfg.route = .https

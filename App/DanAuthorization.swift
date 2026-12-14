@@ -191,7 +191,7 @@ enum DanPublicLevel:Equatable {
 
 actor DanIQDB {
     static let shared=DanIQDB()
-    private let session:URLSession
+    private var pool: ResearchSessionPool
     private var next=ContinuousClock.now
     private var paused=ContinuousClock.now
     init(protocols:[AnyClass]?=nil) {
@@ -202,7 +202,7 @@ actor DanIQDB {
         cfg.urlCredentialStorage=nil
         cfg.urlCache=nil
         cfg.timeoutIntervalForResource=22
-        session=URLSession(configuration:cfg,delegate:DanRedirectPolicy(),delegateQueue:nil)
+        pool = ResearchSessionPool(cfg)
     }
 
     func checkPublicName(_ name:String) async throws -> DanPublicLevel {
@@ -227,7 +227,8 @@ actor DanIQDB {
         guard ContinuousClock.now>=paused else { throw rate }
         do {
             try Task.checkCancellation()
-            let (stream,res)=try await session.bytes(for:request)
+            let route = await ResearchNode.shared.route
+            let (stream,res)=try await pool.session(for:route).bytes(for:request)
             guard let http=res as? HTTPURLResponse,http.url==request.url else { throw StudioError("D 站响应无效。") }
             if http.statusCode==429 {
                 let delay=Int(http.value(forHTTPHeaderField:"Retry-After") ?? "") ?? 60

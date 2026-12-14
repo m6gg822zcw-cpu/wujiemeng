@@ -20,7 +20,9 @@ import Combine
     }
     var webView: WKWebView {
         if let instance { return instance }
-        let view = WKWebView(frame: .zero, configuration: makeConfiguration())
+        let config = makeConfiguration()
+        ResearchNode.shared.apply(to: config)
+        let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
@@ -1299,6 +1301,7 @@ struct ResearchVisit {
     private lazy var web:WKWebView = {
         let c=WKWebViewConfiguration()
         c.websiteDataStore = .nonPersistent()
+        ResearchNode.shared.apply(to: c)
         c.defaultWebpagePreferences.allowsContentJavaScript=false
         c.preferences.javaScriptCanOpenWindowsAutomatically=false
         let w=WKWebView(frame:CGRect(x:0,y:0,width:1024,height:760),configuration:c)

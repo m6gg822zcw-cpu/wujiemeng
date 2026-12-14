@@ -19,6 +19,8 @@ struct SettingsPane: View {
             Form {
                 Section {
                     NavigationLink("私有反推服务器") { InferenceSettingsView(store: store) }
+                    NavigationLink("检索节点") { ResearchNodeSettings(store: store) }
+                        .disabled(store.busy)
                     NavigationLink { DanAuthorizationView(store:store) } label: {
                         Label("D 站登录与授权",systemImage:"person.crop.circle.badge.checkmark")
                     }

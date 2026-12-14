@@ -134,7 +134,7 @@ final class DanRedirectPolicy:NSObject,URLSessionTaskDelegate {
 // This isolated session never receives private server, NAI or chat API credentials.
 actor PublicDanTransport:DanTransport {
     static let shared=PublicDanTransport()
-    private let session:URLSession
+    private var pool: ResearchSessionPool
     private var ready=ContinuousClock.now
     private var retryAfter=ContinuousClock.now
     private var cache=[String:(Date,Data)]()
@@ -146,7 +146,7 @@ actor PublicDanTransport:DanTransport {
         conf.urlCache=nil
         conf.timeoutIntervalForRequest=12
         conf.timeoutIntervalForResource=20
-        session=URLSession(configuration:conf,delegate:DanRedirectPolicy(),delegateQueue:nil)
+        pool = ResearchSessionPool(conf)
     }
     func get(_ url:URL,image:Bool) async throws -> Data {
         guard (image ? DanAPI.validCDN(url) : DanAPI.validEndpoint(url)) else { throw StudioError("拒绝未知的 D 站地址") }
@@ -161,7 +161,8 @@ actor PublicDanTransport:DanTransport {
         var req=URLRequest(url:url)
         req.setValue(DanAPI.userAgent,forHTTPHeaderField:"User-Agent")
         req.setValue(image ? "image/jpeg,image/png,image/webp" : "application/json",forHTTPHeaderField:"Accept")
-        let (bytes,res)=try await session.bytes(for:req)
+        let route = await ResearchNode.shared.route
+        let (bytes,res)=try await pool.session(for:route).bytes(for:req)
         guard let http=res as? HTTPURLResponse else { throw StudioError("D 站没有返回有效响应") }
         if http.statusCode==429 {
             let wait=Int(http.value(forHTTPHeaderField:"Retry-After") ?? "") ?? 60
@@ -189,7 +190,7 @@ actor PublicDanTransport:DanTransport {
 }
 
 struct DanAPI {
-    static let userAgent="WujieAtelier/2.7.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
+    static let userAgent="WujieAtelier/2.8.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
     let transport:DanTransport
     init(transport:DanTransport=PublicDanTransport.shared) { self.transport=transport }
     static let host="danbooru.donmai.us"
