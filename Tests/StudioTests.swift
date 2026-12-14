@@ -2204,7 +2204,7 @@ final class DiscoveryTests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testGeneratedImageReviewReplacesOneArtistThenCertifiesOnlyPassingRecipe() async throws {
-        for (serverOnly,firstGrade,swaps) in [(false,60,1),(true,60,1),(true,35,3),(false,72,2),(true,84,1)] {
+        for (serverOnly,firstGrade,swaps) in [(false,60,1),(true,60,1),(true,35,3),(false,72,2),(true,84,1),(true,76,0)] {
             let web=FixtureResearchLoader()
             let store=StudioStore()
             let old=store.settings,goal=store.goal,selection=store.currentRecipeID
@@ -2214,7 +2214,7 @@ extension RecipeWorkflowTests {
             s.danbooru=DanPreferences(enabled:false)
             s.evo.webDiscovery=false
             s.evo.publicSearch=swaps>1
-            s.evo.adaptiveSwap=firstGrade != 60
+            if swaps>0 { s.evo.adaptiveSwap=firstGrade != 60 }
             s.evo.planStyle=false
             s.automaticParameters=false
             s.model="fixture"
@@ -2281,14 +2281,19 @@ extension RecipeWorkflowTests {
             let first=try XCTUnwrap(store.state.images.last)
             XCTAssertEqual(last.recipe.id,final.id)
             XCTAssertEqual(last.seed,first.seed)
-            XCTAssertEqual(last.recipe.artists.map(\.weight),first.recipe.artists.map(\.weight))
+            if swaps==0 {
+                XCTAssertEqual(zip(last.recipe.artists,first.recipe.artists).filter { abs($0.0.weight-$0.1.weight)>0.005 }.count,1)
+                XCTAssertEqual(store.state.logs.filter { $0.kind=="定向微调" }.count,1)
+            } else {
+                XCTAssertEqual(last.recipe.artists.map(\.weight),first.recipe.artists.map(\.weight))
+            }
             XCTAssertEqual(zip(last.recipe.artists,first.recipe.artists).filter{$0.0.id != $0.1.id}.count,swaps)
             XCTAssertEqual(web.readCount>0,swaps>1)
             XCTAssertEqual(last.recipe.parentID,first.recipe.id)
             XCTAssertEqual(last.recipe.scene,first.recipe.scene)
             XCTAssertEqual(last.negative,first.negative)
             XCTAssertEqual(last.fusionReview?.bestID,first.id)
-            XCTAssertTrue(store.state.logs.contains { $0.kind=="自动补搜" })
+            XCTAssertEqual(store.state.logs.contains { $0.kind=="自动补搜" },swaps>0)
             XCTAssertTrue(store.proofLabel(final).contains("最终配方"),agent.stage)
             XCTAssertFalse(store.proofLabel(first.recipe).contains("最终配方"))
             var changed=final
@@ -3717,5 +3722,196 @@ extension PublicResearchTests {
         XCTAssertEqual(src as? [String],["",""])
         let body=try await view.callAsyncJavaScript(PublicDiscovery.articleJS,arguments:[:],in:nil,contentWorld:.defaultClient)
         XCTAssertTrue((body as? String)?.contains("artist:daylight")==true)
+    }
+}
+
+final class VisualPickingTests:XCTestCase {
+    func testV3DefaultsDecodeLegacyAndFenceAtlasOnly() throws {
+        var evo=try JSONDecoder().decode(EvolutionOptions.self,from:Data(#"{"mode":"standard","budget":0,"track":false,"sync":false,"cross":true}"#.utf8))
+        XCTAssertTrue(evo.targeted)
+        XCTAssertEqual(evo.selection,.combined)
+        XCTAssertEqual(evo.studyLimit,5)
+        XCTAssertEqual(evo.studyCount,1)
+        evo.publicSearch=true
+        evo.cross=false
+        evo.picking = .atlas
+        XCTAssertFalse(evo.allowsSearch)
+        XCTAssertTrue(evo.grading)
+        for tool in ["search_web","read_web_result","search_danbooru","open_url","open_source","save_artist","search_nai_catalog"] {
+            XCTAssertFalse(evo.permits(tool))
+        }
+        XCTAssertTrue(evo.permits("assemble_recipe"))
+        evo.picking = .hybrid
+        XCTAssertTrue(evo.allowsSearch)
+        XCTAssertFalse(evo.permits("search_web"))
+        XCTAssertTrue(evo.permits("search_web",expanded:true))
+        XCTAssertEqual(VisualSelection.indexes("[3,0,2,3,9,true]",count:4),[2,1])
+        XCTAssertTrue(VisualSelection.indexes("artist:invented",count:4).isEmpty)
+    }
+
+    func testSoloRequestIsControlledAndReservesOneActualRender() throws {
+        var settings=Settings()
+        settings.evo.cross=true
+        settings.maxImages=3
+        settings.seed=327
+        XCTAssertTrue(SoloRequest.available(settings,used:1,tests:0))
+        XCTAssertFalse(SoloRequest.available(settings,used:2,tests:0))
+        XCTAssertFalse(SoloRequest.available(settings,used:1,tests:1))
+        let a=try SoloRequest("artist:studio_a",index:0,base:settings)
+        let b=try SoloRequest("artist:studio_b",index:0,base:settings)
+        XCTAssertEqual(a.settings,b.settings)
+        XCTAssertEqual(a.settings.seed,327)
+        XCTAssertEqual(a.prompt,"1.00::artist:studio_a::, 1girl, solo, portrait, simple background")
+        XCTAssertNotEqual(a.key,b.key)
+        XCTAssertEqual(a.key,try SoloRequest("Studio A",index:0,base:settings).key)
+        XCTAssertThrowsError(try SoloRequest("bad, artist:other",index:0,base:settings))
+        settings.steps+=1
+        XCTAssertNotEqual(a.key,try SoloRequest(a.tag,index:0,base:settings).key)
+        settings.evo.probeMissing=false
+        XCTAssertFalse(SoloRequest.available(settings,used:0,tests:0))
+    }
+
+    func testTargetedWeakLightPreservesOtherArtistsAndLock() throws {
+        let artists=["核心","细节","辅助","氛围","修正"].map { ArtistWeight(id:UUID(),weight:1.1,role:$0) }
+        var base=Recipe(name:"base",artists:artists,scene:"portrait",style:"ink",negative:"bad",analysis:"")
+        let next=try XCTUnwrap(TargetedRevision.adjust(base,axis:"光影",known:[:],hint:"光影过强"))
+        XCTAssertEqual(next.artists.map(\.id),artists.map(\.id))
+        XCTAssertEqual(next.artists.map(\.weight),[1.1,1.1,1.1,1,1.1])
+        XCTAssertEqual(next.scene,base.scene)
+        XCTAssertEqual(next.negative,base.negative)
+        XCTAssertEqual(next.parentID,base.id)
+        for index in base.artists.indices { base.artists[index].locked=true }
+        XCTAssertNil(TargetedRevision.adjust(base,axis:"光影",known:[:],hint:""))
+    }
+
+    @MainActor func testVisualAtlasOpensSelectedDetailThenReturnsToLoadedList() async throws {
+        let browser=BrowserEngine()
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window=UIWindow(windowScene:scene)
+        let controller=UIViewController()
+        window.rootViewController=controller
+        window.isHidden=false
+        let view=browser.webView
+        controller.view.addSubview(view)
+        view.frame=CGRect(x:0,y:0,width:390,height:700)
+        defer { window.isHidden=true;browser.releasePage() }
+        let url="data:image/png;base64,"+(try XCTUnwrap(qualityFixture().pngData())).base64EncodedString()
+        let markup="""
+        <meta name='viewport' content='width=device-width,initial-scale=1'>
+        <select id='codexSelect'><option>v5</option></select><span id='codexBtnText'>v5</span><input id='search'>
+        <article class='card'><h3 class='card-title'>Visible work</h3><img width=300 height=225 src='\(url)'>
+        <button class='card-detail-btn' onclick="showArt()">Open</button><div class='card-tags'>artist:preview</div></article>
+        <div id='lightbox' hidden style='position:fixed;inset:0;background:white'>
+        <button id="lightboxClose" onclick="const box=document.querySelector('#lightbox');box.hidden=true;box.classList.remove('is-open')">Close</button>
+        <h2 id='lightboxTitle'>Detail work</h2><img width=344 height=258 src='\(url)'>
+        <div id='lightboxTags'>1.1::artist:confirmed::</div><div id='lightboxNegative'>artist:wrong</div></div>
+        <script>function showArt(){setTimeout(()=>{const box=document.querySelector('#lightbox');box.hidden=false;box.classList.add('is-open')},260)}</script>
+        """
+        view.loadHTMLString(markup,baseURL:URL(string:Settings.atlas))
+        try await waitForFixture(browser,at:Settings.atlas)
+        try await browser.prepareVisualBook(model:Settings.full5)
+        let selection=try await browser.nextVisualScreen(index:0,views:3)
+        let card=try XCTUnwrap(selection?.first)
+        let work=try await browser.inspectWork(card)
+        XCTAssertEqual(work.tags,["artist:confirmed"])
+        XCTAssertEqual(work.title,"Detail work")
+        let current=try await browser.snapshot()
+        XCTAssertEqual(current["active"] as? Bool,false)
+        XCTAssertGreaterThan(work.image.size.width,150)
+        print("VISUAL_ATLAS_DETAIL_OK",work.tags)
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testMissingSampleUsesOneSoloRequestThenReusesPictureForNewReference() async throws {
+        let store=StudioStore()
+        let previous=store.settings,oldGoal=store.goal,selected=store.currentRecipeID,prior=store.state,skip=store.learning.skip
+        store.state=SavedState()
+        defer {
+            for row in store.state.studies ?? [] { if let url=row.url { try? FileManager.default.removeItem(at:url) } }
+            store.state=prior
+            store.learning.skip=skip
+            store.settings=previous
+            store.goal=oldGoal
+            store.currentRecipeID=selected
+            MockProtocol.handler=nil
+        }
+        var s=Settings()
+        s.model="solo-grading"
+        s.apiBase="https://api.example.org"
+        s.naiBase="https://render.example.org"
+        s.automatedTests=true
+        s.maxImages=2
+        s.maxRounds=1
+        s.evo.mode = .eco
+        s.evo.cross=true
+        s.evo.solo=true
+        s.evo.webDiscovery=false
+        s.evo.publicSearch=false
+        s.inference=InferenceConnection()
+        s.automaticParameters=false
+        s.evo.studyBudget=1
+        s.evo.planStyle=false
+        s.danbooru=DanPreferences(enabled:false)
+        store.settings=s
+        let ref=qualityFixture()
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        func altered(_ x:CGFloat)->UIImage {
+            UIGraphicsImageRenderer(size:ref.size,format:format).image { ctx in
+                ref.draw(at:.zero);UIColor.blue.setFill();ctx.fill(CGRect(x:x,y:10,width:180,height:460))
+            }
+        }
+        let png=try XCTUnwrap(altered(260).pngData())
+        var renders=0,grades=0
+        MockProtocol.handler={ request in
+            if request.url?.host=="render.example.org" { renders+=1;return (200,png) }
+            var data=request.httpBody
+            if data==nil,let stream=request.httpBodyStream {
+                stream.open();defer { stream.close() }
+                var chunk=[UInt8](repeating:0,count:8192),bytes=Data()
+                while true { let n=stream.read(&chunk,maxLength:chunk.count);if n<=0 { break };bytes.append(contentsOf:chunk.prefix(n)) }
+                data=bytes
+            }
+            let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(data)) as? [String:Any])
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            var text="测试结束"
+            if (messages.first?["content"] as? String)?.contains("post_id")==true {
+                grades+=1
+                text=#"[{"post_id":1,"quality":90,"severe_defect":false,"scores":[92,90,91,90,90,90,90,90,89,90,90,91]}]"#
+            }
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":text]]]]))
+        }
+        for iteration in 0...2 {
+            store.replaceReference(iteration==2 ? altered(0):ref)
+            store.goal="单画师水彩"
+            let authors=[InferenceResult.Artist(tag:"artist:study_fixture",evidence:"",source:"fixture",model_fit:"unknown",weight:1)]
+            store.inferenceReport=InferenceResult(pipeline:nil,model:"fixture",revision:"1",target_nai_model:s.naiModel,request_id:"a",tags:[],artists:authors,cache_hit:true)
+            store.learning.skip=false
+            // Only one candidate fits the remaining grading budget on each run.
+            var config=s
+            config.evo.budget=3
+            store.settings=config
+            let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),readKey:{ _ in "fixture" })
+            agent.start()
+            defer { agent.stop() }
+            for _ in 0..<300 where agent.running { try await Task.sleep(for:.milliseconds(50)) }
+            XCTAssertFalse(agent.running)
+            XCTAssertTrue(store.state.images.isEmpty)
+            if iteration==0 {
+                XCTAssertEqual(renders,1,store.notice+" "+agent.stage)
+                XCTAssertEqual(grades,1)
+                XCTAssertEqual(store.state.studies?.count,1)
+                XCTAssertTrue(store.state.studies?.first?.generated==true)
+                s.evo.probeMissing=false
+            }
+            if iteration==1 { XCTAssertEqual(grades,1) }
+        }
+        XCTAssertEqual(renders,1)
+        XCTAssertEqual(grades,2)
+        XCTAssertEqual(store.state.assessments?.count,2)
+        print("SOLO_CACHE_OK renders=\(renders) grades=\(grades)")
+        store.replaceReference(nil)
+        await store.flush()
     }
 }

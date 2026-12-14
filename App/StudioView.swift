@@ -165,14 +165,15 @@ struct StudioView: View {
             ProgressView().tint(Theme.cyan)
             VStack(alignment: .leading, spacing: 2) {
                 Text(agent.stage).font(.subheadline.weight(.semibold))
-                Text("第 \(agent.rounds) 轮 · 测图请求 \(agent.attempts) 次").font(.caption).foregroundStyle(.secondary)
+                Text("第 \(agent.rounds) 轮 · 实测 \(agent.attempts) · 空跑 \(agent.studyAttempts)").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if browser.requested, store.tab != 1, agent.awaitingGeneration == nil {
                 Button("查看网页") { store.tab = 1 }.buttonStyle(.bordered)
             }
             if let token=agent.awaitingGeneration {
-                Button("确认测一张") { agent.confirmGeneration(token) }
+                if agent.awaitingStudy { Button("跳过") { agent.skipStudy(token) } }
+                Button(agent.awaitingStudy ? "确认空跑":"确认测一张") { agent.confirmGeneration(token) }
                     .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
             }
             Button("停止", role: .destructive) { agent.stop() }.buttonStyle(.bordered)
@@ -264,11 +265,16 @@ struct Workbench: View {
                     .accessibilityValue(Text(verbatim:generationDimensions))
                     .accessibilityIdentifier("generationSize").disabled(store.busy)
                 }
+                ArtistModePicker(store:store)
+                if store.settings.evo.visualFirst {
+                    Label(store.reference==nil ? "请先选择参考图":"法典逐屏看图 · "+store.settings.evo.mode.title+" · 缺图空跑上限 "+String(store.settings.evo.canProbe ? store.settings.evo.studyLimit:0)+" 张",systemImage:"eye")
+                        .font(.caption).foregroundStyle(Theme.cyan)
+                }
                 Button { agent.start() } label: {
                     HStack { Text("开始反推"); Image(systemName:"arrow.right") }
                         .font(.headline).frame(maxWidth:.infinity,minHeight:50)
                         .background(Theme.action,in:Capsule()).foregroundStyle(Theme.paper)
-                }.buttonStyle(.plain).disabled(store.busy || loadingPhoto || (store.reference==nil && store.goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
+                }.buttonStyle(.plain).disabled(store.busy || loadingPhoto || (store.settings.evo.visualFirst && store.reference==nil) || (store.reference==nil && store.goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
                 if agent.discoveryRevision == store.referenceRevision, !agent.discoverySummary.isEmpty {
                     Text(agent.discoverySummary).font(.footnote).textSelection(.enabled)
                 }

@@ -163,6 +163,7 @@ struct SavedState: Codable {
     var images: [TestImage] = []
     var logs: [RunLog] = []
     var assessments: [StyleMatch]?
+    var studies:[ArtistStudy]?
 }
 
 enum PromptBuilder {

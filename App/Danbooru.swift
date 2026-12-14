@@ -293,7 +293,7 @@ actor PublicDanTransport:DanTransport {
 }
 
 struct DanAPI {
-    static let userAgent="WujieAtelier/2.9.1 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
+    static let userAgent="WujieAtelier/3.0.0 (iOS, github.com/m6gg822zcw-cpu/wujiemeng)"
     let transport:DanTransport
     init(transport:DanTransport=PublicDanTransport.shared) { self.transport=transport }
     static let host="danbooru.donmai.us"

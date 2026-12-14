@@ -18,7 +18,13 @@ struct EvolutionOptions: Codable, Equatable {
     var publicSearch:Bool?
     var searchEngine:ResearchProvider?
     var adaptiveSwap:Bool?
-    var allowsSearch:Bool { publicSearch ?? webDiscovery ?? true }
+    var picking:ArtistSelection?
+    var probeMissing:Bool?
+    var perArtist:Int?
+    var studyBudget:Int?
+    var retainStudies:Bool?
+    var showStudies:Bool?
+    var allowsSearch:Bool { !atlasOnly && (publicSearch ?? webDiscovery ?? true) }
     var planStyle:Bool?
     var solo:Bool?
     var blend:BlendMode?
@@ -68,6 +74,7 @@ struct StyleMatch: Codable, Identifiable {
     let scores, post_ids:[Int]
     var created=Date()
     var sampleSources:[SampleSource]?
+    var referenceScope:String?
     var evidenceSources:[SampleSource] {
         sampleSources ?? post_ids.map { SampleSource(id:$0,label:"D 站原帖 #"+String($0),location:"https://danbooru.donmai.us/posts/"+String($0)) }
     }
@@ -236,6 +243,7 @@ struct ArtistProfile: Identifiable {
     let tag:String
     var id:String { tag }
     var uses=0
+    var studies=[ArtistStudy]()
     var styles=[String:Int]()
     var other=[String:Int]()
     var matches=[StyleMatch]()
@@ -259,6 +267,9 @@ struct ArtistProfile: Identifiable {
                 for b in shot.artists where b.tag != a.tag { item.other[b.tag,default:0]+=1 }
                 rows[a.tag]=item
             }
+        }
+        for study in state.studies ?? [] where study.model==model {
+            rows[study.artist,default:Self(tag:study.artist)].studies.append(study)
         }
         for row in state.assessments ?? [] where row.model==model && row.fresh {
             rows[row.artist,default:Self(tag:row.artist)].matches.append(row)
@@ -287,5 +298,110 @@ enum Contribution {
             return k+String(format:" %+.2f",gain)
         }
         return parts.isEmpty ? nil : parts.joined(separator:" · ")
+    }
+}
+
+enum ArtistSelection:String,Codable,CaseIterable {
+    case combined,atlas,hybrid
+    var title:String {
+        switch self { case .combined:return "综合检索"; case .atlas:return "法典视觉"; case .hybrid:return "混合探索" }
+    }
+    var note:String {
+        switch self {
+        case .combined:return "通过画风词从已启用的来源收集候选。开启交叉核验后可自动补样。"
+        case .atlas:return "按参考图逐屏看法典作品，点开详情核对正面标签。只在法典挑选画师，不从全网、D 站或服务器名单选人。"
+        case .hybrid:return "先看法典作品。合适的候选不足时，再从已启用的来源补充。"
+        }
+    }
+}
+extension EvolutionOptions {
+    var selection:ArtistSelection { picking ?? .combined }
+    var visualFirst:Bool { selection != .combined }
+    var atlasOnly:Bool { selection == .atlas }
+    var grading:Bool { cross || visualFirst }
+    var studyLimit:Int { min(30,max(0,studyBudget ?? 5)) }
+    var studyCount:Int { min(3,max(1,perArtist ?? 1)) }
+    var useStudies:Bool { retainStudies ?? true }
+    var canProbe:Bool { grading && (probeMissing ?? true) && studyLimit>0 }
+    var targeted:Bool { adaptiveSwap == nil }
+    func permits(_ name:String,expanded:Bool=false)->Bool {
+        if atlasOnly || (selection == .hybrid && !expanded) { return ["assemble_recipe","generate_test","view_test","review_test","finish"].contains(name) }
+        return true
+    }
+}
+
+struct SoloRequest {
+    let tag,prompt,key:String
+    let settings:Settings
+    init(_ artist:String,index:Int,base:Settings) throws {
+        guard (0..<3).contains(index),let tag=FusionNames.clean(artist) else { throw StudioError("单画师标签无效") }
+        self.tag=tag
+        var cfg=base
+        cfg.seed=base.seed &+ UInt32(index)
+        settings=cfg
+        prompt="1.00::"+tag+"::, 1girl, solo, portrait, simple background"
+        let payload=try NAIRequest.payload(prompt:prompt,negative:"",settings:cfg)
+        let data=try JSONSerialization.data(withJSONObject:payload,options:[.sortedKeys])
+        key=ModelCache.digest(Data(cfg.naiBase.utf8)+data)
+    }
+    static func available(_ s:Settings,used:Int,tests:Int)->Bool {
+        s.evo.canProbe && used<s.evo.studyLimit && (s.maxImages<0 || tests+used+1<s.maxImages)
+    }
+}
+
+struct ArtistStudy:Codable,Identifiable {
+    let id:String
+    let artist,model,file:String
+    let source:SampleSource
+    let seed:UInt32?
+    let created:Date
+    var generated:Bool { seed != nil }
+    var url:URL? {
+        guard file.hasPrefix("study-"),file.hasSuffix(".jpg"),!file.contains("/"),file.count<96 else { return nil }
+        return Disk.imageURL(file)
+    }
+    func reusable(_ s:Settings,requests:Set<String>)->Bool {
+        guard model==s.naiModel else { return false }
+        if generated { return requests.contains(id) }
+        if source.location.contains("danbooru.donmai.us") { return s.dOptions.enabled && !s.evo.visualFirst }
+        return s.evo.visualFirst || (s.evo.webDiscovery ?? true)
+    }
+}
+
+extension StyleMatch {
+    var strongest:String {
+        guard scores.count==12,let top=scores.indices.max(by:{scores[$0]<scores[$1]}),
+              let bottom=scores.indices.min(by:{scores[$0]<scores[$1]}) else { return detail }
+        return "相对优势 \(Self.axes[top]) \(scores[top]) · 待改善 \(Self.axes[bottom]) \(scores[bottom])"
+    }
+}
+
+enum TargetedRevision {
+    static func adjust(_ base:Recipe,axis:String,known:[UUID:StyleMatch],hint:String)->Recipe? {
+        let positions=base.artists.indices.filter { base.artists[$0].locked != true }
+        let role=Substitute.role(axis)
+        let matching=positions.filter { base.artists[$0].role==role }
+        let candidates=matching.isEmpty ? positions:matching
+        guard let slot=StyleMatch.axes.firstIndex(of:axis) else { return nil }
+        func strength(_ index:Int)->Int {
+            guard let row=known[base.artists[index].id],row.scores.count==12 else { return 70 }
+            return row.scores[slot]
+        }
+        guard let index=candidates.min(by:{ strength($0)<strength($1) }) else { return nil }
+        let old=base.artists[index].weight
+        let conflict = !FusionNames.issues(base.artists).isEmpty || hint.range(of:"冲突|过强|太重|过度|减弱|降低|压制|过浓|过硬",options:.regularExpression) != nil
+        let down=conflict || strength(index)<65 || old>1.35
+        var next=base
+        var value=min(5,max(0.05,old+(down ? -0.1:0.1)))
+        value=(value*100).rounded()/100
+        if abs(old-value)<0.005 { value=(old+(old<1 ? 0.1:-0.1)) }
+        next.artists[index].weight=value
+        next.parentID=base.id
+        next.id=UUID()
+        next.createdAt=Date()
+        next.name="定向微调 · "+axis
+        let delta=String(format:"%.2f → %.2f",old,value)
+        next.analysis="第 \(index+1) 位 · \(axis) · "+delta+(conflict ? " · 检查权重冲突":" · 固定其余画师和参数")
+        return next
     }
 }

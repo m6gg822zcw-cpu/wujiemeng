@@ -1048,7 +1048,7 @@ struct AtlasScan {
 
 extension BrowserEngine {
     // Start each topic from its own empty scroll position, including nested scrollers.
-    private func advanceAtlas(_ index:Int,total:Int) async throws -> String {
+    private func advanceAtlas(_ index:Int,total:Int,continuous:Bool=false) async throws -> String {
         let moved=try await javascript("""
         const cards=Array.from(document.querySelectorAll('article.card')).filter(c=>c.getBoundingClientRect().height>0);
         if(!cards.length)return 'end';
@@ -1070,10 +1070,10 @@ extension BrowserEngine {
           return 'next';
         }
         const delta=Math.max(1,box.clientHeight*.92);
-        const dest=Math.max(before+delta,max*index/Math.max(1,total-1));
+        const dest=continuous?before+delta:Math.max(before+delta,max*index/Math.max(1,total-1));
         box.scrollTo({top:Math.min(max,dest),behavior:'instant'});
         return 'scroll';
-        """,arguments:["index":index,"total":total])
+        """,arguments:["index":index,"total":total,"continuous":continuous])
         if moved as? String == "next" {
             let selector="[data-wujie-next-page='1']"
             await pointer.point(in:webView,at:selector,action:"下一页",scrollIntoView:true,dwell:true)
@@ -1824,5 +1824,142 @@ extension ArtistSample {
             if bare != target,FusionNames.known.contains(bare) { return false }
         }
         return true
+    }
+}
+
+struct VisualCard {
+    let key:String
+    let title:String
+    let image:UIImage
+}
+
+struct VisualWork {
+    let title:String
+    let prompt:String
+    let image:UIImage
+    let fingerprint:UInt64
+    var tags:[String] { ArtistLead.positive(prompt) }
+}
+
+extension BrowserEngine {
+    // The isolated world crops actual visible pixels, without giving the selector
+    // access to card titles, tags or HTML. Re-resolve the card before each click.
+    private static let visualRows = #"""
+    const box=document.querySelector('#lightbox.is-open:not([hidden])');
+    const root=box?[box]:Array.from(document.querySelectorAll('article.card'));
+    const vw=window.visualViewport?.width||innerWidth,vh=window.visualViewport?.height||innerHeight;
+    const results=[];
+    for(const card of root){
+        const button=card.querySelector('.card-detail-btn,.zoom-btn');
+        if(!box&&!button)continue;
+        const images=Array.from(card.querySelectorAll('img')).filter(img=>img.complete&&img.naturalWidth>=96&&img.naturalHeight>=96);
+        images.sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight);
+        for(const img of images) {
+            const r=img.getBoundingClientRect();
+            const x=Math.max(0,r.left),y=Math.max(0,r.top);
+            const w=Math.min(r.right,vw)-x,h=Math.min(r.bottom,vh)-y;
+            if(w<54||h<54||w*h<r.width*r.height*.45)continue;
+            const front=document.elementFromPoint(x+w/2,y+h/2);
+            if(!front||!card.contains(front))continue;
+            const text=sel=>card.querySelector(sel)?.textContent?.trim()||'';
+            const title=text(box?'#lightboxTitle':'.card-title');
+            const key=[card.dataset.id||'',title,text('.card-path'),text('.card-tags').slice(0,512),img.currentSrc||img.src].join('|');
+            results.push({key,title,id:button?.getAttribute('data-wujie-id')||'',x:x/vw,y:y/vh,w:w/vw,h:h/vh});
+            break;
+        }
+    }
+    return results.sort((a,b)=>a.y-b.y||a.x-b.x);
+    """#
+
+
+    private func visualPixels(detail:Bool) async throws -> [(VisualCard,String)] {
+        let listing=try await snapshot(visibleOnly:true)
+        guard listing["active"] as? Bool==detail else { throw StudioError("法典详情状态已变化") }
+        let shot=try await screenshot()
+        guard let pixels=shot.cgImage,let rows=try await javascript(Self.visualRows) as? [[String:Any]],
+              let expected=evidenceMoment else { throw StudioError("未取得法典作品") }
+        let now=try await moment(visual:true)
+        guard expected.sameScreen(as:now),now.imagesReady,!now.busy else { throw StudioError("法典已翻页，已丢弃旧图") }
+        var items=[(VisualCard,String)]()
+        for row in rows {
+            guard let raw=row["key"] as? String, let title=row["title"] as? String,
+                  let x=row["x"] as? Double,let y=row["y"] as? Double,
+                  let w=row["w"] as? Double,let h=row["h"] as? Double else { continue }
+            let size=CGSize(width:pixels.width,height:pixels.height)
+            let rect=CGRect(x:x*size.width,y:y*size.height,width:w*size.width,height:h*size.height).integral
+            guard let cropped=pixels.cropping(to:rect),min(cropped.width,cropped.height)>=80 else { continue }
+            let image=UIImage(cgImage:cropped)
+            let key=ModelCache.digest(Data(raw.utf8))
+            items.append((VisualCard(key:key,title:title,image:image),listing["positive"] as? String ?? ""))
+        }
+        return items
+    }
+
+    func prepareVisualBook(model:String) async throws {
+        guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("请先打开画师法典") }
+        attach()
+        _=try await waitForPage(PageExpectation(change:.display),stage:"等待法典界面")
+        _=try await javascript("""
+        for(const sel of ['#onboardingSkip','#resumePrompt [data-close]','#lightbox.is-open #lightboxClose']){
+            const el=document.querySelector(sel);if(el?.getClientRects().length)el.click();
+        }
+        """)
+        let current=try await waitForPage(PageExpectation(),stage:"等待画师作品")
+        let books=try await javascript("return Array.from(document.querySelector('#codexSelect')?.options||[]).filter(o=>!o.disabled).map(o=>o.textContent.trim())") as? [String] ?? []
+        guard let match=ArtistPool.preferredBook(books,model:model) else { throw StudioError("法典没有与当前底模匹配的分册") }
+        if current.book != match { try await selectCodex(match) }
+        let before=try await moment()
+        if !before.query.isEmpty {
+            _=try await javascript("""
+            const input=document.querySelector('#search');
+            input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));
+            """)
+            try begin(.search(""),before:before)
+            _=try await settle("清除法典检索词")
+        }
+        let ready=try await moment()
+        guard ready.book.contains(match),ready.query.isEmpty else { throw StudioError("法典分册或检索范围不匹配") }
+    }
+
+    func nextVisualScreen(index:Int,views:Int) async throws -> [VisualCard]? {
+        try Task.checkCancellation()
+        let prior=try await moment()
+        let move=try await advanceAtlas(index,total:views,continuous:true)
+        if move=="end" { return nil }
+        try begin(move=="top" ? .content:move=="scroll" ? .manualScroll:.page,before:prior)
+        let items=try await visualPixels(detail:false)
+        return items.map { $0.0 }
+    }
+
+    func inspectWork(_ chosen:VisualCard) async throws -> VisualWork {
+        guard webView.url?.host=="novelai.quicktagcloud.com" else { throw StudioError("法典地址变化") }
+        _=try await snapshot(visibleOnly:true)
+        let rows=try await javascript(Self.visualRows) as? [[String:Any]] ?? []
+        let matched=rows.first { row in
+            guard let raw=row["key"] as? String else { return false }
+            return ModelCache.digest(Data(raw.utf8))==chosen.key
+        }
+        guard let id=matched?["id"] as? String,!id.isEmpty,id.allSatisfy(\.isNumber) else { throw StudioError("原作品已移出视野，未使用旧编号") }
+        do {
+            try await click(id)
+            let details=try await visualPixels(detail:true)
+            guard let (art,prompt)=details.first,!prompt.isEmpty,!ArtistLead.positive(prompt).isEmpty else { throw StudioError("详情缺少已加载的作品或正面画师标签") }
+            let check=await Task.detached(priority:.userInitiated) { QualityCheck.scan(art.image,minimum:160) }.value
+            guard check.passed else { throw StudioError("详情图画质未通过") }
+            let work=VisualWork(title:art.title.isEmpty ? chosen.title:art.title,prompt:prompt,image:art.image,fingerprint:check.fingerprint)
+            try await closeVisualWork()
+            return work
+        } catch is CancellationError { throw CancellationError() }
+        catch { try? await closeVisualWork();throw error }
+    }
+
+    private func closeVisualWork() async throws {
+        guard (try await javascript("return !!document.querySelector('#lightbox.is-open')")) as? Bool==true else { return }
+        let prior=try await moment()
+        await pointer.point(in:webView,at:"#lightboxClose",action:"返回作品列表",dwell:true)
+        try Task.checkCancellation()
+        _=try await javascript("document.querySelector('#lightboxClose')?.click()")
+        try begin(.detail,before:prior)
+        _=try await settle("返回法典作品列表")
     }
 }

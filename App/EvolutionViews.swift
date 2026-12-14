@@ -7,17 +7,28 @@ struct EvolutionView:View {
     private var mode:Exploration { store.settings.evo.mode }
     var body:some View {
         Form {
+            Section("画师选择模式") {
+                ArtistModePicker(store:store)
+                Text(store.settings.evo.selection.note).font(.footnote).foregroundStyle(.secondary)
+            }
             FusionControls(store:store)
             DiscoveryControls(store:store)
+            StudyControls(store:store)
             Section("多源画师检索") {
+                if !store.settings.evo.atlasOnly {
                 Toggle("自动查法典和社区画师串",isOn:Binding(get:{ store.settings.evo.webDiscovery ?? true },set:{ store.settings.evo.webDiscovery=$0 }))
                 Toggle("缺少画风词时先看图提词",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
+                }
                 Toggle("允许单画师定稿",isOn:Binding(get:{ store.settings.evo.solo ?? false },set:{ store.settings.evo.solo=$0 }))
+                if !store.settings.evo.visualFirst {
                 Text("独立反推会查本机资料。法典检索按画风词查找同代社区配方，可与全网检索分别开关。启用 D 站后还会按风格查近期作品。同图授权单独管理。").font(.footnote).foregroundStyle(.secondary)
                 Text("标准或精细模式下，提词最多增加 1 次主模型识图请求，可能计费。节省或仅文字模式跳过。按融合模式选择互补画师，未匹配时补搜其他来源并换画师。反推须实测达标才能定稿，未指定复盘模型时由主模型对比原图与测图。").font(.footnote).foregroundStyle(.secondary)
+                }
             }
             Section("画师交叉核验") {
-                Toggle("独立反推时自动核验",isOn:$store.settings.evo.cross)
+                if store.settings.evo.visualFirst {
+                    Label("视觉选画师已开启独立核验",systemImage:"eye")
+                } else { Toggle("独立反推时自动核验",isOn:$store.settings.evo.cross) }
                 Picker("检索深度",selection:$store.settings.evo.mode) {
                     ForEach(Exploration.allCases,id:\.self) { level in Text(level.title).tag(level) }
                 }.pickerStyle(.segmented)
@@ -99,6 +110,7 @@ private struct ProfileList:View {
     private var models:[String] {
         var names=Set(store.state.images.map { $0.settings.naiModel })
         names.formUnion([Settings.full5,"nai-diffusion-4-5-full",store.settings.naiModel])
+        names.formUnion((store.state.studies ?? []).map(\.model))
         names.formUnion((store.state.assessments ?? []).map(\.model))
         return names.sorted()
     }
@@ -114,6 +126,9 @@ private struct ProfileList:View {
             ForEach(rows.filter{query.isEmpty || $0.tag.localizedCaseInsensitiveContains(query)}) { item in
                 NavigationLink {
                     List {
+                        if !item.studies.isEmpty {
+                            Section("独立样图") { ForEach(item.studies) { study in StudyArt(item:study) } }
+                        }
                         Section("仅供观察") {
                             Text("合格测图 \(item.uses) 张")
                             Text("常见风格 · "+item.common.prefix(8).map(LearningRules.label).joined(separator:"、"))
@@ -126,6 +141,7 @@ private struct ProfileList:View {
                         }
                         Section("近期样图核验") {
                             ForEach(item.matches) { row in
+                                Text(row.strongest).font(.subheadline.bold())
                                 Text(row.detail)
                                 Text(row.evidenceSources.map(\.label).joined(separator:" / ")).font(.caption)
                             }
@@ -255,6 +271,7 @@ private struct DiscoveryControls:View {
     private var options:EvolutionOptions { store.settings.evo }
     var body:some View {
         Section {
+            if !options.atlasOnly {
             Toggle(isOn:Binding(get:{ options.allowsSearch },set:{ store.settings.evo.publicSearch=$0 })) {
                 Label("允许模型全网检索",systemImage:"globe.asia.australia")
             }
@@ -267,8 +284,16 @@ private struct DiscoveryControls:View {
                 Text("自动模式先查必应，无可读结果时再查 DuckDuckGo。手机会将公开关键词发送到搜索引擎，并读取结果网页。搜索不附带参考图和 API 密钥，相关网页摘要可能发送给主模型。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            Toggle("按实测分数选择换人范围",isOn:Binding(get:{ options.adaptiveSwap ?? true },set:{ store.settings.evo.adaptiveSwap=$0 }))
-            if options.adaptiveSwap ?? true {
+            }
+            Picker("低分调整方式",selection:Binding(get:{ options.targeted ? 0:options.adaptiveSwap==true ? 2:1 },set:{ store.settings.evo.adaptiveSwap=$0==0 ? nil:($0==2) })) {
+                Text("定向微调").tag(0)
+                Text("单人替换").tag(1)
+                Text("按分数换人").tag(2)
+            }
+            if options.targeted {
+                Text("先只改一位未锁定画师的权重，以相同种子复测。仍有偏差时优先使用已核验的替补，缺人再按弱项查找，保留历史最佳配方。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if options.adaptiveSwap==true {
                 DisclosureGroup("低分时怎么换画师") {
                     LabeledContent("低于 60 分",value:"重选全部未锁定画师")
                     LabeledContent("60 至不足 78 分",value:"优先换约一半")
@@ -285,5 +310,71 @@ private struct DiscoveryControls:View {
             Text("多页检索需要更多时间，附带样图可能增加模型费用。模型调用和自动测图受下方预算约束。")
         }
         .disabled(store.busy)
+    }
+}
+
+struct ArtistModePicker:View {
+    @ObservedObject var store:StudioStore
+    var body:some View {
+        Picker("画师选择模式",selection:Binding(get:{ store.settings.evo.selection },set:{ store.settings.evo.picking=$0 })) {
+            ForEach(ArtistSelection.allCases,id:\.self) { choice in Text(choice.title).tag(choice) }
+        }.pickerStyle(.segmented).disabled(store.busy).accessibilityIdentifier("selectionMode")
+    }
+}
+
+private struct StudyControls:View {
+    @ObservedObject var store:StudioStore
+    @State private var confirm=false
+    private var options:EvolutionOptions { store.settings.evo }
+    var body:some View {
+        Section("单画师空跑") {
+            Toggle("缺少独立样图时补画",isOn:Binding(get:{ options.probeMissing ?? true },set:{ store.settings.evo.probeMissing=$0 }))
+            if options.probeMissing ?? true {
+                Stepper("每位 \(options.studyCount) 张",value:Binding(get:{ options.studyCount },set:{ store.settings.evo.perArtist=$0 }),in:1...3)
+                Stepper("每轮最多 \(options.studyLimit) 张",value:Binding(get:{ options.studyLimit },set:{ store.settings.evo.studyBudget=$0 }),in:0...30)
+                Toggle("同时放入测图画廊",isOn:Binding(get:{ options.showStudies ?? false },set:{ store.settings.evo.showStudies=$0 }))
+                Text("仅在核验时使用，固定当前底模、尺寸和参数。第一张用当前种子，后续依次加一。每张都会调用生图接口，计入测图预算，预留一张组合实测。官方 NAI 逐张确认。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if !options.grading { Label("综合检索需先开启自动核验",systemImage:"info.circle").font(.footnote) }
+            }
+            Toggle("保存并复用独立样图",isOn:Binding(get:{ options.useStudies },set:{ store.settings.evo.retainStudies=$0 }))
+            Text("启用缓存时，最多保留 160 张法典、作品来源与空跑样图。换参考图会重新评分。关闭记忆的任务不存取。")
+                .font(.footnote).foregroundStyle(.secondary)
+            if let saved=store.state.studies,!saved.isEmpty {
+                Button("清除本机独立样图（\(saved.count) 张）",role:.destructive) { confirm=true }
+                    .confirmationDialog("清除所有底模的独立样图和关联评分？画廊中的副本保留。",isPresented:$confirm) {
+                        Button("确认清除",role:.destructive) {
+                            guard !store.busy else { return }
+                            let items=store.state.studies ?? []
+                            store.state.studies=[]
+                            store.state.assessments=store.state.assessments?.filter { $0.referenceScope==nil }
+                            store.save()
+                            Task.detached(priority:.utility) {
+                                for item in items { if let url=item.url { try? FileManager.default.removeItem(at:url) } }
+                            }
+                        }
+                    }
+            }
+        }.disabled(store.busy)
+    }
+}
+
+private struct StudyArt:View {
+    let item:ArtistStudy
+    @State private var image:UIImage?
+    var body:some View {
+        VStack(alignment:.leading,spacing:6) {
+            if let image {
+                Image(uiImage:image).resizable().scaledToFit().frame(maxHeight:370).clipShape(RoundedRectangle(cornerRadius:12))
+            }
+            Label(item.source.label,systemImage:item.generated ? "paintbrush.pointed":"photo")
+                .font(.caption).foregroundStyle(.secondary)
+            Text(item.created,style:.date).font(.caption2).foregroundStyle(.secondary)
+        }
+        .task(id:item.id) {
+            guard let url=item.url else { return }
+            let decoded=await Task.detached(priority:.utility) { ImageLoader.load(url,limit:900) }.value
+            if !Task.isCancelled { image=decoded }
+        }.onDisappear { image=nil }
     }
 }
