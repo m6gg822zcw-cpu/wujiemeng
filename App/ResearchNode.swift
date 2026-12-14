@@ -2,6 +2,44 @@ import SwiftUI
 import WebKit
 import Network
 
+enum NodeTestSite: CaseIterable, Sendable {
+    case atlas, bing
+    var label: String { self == .atlas ? "法典" : "必应" }
+    var url: URL { URL(string: self == .atlas ? Settings.atlas : "https://www.bing.com/")! }
+    var authority: String { url.host! + ":443" }
+
+    private enum Event: Sendable {
+        case completed(NodeTestSite, String?)
+        case expired
+    }
+
+    // The deadline is shared by the two checks. Cancelling the sibling also cancels its URLSession task.
+    static func firstVerified(timeout: Duration = .seconds(12),
+                              check: @escaping @Sendable (NodeTestSite) async -> String?) async throws
+        -> (winner: NodeTestSite?, issues: [String]) {
+        try Task.checkCancellation()
+        return try await withThrowingTaskGroup(of: Event.self,
+            returning: (winner: NodeTestSite?, issues: [String]).self) { group in
+            defer { group.cancelAll() }
+            for site in allCases {
+                group.addTask { .completed(site, await check(site)) }
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                return .expired
+            }
+            var failures = [NodeTestSite: String]()
+            while failures.count < allCases.count, let event = try await group.next() {
+                try Task.checkCancellation()
+                guard case let .completed(site, issue) = event else { break }
+                guard let issue else { return (site, []) }
+                failures[site] = issue
+            }
+            return (nil, allCases.map { $0.label + " " + (failures[$0] ?? "超时") })
+        }
+    }
+}
+
 @MainActor final class ResearchNode: ObservableObject {
     static let shared = ResearchNode()
     private let storageKey = "studio.research-node.v1"
@@ -28,13 +66,19 @@ import Network
         }
     }
 
-    func activate(_ input: ResearchAddress, test: Bool = true) async throws {
+    @discardableResult
+    func activate(_ input: ResearchAddress, test: Bool = true,
+                  progress: @escaping (String) -> Void = { _ in }) async throws -> String {
         let next = try input.checked()
+        if test, next == address, let tunnel, let route, tunnel.counters.forwarded {
+            return try await Self.probe(route, tunnel: tunnel, progress: progress)
+        }
         let candidate = try ResearchTunnel(next)
         do {
             let proposed = try await candidate.start()
+            var report = ""
             if test {
-                try await Self.probe(proposed, tunnel: candidate)
+                report = try await Self.probe(proposed, tunnel: candidate, progress: progress)
             }
             try Task.checkCancellation()
             let data = try JSONEncoder().encode(next)
@@ -45,6 +89,7 @@ import Network
             startupError = ""
             UserDefaults.standard.set(data, forKey: storageKey)
             previous?.stop()
+            return report
         } catch {
             candidate.stop()
             throw error
@@ -62,32 +107,67 @@ import Network
 
     func suspend() { tunnel?.suspend() }
 
-    static func probe(_ route: ResearchRoute, tunnel: ResearchTunnel) async throws {
+    @discardableResult
+    static func probe(_ route: ResearchRoute, tunnel: ResearchTunnel,
+                      progress: @escaping (String) -> Void = { _ in }) async throws -> String {
         let config = URLSessionConfiguration.ephemeral
         config.proxyConfigurations = [route.configuration]
-        config.timeoutIntervalForRequest = 23
-        config.timeoutIntervalForResource = 28
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 12
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
         config.httpShouldSetCookies = false
+        config.waitsForConnectivity = false
         let session = URLSession(configuration: config, delegate: DanRedirectPolicy(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        // This domain is deliberately rejected before DNS. A rejection from our SSH
-        // child proves that iOS selected the relay, even where direct internet works.
-        let baseline = tunnel.counters.denied
-        _ = try? await session.data(from: URL(string: "https://check.wujiemeng.invalid/")!)
-        try Task.checkCancellation()
-        guard tunnel.counters.denied > baseline else {
-            let issue = tunnel.counters.failure
-            throw StudioError(issue.isEmpty ? "检索隧道未接通，请核对服务器配对和 SSH 入口" : issue)
+
+        let initial = tunnel.counters
+        let initialTime = ProcessInfo.processInfo.systemUptime
+        let monitor = Task { @MainActor in
+            var last = ""
+            while !Task.isCancelled {
+                let state = tunnel.counters
+                let stage: String
+                if state.forwarded { stage = "已通过 SSH 配对，正在验证法典和必应" }
+                else if state.connected { stage = "正在核对主机指纹和设备公钥" }
+                else { stage = "正在连接 SSH 服务器" }
+                let seconds = Int(ProcessInfo.processInfo.systemUptime - initialTime)
+                let text = stage + " · \(seconds) 秒"
+                if text != last { progress(text); last = text }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
         }
-        for site in [Settings.atlas, "https://www.bing.com/"] {
-            try Task.checkCancellation()
-            var request = URLRequest(url: URL(string: site)!)
+        defer { monitor.cancel() }
+
+        let result = try await NodeTestSite.firstVerified { site in
+            var request = URLRequest(url: site.url)
             request.httpMethod = "HEAD"
-            if let (_, response) = try? await session.data(for: request),
-               let http = response as? HTTPURLResponse, (200...399).contains(http.statusCode),
-               tunnel.counters.accepted > 0 { return }
+            do {
+                let (_, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { return "响应格式错误" }
+                guard (200...399).contains(http.statusCode) else { return "HTTP \(http.statusCode)" }
+                let count = tunnel.counters.verified[site.authority, default: 0]
+                guard count > initial.verified[site.authority, default: 0] else { return "未收到节点确认" }
+                return nil
+            } catch let error as URLError where error.code == .timedOut {
+                return "超时"
+            } catch {
+                return "未接通"
+            }
         }
-        throw StudioError("SSH 已接通，但法典和搜索站点都未通过 HTTPS 检查，请检查服务器出口")
+        try Task.checkCancellation()
+        let ms = Int((ProcessInfo.processInfo.systemUptime - initialTime) * 1000)
+        if let site = result.winner { return "\(site.label)经节点验证成功 · \(ms) 毫秒" }
+
+        let state = tunnel.counters
+        if !state.connected {
+            throw StudioError("SSH 连接失败，请核对主机和外部 SSH 端口 · \(ms) 毫秒")
+        }
+        if !state.forwarded {
+            let reason = state.failure.isEmpty ? "请检查设备公钥配对和服务器节点服务" : state.failure
+            throw StudioError("SSH 验证或转发失败 · " + reason)
+        }
+        throw StudioError("SSH 已接通 · " + result.issues.joined(separator:" · "))
     }
 
     func apply(to config: WKWebViewConfiguration) {
@@ -150,7 +230,7 @@ struct ResearchNodeSettings: View {
                 if let saved = savedSSH {
                     Button("填入私有反推服务器的地址和指纹") { useServer(saved) }
                 }
-            }
+            }.disabled(pending != nil)
             Section("SSH 节点 · wujie-web") {
                 TextField("主机名或 IP", text: $address.host)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -161,22 +241,35 @@ struct ResearchNodeSettings: View {
                 }
                 TextField("主机指纹 SHA256:…", text: $address.fingerprint, axis: .vertical)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-            }
+            }.disabled(pending != nil)
             Section {
-                Button("测试并启用节点") {
-                    let input = address
-                    report = "正在核对 SSH 指纹、设备配对和网页连接…"
-                    pending = Task {
-                        defer { pending = nil }
-                        do {
-                            try await node.activate(input)
-                            report = "已通过 SSH 和 HTTPS 检查，检索节点已启用。"
-                        } catch {
-                            if !Task.isCancelled { report = error.localizedDescription }
+                if let pending {
+                    HStack {
+                        ProgressView()
+                        Spacer()
+                        Button("取消测试") {
+                            pending.cancel()
+                            report = "测试已取消"
                         }
                     }
-                }.accessibilityIdentifier("enableResearchNode")
-                if node.enabled {
+                } else {
+                    Button("测试并启用节点") {
+                        let input = address
+                        report = "正在建立本机连接…"
+                        pending = Task {
+                            defer { pending = nil }
+                            do {
+                                let result = try await node.activate(input) { message in
+                                    report = message
+                                }
+                                report = "已启用 · " + result
+                            } catch {
+                                report = Task.isCancelled ? "测试已取消" : error.localizedDescription
+                            }
+                        }
+                    }.accessibilityIdentifier("enableResearchNode")
+                }
+                if node.enabled && pending == nil {
                     Button("关闭节点，恢复直连") {
                         node.deactivate()
                         report = "已恢复直连。"
@@ -187,7 +280,7 @@ struct ResearchNodeSettings: View {
                 Text("启用后，节点不可用时会报告错误。切换线路会关闭已打开的检索页面。")
             }
         }
-        .disabled(pending != nil || store.busy)
+        .disabled(store.busy)
         .navigationTitle("检索节点")
         .onAppear {
             guard !initialized else { return }

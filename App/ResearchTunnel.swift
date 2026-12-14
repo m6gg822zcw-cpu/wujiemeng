@@ -52,6 +52,26 @@ final class ResearchTunnel: @unchecked Sendable {
         var accepted = 0
         var denied = 0
         var failure = ""
+        var connected = false
+        var forwarded = false
+        // Only the two built-in test hosts need per-destination confirmation.
+        var verified = [String: Int]()
+
+        mutating func record(_ response: String, target: String) {
+            if response.hasPrefix("HTTP/1.1 200 ") {
+                accepted += 1
+                failure = ""
+                if NodeTestSite.allCases.contains(where: { $0.authority == target }),
+                   response.lowercased().contains("\r\nx-wujie-node: 1\r\n") {
+                    verified[target, default: 0] += 1
+                }
+            } else if response.hasPrefix("HTTP/1.1 403 ") {
+                denied += 1
+                failure = "节点拒绝了该目标地址"
+            } else {
+                failure = "服务器连接目标网站失败"
+            }
+        }
     }
     private static let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     private let loop = ResearchTunnel.group.next()
@@ -104,6 +124,7 @@ final class ResearchTunnel: @unchecked Sendable {
         loop.execute { self.disconnect() }
     }
     private func disconnect() {
+        stats.withLock { $0.connected = false; $0.forwarded = false }
         for channel in Array(clients.values) { channel.close(promise: nil) }
         clients.removeAll()
         parent?.whenSuccess { $0.close(promise: nil) }
@@ -112,6 +133,11 @@ final class ResearchTunnel: @unchecked Sendable {
 
     private func connection() -> EventLoopFuture<Channel> {
         if let parent { return parent }
+        stats.withLock {
+            $0.connected = false
+            $0.forwarded = false
+            $0.failure = ""
+        }
         let future = ClientBootstrap(group: loop).connectTimeout(.seconds(10))
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
@@ -127,6 +153,7 @@ final class ResearchTunnel: @unchecked Sendable {
             if self?.parent === future { self?.parent = nil }
         }
         future.whenSuccess { [weak self] channel in
+            if self?.parent === future { self?.stats.withLock { $0.connected = true } }
             channel.closeFuture.whenComplete { [weak self] _ in
                 if self?.parent === future { self?.parent = nil }
             }
@@ -137,16 +164,8 @@ final class ResearchTunnel: @unchecked Sendable {
     fileprivate func failure(_ message: String) {
         stats.withLock { $0.failure = message }
     }
-    fileprivate func response(_ status: String) {
-        stats.withLock { value in
-            if status.hasPrefix("HTTP/1.1 200 ") {
-                value.accepted += 1
-                value.failure = ""
-            } else if status.hasPrefix("HTTP/1.1 403 ") {
-                value.denied += 1
-                value.failure = "节点拒绝了该目标地址"
-            } else { value.failure = "服务器连接目标网站失败" }
-        }
+    fileprivate func response(_ status: String, target: String) {
+        stats.withLock { $0.record(status, target: target) }
     }
     fileprivate func open(_ local: Channel, target: String, front: ConnectReader) {
         connection().whenComplete { result in
@@ -160,7 +179,7 @@ final class ResearchTunnel: @unchecked Sendable {
                                                              originatorAddress: origin)
                 handler.createChannel(promise, channelType: .directTCPIP(destination)) { remote, _ in
                     remote.pipeline.addHandler(TunnelBytes()).flatMap {
-                        remote.pipeline.addHandler(NodeReply(local: local, owner: self))
+                        remote.pipeline.addHandler(NodeReply(local: local, owner: self, target: target))
                     }
                 }
                 promise.futureResult.whenComplete { opened in
@@ -170,6 +189,7 @@ final class ResearchTunnel: @unchecked Sendable {
                         local.close(promise: nil)
                     case .success(let remote):
                         guard local.isActive, !self.stopped else { remote.close(promise: nil); return }
+                        self.stats.withLock { $0.forwarded = true }
                         front.remote = remote
                         // Recreate the CONNECT line. Never forward local proxy credentials.
                         let head = "CONNECT \(target) HTTP/1.1\r\nHost: \(target)\r\n\r\n"
@@ -275,18 +295,20 @@ private final class NodeReply: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     let local: Channel
     let owner: ResearchTunnel
+    let target: String
     private var header = Data()
     private var ready = false
-    init(local: Channel, owner: ResearchTunnel) {
+    init(local: Channel, owner: ResearchTunnel, target: String) {
         self.local = local
         self.owner = owner
+        self.target = target
     }
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let buffer = unwrapInboundIn(data)
         if !ready {
             header.append(contentsOf: buffer.readableBytesView.prefix(1024))
-            if header.range(of: Data("\r\n\r\n".utf8)) != nil {
-                owner.response(String(decoding: header.prefix(96), as: UTF8.self))
+            if let end = header.range(of: Data("\r\n\r\n".utf8)) {
+                owner.response(String(decoding: header[..<end.upperBound], as: UTF8.self), target: target)
                 header.removeAll()
                 ready = true
             } else if header.count >= 1024 {

@@ -1005,6 +1005,53 @@ final class ArtistSourceTests: XCTestCase {
 }
 
 final class PrivateInferenceTests: XCTestCase {
+    func testNodeProbeFastWebsiteWinsAndStalledRequestIsCancelled() async throws {
+        let started = ContinuousClock.now
+        let result = try await NodeTestSite.firstVerified(timeout:.seconds(3)) { site in
+            if site == .atlas {
+                try? await Task.sleep(for:.seconds(8))
+                return "超时"
+            }
+            return nil
+        }
+        XCTAssertEqual(result.winner, .bing)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(2))
+    }
+
+    func testNodeProbeSharedDeadlineAndCancellation() async throws {
+        let start = ContinuousClock.now
+        let result = try await NodeTestSite.firstVerified(timeout:.milliseconds(180)) { site in
+            if site == .bing { return "HTTP 403" }
+            try? await Task.sleep(for:.seconds(6))
+            return nil
+        }
+        XCTAssertNil(result.winner)
+        XCTAssertEqual(result.issues, ["法典 超时","必应 HTTP 403"])
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+        let task = Task {
+            try await NodeTestSite.firstVerified { _ in
+                try? await Task.sleep(for:.seconds(6))
+                return nil
+            }
+        }
+        try await Task.sleep(for:.milliseconds(70))
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled node verification succeeded")
+        } catch is CancellationError {}
+    }
+
+    func testNodeConfirmationBindsToTheSameWebsiteAndRelay() {
+        var counters = ResearchTunnel.Counters()
+        let target = NodeTestSite.atlas.authority
+        counters.record("HTTP/1.1 200 Connection Established\r\n\r\n",target:target)
+        counters.record("HTTP/1.1 403 Forbidden\r\nX-Wujie-Node: 1\r\n\r\n",target:target)
+        XCTAssertTrue(counters.verified.isEmpty)
+        counters.record("HTTP/1.1 200 Connection Established\r\nX-Wujie-Node: 1\r\n\r\n",target:target)
+        XCTAssertEqual(counters.verified,[target:1])
+    }
+
     @MainActor func testResearchNodeSSHWithURLSessionAndWebKit() async throws {
         let url = try XCTUnwrap(Bundle(for:Self.self).url(forResource:"InferenceCI",withExtension:"json"))
         let fixture = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:url))
@@ -1018,6 +1065,12 @@ final class PrivateInferenceTests: XCTestCase {
         defer { tunnel.stop() }
         let route = try await tunnel.start()
         XCTAssertFalse(route.configuration.allowFailover)
+        let coldStarted = ContinuousClock.now
+        let proof = try await ResearchNode.probe(route,tunnel:tunnel)
+        XCTAssertLessThan(ContinuousClock.now - coldStarted,.seconds(14))
+        XCTAssertFalse(tunnel.counters.verified.isEmpty)
+        XCTAssertEqual(tunnel.counters.denied,0)
+        print("NODE_COLD_PROBE", proof)
         let deniedURL = try XCTUnwrap(URL(string:"https://check.wujiemeng.invalid/"))
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCredentialStorage = nil
@@ -1041,7 +1094,8 @@ final class PrivateInferenceTests: XCTestCase {
         defer { direct.invalidateAndCancel() }
         XCTAssertFalse(session === direct)
         XCTAssertTrue(direct.configuration.proxyConfigurations.isEmpty)
-        try await ResearchNode.probe(route,tunnel:tunnel)
+        let warm = try await ResearchNode.probe(route,tunnel:tunnel)
+        print("NODE_WARM_PROBE", warm)
         XCTAssertGreaterThan(tunnel.counters.accepted,0)
         let baseline = tunnel.counters.accepted
         let browser = BrowserEngine {
