@@ -107,7 +107,7 @@ extension Recipe {
     }
 }
 
-struct GenerationParameters: Codable {
+struct GenerationParameters: Codable, Equatable {
     var width: Int
     var height: Int
     var steps: Int
@@ -176,6 +176,7 @@ struct SavedState: Codable {
     var assessments: [StyleMatch]?
     var studies:[ArtistStudy]?
     var lab:LabRun?
+    var parkedLabs:[String:LabRun]?
     var localTrials:[TrialMemory]?
     var formulaEffects:[FormulaEffect]?
 }

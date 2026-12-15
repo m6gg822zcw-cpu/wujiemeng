@@ -6,6 +6,9 @@ struct LabRun:Codable {
     var reference,goal,controls:String
     var scene:String
     var recovery:RepairState?
+    var originalParameters:GenerationParameters?
+    var originalModel:String?
+    var refining:Bool?
     var activeSeed:UInt32?
     var styleProgress:String?
     var contentProgress:String?
@@ -287,8 +290,12 @@ extension StudioStore {
         guard let id else { return nil }
         return state.images.first { $0.id==id }
     }
+    var selectedLab:LabRun? {
+        if let id=currentRecipeID { return state.progress(for:id) }
+        return state.lab
+    }
     var matchingLab:LabRun? {
-        guard let run=state.lab,run.compatible(settings,reference:proofDigest,goal:goal) else { return nil }
+        guard let run=selectedLab,run.compatible(settings,reference:proofDigest,goal:goal) else { return nil }
         return run
     }
     func labProof(_ image:TestImage,draft:Recipe,prompt:String,active:Settings)->Bool {
@@ -309,7 +316,7 @@ extension StudioStore {
         return active.seed==image.seed
     }
     func checkpoint(_ run:LabRun) {
-        state.lab=run
+        state.activate(run)
         save()
     }
     func saveWinner(_ run:LabRun)throws {
@@ -328,3 +335,164 @@ extension StudioStore {
     }
 }
 
+
+// Keep the foreground slot for pending receipts and older saves. A checkpoint
+// belongs to exactly one recipe, even when two jobs share the same photograph.
+extension SavedState {
+    func progress(for id:UUID)->LabRun? {
+        if let lab,lab.id==id {return lab}
+        guard let saved=parkedLabs?[id.uuidString],saved.id==id else {return nil}
+        return saved
+    }
+    mutating func activate(_ next:LabRun) {
+        if let old=lab,old.id != next.id {
+            if parkedLabs==nil {parkedLabs=[:]}
+            parkedLabs?[old.id.uuidString]=old
+        }
+        if parkedLabs?[next.id.uuidString] != nil {parkedLabs?[next.id.uuidString]=nil}
+        lab=next
+    }
+    mutating func forgetLabs(_ ids:Set<UUID>) {
+        if let current=lab,ids.contains(current.id) {lab=nil}
+        for id in ids {parkedLabs?[id.uuidString]=nil}
+    }
+    var labReferences:Set<String> {
+        var values=Set(parkedLabs?.values.map(\.reference) ?? [])
+        if let lab {values.insert(lab.reference)}
+        return values
+    }
+}
+
+extension LabRun {
+    mutating func rememberInputs(_ s:Settings) {
+        originalModel=s.naiModel
+        originalParameters=GenerationParameters(width:s.width,height:s.height,steps:s.steps,scale:s.scale,
+            sampler:s.sampler,seed:s.seed,rescale:s.cfgRescale ?? 0)
+    }
+    func restoring(_ active:Settings,baseline image:TestImage?)throws->Settings {
+        var copy=active
+        if let originalModel,let originalParameters {
+            copy.naiModel=originalModel
+            copy=try originalParameters.applying(to:copy)
+        } else if let image,image.trial?.run==id,image.trial?.kind=="baseline" {
+            copy.naiModel=image.settings.naiModel
+            copy.cfgRescale=image.settings.cfgRescale
+            if let p=image.recipe.parameters {copy=try p.applying(to:copy)}
+        }
+        guard try Self.controls(copy)==controls else {
+            throw StudioError("请核对原任务的生图地址和参数。没有更换连接或新建任务。")
+        }
+        return copy
+    }
+}
+
+extension StudioStore {
+    // Older releases retained just one LabRun. Rebuild only from measured
+    // trials on this exact source, recipe, provider and generation setup.
+    func recoverTrials(for draft:Recipe)throws->LabRun {
+        let unavailable=StudioError("找不到这份配方对应的实测进度。请核对原图和参数，或明确选择重新建立基准。")
+        guard let digest=proofDigest else {throw unavailable}
+        let rows=state.images.filter { $0.recipe.id==draft.id && $0.proofReference==digest }
+            .sorted { $0.createdAt<$1.createdAt }
+        let controls=try LabRun.controls(settings)
+        let prompt=try PromptBuilder.build(draft,library:state.artists)
+        guard !rows.isEmpty,rows.allSatisfy({ photo in
+            var normalized=photo.settings
+            normalized.seed=settings.seed
+            return photo.trial?.run==draft.id && photo.trial?.grade.valid==true &&
+                photo.seed==photo.settings.seed && photo.usableForAnalysis &&
+                (try? LabRun.controls(normalized))==controls &&
+                photo.comparisonKey==FusionReview.key(photo,reference:digest)
+        }),let best=rows.last(where:{$0.trial?.kept==true && $0.prompt==prompt &&
+                    $0.negative==draft.negative && $0.seed==draft.parameters?.seed}),
+            let trial=best.trial else {throw unavailable}
+        var run=LabRun(id:draft.id,reference:digest,goal:goal,controls:controls,scene:best.recipe.scene)
+        run.rememberInputs(settings)
+        run.method=settings.reproduction ?? .progressive
+        run.best=best.id
+        run.current=best.id
+        run.baseline=rows.first(where:{$0.trial?.kind=="baseline"})?.id
+        run.activeSeed=best.seed
+        run.history=rows.map(\.id)
+        run.tries=rows.count
+        run.keys=Set(rows.compactMap{$0.trial?.key})
+        run.testedSeed=Set(rows.compactMap{$0.trial?.confirmation==nil ? nil:$0.trial?.key})
+        run.frozen=trial.grade.ready
+        run.layers=best.recipe.styleEvidence?.layers
+        run.features=run.layers?.summary ?? ""
+        run.verified=best.recipe.styleEvidence?.verified ?? [:]
+        run.words=best.recipe.styleEvidence?.techniqueTags ?? []
+        let ids=Set(rows.flatMap{$0.recipe.artists.map(\.id)})
+        run.options=state.artists.filter{ids.contains($0.id)}
+        run.collect(rows.compactMap{$0.recipe.formula})
+        run.locked=Set(draft.artists.filter{$0.locked==true}.map(\.id))
+        run.skipLearning=rows.contains{$0.excludeFromLearning==true}
+        run.detail=trial.grade.reason
+        run.status="从本机实测记录恢复 · \(rows.count) 轮"
+        return run
+    }
+
+    func checkedContinuation(optimizing:Bool,allowAdjustment:Bool=false)throws->LabRun {
+        let saved:LabRun
+        if let selectedLab {saved=selectedLab}
+        else if optimizing,let recipe {saved=try recoverTrials(for:recipe)}
+        else {throw StudioError("没有可继续的任务，未提交生图")}
+        guard saved.compatible(settings,reference:proofDigest,goal:goal) else {
+            throw StudioError("原图、目标或生图参数已变化。请先恢复这份配方的原任务设置。")
+        }
+        guard !saved.blocked else {throw StudioError("上次请求结果未知，请在试验面板核对，未重复提交。")}
+        guard !saved.finished || optimizing else {throw StudioError("本次实测已结束，请选择继续优化")}
+        guard !optimizing || saved.pending != nil || (saved.tries>0 && !saved.history.isEmpty) else {
+            throw StudioError("没有可恢复的实测轮次，未重新建立基准。")
+        }
+        var next=saved
+        if let pending=next.pending {
+            guard pending.recipe.id==next.id else {throw StudioError("待处理任务与配方不一致")}
+            if let id=pending.image {
+                guard let image=labImage(id),image.recipe.id==next.id,image.proofReference==next.reference,
+                      image.usableForAnalysis,image.trial==nil,
+                      (try? LabStep.make(image.recipe,"","",state.artists))?.key==pending.key,
+                      FileManager.default.fileExists(atPath:Disk.imageURL(image.file).path) else {
+                    throw StudioError("待复盘图片缺失或不匹配，请在历史中回退。")
+                }
+            }
+        }
+        if let id=next.best {
+            guard let best=labImage(id),best.recipe.id==next.id,best.trial?.run==next.id,
+                  best.trial?.grade.valid==true,best.proofReference==next.reference,
+                  best.usableForAnalysis,next.history.contains(id),
+                  FileManager.default.fileExists(atPath:Disk.imageURL(best.file).path) else {
+                throw StudioError("历史最佳图缺失或不匹配，请从试验历史回退到有效轮次。")
+            }
+            if let draft=recipe,draft.id==next.id {
+                guard try PromptBuilder.build(draft,library:state.artists)==best.prompt,
+                      draft.negative==best.negative,draft.targetImageModel==best.recipe.targetImageModel,
+                      draft.parameters==best.recipe.parameters else {
+                    throw StudioError("配方已有手动修改，未覆盖。请保留修改或从试验历史恢复原配方。")
+                }
+            }
+            if optimizing && next.pending==nil {
+                let styled=best.recipe.formula != nil || !best.recipe.style.isEmpty || !best.recipe.artists.isEmpty
+                if next.strategy == .exact && styled {
+                    guard allowAdjustment else {throw StudioError("原方复现已锁定，请确认允许局部微调。")}
+                    next.method = .progressive
+                }
+                if next.frozen && styled && next.mode(for:best.recipe) == .locked {
+                    throw StudioError("原方已锁定，请先在配方保护级别选择局部解锁。")
+                }
+                next.refining=next.frozen && styled && next.priority==nil && (next.pinned==nil || next.pinned==best.recipe.formula?.id)
+                next.current=best.id
+                next.scene=best.recipe.scene
+                next.activeSeed=best.seed
+                next.detail=best.trial?.grade.reason ?? next.detail
+                if saved.finished {next.misses=0}
+            }
+        } else if next.frozen || next.finished {
+            throw StudioError("没有可用的历史最佳图，请选择仍保留的轮次。")
+        }
+        next.prepareReplan()
+        next.finished=false
+        next.rememberInputs(settings)
+        return next
+    }
+}

@@ -111,6 +111,7 @@ enum Disk {
     @Published var inferenceReport: InferenceResult?
     @Published var danTrace:DanTrace?
     func replaceReference(_ image: UIImage?) {
+        if let digest=proofDigest,state.labReferences.contains(digest) {writer.keepLabPhoto(digest)}
         if reference != nil {preferredFormula=nil}
         danTrace=nil
         referenceRevision = UUID()
@@ -241,7 +242,9 @@ enum Disk {
         guard writable, !busy else { throw StudioError("当前无法删除配方") }
         var updated = state
         updated.recipes.removeAll { $0.id == id }
+        updated.forgetLabs([id])
         try writer.commitDeletion(updated, image: nil)
+        discardUnusedReferences(previous:state,updated:updated)
         state = updated
         if currentRecipeID == id { currentRecipeID = state.recipes.first?.id }
     }
@@ -267,12 +270,14 @@ enum Disk {
         var updated = state
         let removed = Set(updated.images.filter { images.contains($0.id) }.map(\.file))
         updated.recipes.removeAll { recipes.contains($0.id) }
+        updated.forgetLabs(recipes)
         updated.images.removeAll { images.contains($0.id) }
         let orphaned = removed.subtracting(updated.images.map(\.file))
         guard orphaned.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }) else {
             throw StudioError("图片路径无效")
         }
         try await writer.commitBatch(updated, images: orphaned.map(Disk.imageURL))
+        if !recipes.isEmpty { discardUnusedReferences(previous:state,updated:updated) }
         state = updated
         if let currentRecipeID, recipes.contains(currentRecipeID) { self.currentRecipeID = updated.recipes.first?.id }
     }
@@ -314,5 +319,62 @@ enum Disk {
         state = merged
         currentRecipeID = state.recipes.first?.id
         save()
+    }
+}
+
+// Archive the original bytes only on switching photos. Re-encoding the
+// restored JPEG would change the reference digest on every relaunch.
+extension Disk {
+    static func labPhoto(_ digest:String)->URL? {
+        guard digest.count==64,digest.allSatisfy({$0.isHexDigit}) else {return nil}
+        return root.appendingPathComponent("lab-"+digest+".jpg")
+    }
+    static func readLabPhoto(_ digest:String)throws->Data {
+        guard let url=labPhoto(digest) else {throw StudioError("原图标识无效")}
+        for file in [url,imageURL("source-"+digest+".jpg"),root.appendingPathComponent("reference.jpg")] {
+            if let data=try? Data(contentsOf:file),ModelCache.digest(data)==digest {return data}
+        }
+        throw StudioError("原图未保留，请重新选择相同的原图，再选回这份配方。")
+    }
+}
+
+extension StudioStore {
+    private func discardUnusedReferences(previous:SavedState,updated:SavedState) {
+        for digest in previous.labReferences.subtracting(updated.labReferences) {
+            if let file=Disk.labPhoto(digest) {try? FileManager.default.removeItem(at:file)}
+        }
+    }
+
+    func restoreLabInputs(_ run:LabRun) async throws {
+        guard !busy,currentRecipeID==run.id,state.progress(for:run.id) != nil else {
+            throw StudioError("请先选择要恢复的配方。")
+        }
+        let next=try run.restoring(settings,baseline:labImage(run.baseline))
+        let old=referenceRevision
+        busy=true
+        defer {busy=false}
+        if reference==nil || proofDigest != run.reference {
+            await flush()
+            let data=try await Task.detached(priority:.userInitiated) {
+                try Disk.readLabPhoto(run.reference)
+            }.value
+            guard referenceRevision==old,currentRecipeID==run.id,let image=UIImage(data:data) else {
+                throw StudioError("参考图已变化，请重新核对。")
+            }
+            if let digest=proofDigest,state.labReferences.contains(digest) {writer.keepLabPhoto(digest)}
+            referenceRevision=UUID()
+            preferredFormula=nil
+            learning.reset()
+            inferenceReport=nil
+            danTrace=nil
+            proofDigest=run.reference
+            reference=image
+            writer.reference(image,original:data)
+        }
+        settings=next
+        goal=run.goal
+        currentRecipeID=run.id
+        checkpoint(run)
+        await flush()
     }
 }

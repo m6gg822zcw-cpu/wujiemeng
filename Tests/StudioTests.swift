@@ -5045,3 +5045,175 @@ extension RecipeWorkflowTests {
     }
 }
 
+
+final class RecipeContinuationTests:XCTestCase {
+    func testLegacyForegroundAndTwoParkedRunsStayIsolated() throws {
+        var a=LabRun(reference:"same",goal:"",controls:"same",scene:"first")
+        a.words=["rim light"];a.keys=["x"];a.history=[UUID()];a.finished=true
+        a.options=[ArtistRecord(tag:"one",source:"local",evidence:"verified",note:"")]
+        let b=LabRun(reference:"same",goal:"",controls:"same",scene:"second")
+        let c=LabRun(reference:"other",goal:"",controls:"same",scene:"third")
+        let data=try JSONEncoder().encode(SavedState(lab:a))
+        XCTAssertFalse(String(decoding:data,as:UTF8.self).contains("parkedLabs"))
+        var state=try JSONDecoder().decode(SavedState.self,from:data)
+        state.activate(b);state.activate(c)
+        state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(state))
+        let prior=try XCTUnwrap(state.progress(for:a.id))
+        XCTAssertTrue(prior.finished)
+        XCTAssertEqual(prior.keys,a.keys)
+        XCTAssertEqual(prior.history,a.history)
+        XCTAssertEqual(prior.words,a.words)
+        XCTAssertEqual(prior.options.first?.tag,"one")
+        state.activate(prior)
+        XCTAssertEqual(state.parkedLabs?.count,2)
+        XCTAssertEqual(state.progress(for:b.id)?.scene,"second")
+        state.forgetLabs([a.id,c.id])
+        XCTAssertNil(state.lab)
+        XCTAssertNil(state.progress(for:c.id))
+        XCTAssertEqual(state.labReferences,["same"])
+        XCTAssertEqual(state.progress(for:b.id)?.scene,"second")
+    }
+
+    func testRestoreKeepsCurrentBudgetsAndNeverReplacesEndpoint() throws {
+        var settings=Settings()
+        settings.seed=87;settings.width=960;settings.height=1280
+        var task=LabRun(reference:"x",goal:"a",controls:try LabRun.controls(settings),scene:"x")
+        task.rememberInputs(settings)
+        var changed=settings
+        changed.seed=999;changed.width=1024;changed.maxImages=1;changed.maxTokens=0
+        let resumed=try task.restoring(changed,baseline:nil)
+        XCTAssertEqual(resumed.seed,settings.seed)
+        XCTAssertEqual(resumed.width,960)
+        XCTAssertEqual(resumed.maxImages,1)
+        XCTAssertTrue(task.compatible(resumed,reference:"x",goal:"a"))
+        changed.naiBase="https://other.example.org"
+        XCTAssertThrowsError(try task.restoring(changed,baseline:nil))
+    }
+
+    @MainActor func testUnresolvedRequestIsNeverConvertedToNewTask() throws {
+        let store=StudioStore()
+        let selection=store.currentRecipeID,goal=store.goal
+        defer {store.currentRecipeID=selection;store.goal=goal}
+        store.replaceReference(qualityFixture())
+        let digest=try XCTUnwrap(store.proofDigest)
+        var a=LabRun(reference:digest,goal:store.goal,controls:try LabRun.controls(store.settings),scene:"coat")
+        let draft=LabCompiler.base(a,settings:store.settings)
+        a.pending=try LabStep.make(draft,"waiting","baseline",[])
+        a.pending?.sent=true
+        store.state=SavedState(recipes:[draft],lab:a)
+        let b=LabRun(reference:digest,goal:store.goal,controls:a.controls,scene:"unrelated")
+        store.state.activate(b)
+        store.currentRecipeID=a.id
+        XCTAssertEqual(store.matchingLab?.id,a.id)
+        XCTAssertThrowsError(try store.checkedContinuation(optimizing:true))
+        XCTAssertEqual(store.state.lab?.id,b.id)
+        XCTAssertTrue(store.selectedLab?.blocked==true)
+        store.currentRecipeID=UUID()
+        XCTAssertNil(store.matchingLab)
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testContinueCompletedRecipeAcrossSwitchAndInterruptedReview() async throws {
+        let store=StudioStore()
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.reproduction = .exact
+        s.evo.webDiscovery=false
+        s.evo.publicSearch=false
+        s.useModelCache=false
+        s.maxImages=3
+        store.settings=s
+        store.replaceReference(qualityFixture())
+        store.goal="277"
+        let text="{artist:one}, 0.5::artist:two::, {{jima}}, 1.63::mixed media::, masterpiece, no text"
+        let item=try StyleFormula(title:"277",source:Settings.atlas,model:s.naiModel,positive:text,negative:"noise, blur")
+        store.preferredFormula=item
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        var inputs=[String](),seeds=[Int](),scenes=0,plans=0,interrupt=true
+        MockProtocol.handler={request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                inputs.append(try XCTUnwrap(body["input"] as? String))
+                let p=try XCTUnwrap(body["parameters"] as? [String:Any])
+                seeds.append(try XCTUnwrap(p["seed"] as? Int))
+                if inputs.count>1 {XCTAssertEqual(p["negative_prompt"] as? String,item.negative)}
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let instruction=try XCTUnwrap(messages.first?["content"] as? String)
+            if instruction.contains("内容基准。仅看原图") {
+                scenes+=1
+                return try reply41(#"{"facts":["blue jacket"]}"#)
+            }
+            if instruction.contains("单变量试验") {
+                plans+=1
+                return try reply41(#"{"index":0,"reason":"line"}"#)
+            }
+            if inputs.count==4 && interrupt {interrupt=false;return try reply41("{}")}
+            let grade=LabGrade(content:Array(repeating:96,count:7),style:Array(repeating:inputs.count==1 ? 61:96,count:12),severe:false,reason:"match",fix:"",remove:"",closer:true)
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true)
+        for _ in 0..<300 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        let first=try XCTUnwrap(store.matchingLab,store.notice)
+        XCTAssertTrue(first.finished,store.notice)
+        XCTAssertEqual(first.history.count,3)
+        let recipe=try XCTUnwrap(store.recipe)
+        let recovered=try store.recoverTrials(for:recipe)
+        XCTAssertEqual(recovered.best,first.best)
+        XCTAssertEqual(recovered.keys,first.keys)
+        XCTAssertEqual(recovered.testedSeed,first.testedSeed)
+        let other=LabRun(reference:first.reference,goal:first.goal,controls:first.controls,scene:"unrelated")
+        store.checkpoint(other)
+        store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+        store.currentRecipeID=recipe.id
+        store.goal="changed"
+        agent.start(optimizingCurrent:true)
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(store.state.lab?.id,other.id)
+        store.goal=first.goal
+        store.settings.maxImages=1
+        XCTAssertThrowsError(try store.checkedContinuation(optimizing:true))
+        store.notice=""
+        agent.start(optimizingCurrent:true,allowAdjustment:true)
+        for _ in 0..<300 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertEqual(scenes,1)
+        XCTAssertEqual(plans,1)
+        XCTAssertEqual(seeds,[42,42,104771,42],store.notice)
+        XCTAssertTrue(inputs.last?.contains("artist:two")==true)
+        XCTAssertTrue(inputs.last?.contains("mixed media")==true)
+        XCTAssertTrue(inputs.last?.hasSuffix("blue jacket")==true)
+        XCTAssertNotEqual(inputs.last,text+", blue jacket")
+        let pending=try XCTUnwrap(store.matchingLab?.pending?.image,store.notice)
+        store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+        store.notice=""
+        store.settings.maxImages=0
+        agent.start(optimizingCurrent:true)
+        for _ in 0..<300 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        let resumed=try XCTUnwrap(store.matchingLab,store.notice)
+        XCTAssertEqual(resumed.id,first.id)
+        XCTAssertEqual(resumed.history,first.history+[pending],store.notice)
+        XCTAssertEqual(resumed.best,first.best)
+        XCTAssertEqual(resumed.baseline,first.baseline)
+        XCTAssertEqual(resumed.sources.first?.positive,text)
+        XCTAssertTrue(resumed.keys.isSuperset(of:first.keys))
+        XCTAssertNil(resumed.pending)
+        XCTAssertEqual(inputs.count,4)
+        XCTAssertEqual(scenes,1)
+        XCTAssertEqual(store.state.progress(for:other.id)?.scene,"unrelated")
+        XCTAssertEqual(store.state.recipes.count,1)
+        store.state.images.removeAll{$0.id==first.best}
+        XCTAssertThrowsError(try store.checkedContinuation(optimizing:true))
+    }
+}

@@ -109,13 +109,23 @@ final class StateWriter: @unchecked Sendable {
             queue.async { c.resume() }
         }
     }
-    func reference(_ image: UIImage?) {
+    func keepLabPhoto(_ digest:String) {
+        queue.async {
+            guard let url=Disk.labPhoto(digest),!FileManager.default.fileExists(atPath:url.path) else {return}
+            do {
+                let data=try Data(contentsOf:Disk.root.appendingPathComponent("reference.jpg"))
+                guard ModelCache.digest(data)==digest else {return}
+                try data.write(to:url,options:[.atomic,.completeFileProtection])
+            } catch {self.failure("原图未能归档，请保留原文件")}
+        }
+    }
+    func reference(_ image: UIImage?, original:Data?=nil) {
         queue.async {
             do {
                 let file = Disk.root.appendingPathComponent("reference.jpg")
                 if let image {
                     try Disk.prepare()
-                    guard let data = image.jpegData(compressionQuality: 0.92) else { throw StudioError("图片编码失败") }
+                    guard let data = original ?? image.jpegData(compressionQuality: 0.92) else { throw StudioError("图片编码失败") }
                     try data.write(to: file, options: [.atomic, .completeFileProtection])
                 } else if FileManager.default.fileExists(atPath: file.path) {
                     try FileManager.default.removeItem(at: file)

@@ -230,6 +230,9 @@ struct Workbench: View {
     @State private var restart=false
     @State private var photoProblem:String?
     @State private var headerOnScreen=true
+    private var hasExperiment:Bool {
+        store.matchingLab != nil || (store.recipe != nil && store.selectedLab != nil)
+    }
     private var generationDimensions:String { "\(store.settings.width) × \(store.settings.height)" }
     var body: some View {
         ScrollView {
@@ -293,14 +296,14 @@ struct Workbench: View {
                 PrecisionBar(store:store)
                 FormulaStrategyBar(store:store)
                 Button {
-                    if store.matchingLab != nil { restart=true }
+                    if hasExperiment { restart=true }
                     else { agent.start(supplementaryReferences:extraImages,progressive:true) }
                 } label: {
-                    HStack { Text(store.matchingLab==nil ? "开始反推":"重新建立基准"); Image(systemName:"arrow.right") }
+                    HStack { Text(hasExperiment ? "重新建立基准":"开始反推"); Image(systemName:"arrow.right") }
                         .font(.headline).frame(maxWidth:.infinity,minHeight:50)
                         .background(Theme.action,in:Capsule()).foregroundStyle(Theme.paper)
                 }.buttonStyle(.plain).disabled(store.busy || loadingPhoto || (store.settings.evo.visualFirst && store.reference==nil) || (store.reference==nil && store.goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
-                .confirmationDialog("从内容基准重新开始？已保存的配方和图片会保留，本次进度将被替换。",isPresented:$restart) {
+                .confirmationDialog("新建独立试验并重新生成内容基准？旧配方、图片和已保存的进度都会保留。",isPresented:$restart) {
                     Button("新建试验") { agent.start(supplementaryReferences:extraImages,progressive:true) }
                 }
                 if store.reference != nil {
@@ -323,9 +326,12 @@ struct Workbench: View {
                     DreamEntry(title:"查看资料库",symbol:"books.vertical",value:"检索与学习") { store.tab=6 }
                 }.font(.subheadline)
                 if let current = store.recipe, !agent.progressive {
-                    Button { agent.start(optimizingCurrent:true) } label: {
-                        Label("继续优化 · " + current.name,systemImage:"slider.horizontal.3")
-                    }.buttonStyle(.bordered).disabled(store.busy || loadingPhoto)
+                    ContinueOptimization(store:store,agent:agent,draft:current) {
+                        selection=nil
+                        extraSelection=[]
+                        extraImages=[]
+                        sceneDescription=""
+                    }.disabled(store.busy || loadingPhoto)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("用当前配方画新场景").font(.headline)
                         TextField("描述人物、动作和场景", text: $sceneDescription, axis: .vertical)

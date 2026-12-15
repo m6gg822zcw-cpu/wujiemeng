@@ -104,6 +104,7 @@ import Combine
     private var tuningBase: Recipe?
     private var lockedBase: Recipe?
     private var runRevision: UUID?
+    private var activeLabID: UUID?
     private func closeUsage() {
         store.log("实际调用",api.usage.summary)
         nextHint=nil
@@ -172,7 +173,7 @@ import Combine
         stage = reason
     }
     @Published private(set) var progressive=false
-    func start(optimizingCurrent: Bool = false, supplementaryReferences: [UIImage] = [], progressive useLab:Bool=false, resume:Bool=false) {
+    func start(optimizingCurrent: Bool = false, supplementaryReferences: [UIImage] = [], progressive useLab:Bool=false, resume:Bool=false, allowAdjustment:Bool=false) {
         guard !running, !store.busy else { return }
         let baseline = optimizingCurrent ? store.recipe : nil
         if optimizingCurrent && baseline == nil { store.notice = "请先选中要继续优化的配方"; return }
@@ -182,14 +183,21 @@ import Combine
             else if store.reference != nil { activeGoal = "独立反推这张参考图的画风，查找画师并组装新的加权配方" }
         }
         let visual=(useLab || optimizingCurrent) && store.reference != nil
-        if visual,let baseline,!resume {
-            guard let item=StyleFormula.saved(baseline,library:store.state.artists,model:store.settings.naiModel) else {
-                store.notice="请先选择与当前底模一致的配方"
+        let continuation:LabRun?
+        if resume || (optimizingCurrent && visual) {
+            guard visual else {store.notice="请先恢复这份配方的原图";return}
+            do {
+                continuation=try store.checkedContinuation(optimizing:optimizingCurrent,allowAdjustment:allowAdjustment)
+            } catch {store.notice=error.localizedDescription;return}
+        } else {
+            if let draft=baseline,store.selectedLab != nil || store.state.images.contains(where:{$0.trial?.run==draft.id}) {
+                store.notice="当前配方有图像实测记录，请先恢复原任务设置或选择原图。"
                 return
             }
-            store.preferredFormula=item
+            continuation=nil
         }
-        if visual && !resume,let photo=store.reference,store.settings.followsReference {
+        activeLabID=nil
+        if visual && continuation==nil,let photo=store.reference,store.settings.followsReference {
             store.settings.matchAspect(photo.size)
         }
         progressive=visual
@@ -239,7 +247,7 @@ import Combine
             defer {
                 browser.pointer.enabled=false
                 browser.onFirstVisit=nil
-                if progressive, var lab=store.state.lab, !lab.finished {
+                if progressive, var lab=store.state.lab, lab.id==activeLabID, !lab.finished {
                     if Task.isCancelled { lab.status="已暂停 · 保留已完成的对比" }
                     if lab.blocked { lab.status="上次生图请求结果未知，可能已扣费" }
                     store.state.lab=lab
@@ -257,7 +265,7 @@ import Combine
             UIApplication.shared.isIdleTimerDisabled = true
             do {
                 if progressive,let ref=references.first {
-                    try await runLab(s,original:ref,extras:Array(references.dropFirst()),resume:resume)
+                    try await runLab(s,original:ref,extras:Array(references.dropFirst()),continuation:continuation)
                 } else {
                     try await run(settings: s, baseline: baseline, references: references)
                 }
@@ -271,7 +279,7 @@ import Combine
                     return
                 }
                 stage = "任务中断"
-                if progressive { store.state.lab?.status="已暂停 · "+error.localizedDescription }
+                if progressive,let id=activeLabID,store.state.lab?.id==id { store.state.lab?.status="已暂停 · "+error.localizedDescription }
                 store.notice = error.localizedDescription
                 store.log("错误", error.localizedDescription)
             }
@@ -1430,7 +1438,7 @@ import Combine
         var test = TestImage(file: name, recipe: recipe, prompt: prompt, negative: recipe.negative, seed: s.seed, settings: s)
         let quality=await Task.detached(priority:.userInitiated) { QualityCheck.scan(image) }.value
         test.qualityChecked=true
-        if let labKey,store.state.lab?.pending?.key==labKey {
+        if let labKey,store.state.lab?.id==recipe.id,store.state.lab?.pending?.key==labKey {
             store.state.lab?.pending?.image=test.id
             store.state.lab?.current=test.id
             test.proofReference=store.proofDigest
@@ -3703,14 +3711,14 @@ extension AgentEngine {
 extension AgentEngine {
     private func labPlan(_ run:LabRun,_ best:TestImage,_ s:Settings) async throws ->LabStep? {
         guard let grade=best.trial?.grade else { return nil }
-        if let next=run.queued(s).first {return next}
+        if run.refining != true,let next=run.queued(s).first {return next}
         let library=store.state.artists+run.options
         let choices=LabCompiler.choices(run,best:best.recipe,library:library,precision:s.evo.mode)
         let history=run.history.compactMap { store.labImage($0)?.trial }
         let changed=history.contains { !["baseline","content","confirm"].contains($0.kind) }
         if grade.passed && changed && (best.recipe.formula != nil || !best.recipe.artists.isEmpty || !best.recipe.style.isEmpty) {
             let prunable=choices.filter{$0.kind=="prune"}
-            if best.recipe.formula==nil,let first=prunable.first { return first }
+            if run.refining != true,best.recipe.formula==nil,let first=prunable.first { return first }
             if let key=best.trial?.key,!run.testedSeed.contains(key) {
                 var revised=best.recipe
                 revised.parameters?.seed=best.seed &+ 104729
@@ -3776,9 +3784,14 @@ extension AgentEngine {
     private func labStep(_ run:inout LabRun,_ original:UIImage,_ s:Settings) async throws ->LabStep? {
         let library=store.state.artists
         let best=store.labImage(run.best)
-        if run.tries==0 { return try LabStep.make(LabCompiler.base(run,settings:s),"纯内容基准","baseline",library) }
+        if run.tries==0 && run.history.isEmpty && run.best==nil { return try LabStep.make(LabCompiler.base(run,settings:s),"纯内容基准","baseline",library) }
         if !run.frozen {return try await nextContent(&run,original,s)}
         guard let best else { throw StudioError("历史最佳图不可用，请选择仍保留的轮次") }
+        if run.refining==true {
+            if let step=try await labPlan(run,best,s) {return step}
+            // No unused edit of the chosen recipe remains. Never silently replace its base.
+            return nil
+        }
         if let selected=run.priority,run.features.isEmpty {
             run.collect([selected])
             run.pinned=selected.id
@@ -3958,7 +3971,7 @@ extension AgentEngine {
         store.log("第 \(run.history.count) 轮",step.label+" · "+summary+" · "+grade.reason)
     }
 
-    private func runLab(_ s:Settings,original:UIImage,extras:[UIImage],resume:Bool) async throws {
+    private func runLab(_ s:Settings,original:UIImage,extras:[UIImage],continuation:LabRun?) async throws {
         guard !readKey("model").isEmpty,!readKey("nai").isEmpty else { throw StudioError("请先填写模型与 NAI 密钥") }
         guard let digest=store.proofDigest else { throw StudioError("原图不可用") }
         _=try (s.visualChoice ?? VisualChoice(s,secondary:false)).resolve(s,read:readKey)
@@ -3967,9 +3980,13 @@ extension AgentEngine {
         try await QualityCheck.validate([original]+extras)
         try ensureRun(s)
         var run:LabRun
-        if resume {
-            guard let saved=store.matchingLab,!saved.finished,!saved.blocked else { throw StudioError("请核对原图、目标、模型、出图参数和上次提交状态") }
+        if let saved=continuation {
+            guard saved.compatible(s,reference:digest,goal:store.goal),
+                  store.currentRecipeID==nil || store.currentRecipeID==saved.id else {throw StudioError("任务已变化，未重新开始")}
             run=saved
+            let action=run.pending?.image != nil ? "复盘已生成图片":run.frozen ? "沿用最佳构图和配方":"继续校正内容"
+            stage="恢复第 \(run.history.count) 轮 · "+action
+            store.log("续接试验",stage+" · 已排除 \(run.keys.count) 个已提交方案")
             run.skipLearning=run.skipLearning || store.learning.skip
             styleReport=run.features
             discoveryRevision=runRevision
@@ -3979,6 +3996,7 @@ extension AgentEngine {
             let scene=try await labScene(original,s)
             try ensureRun(s)
             run=LabRun(reference:digest,goal:store.goal,controls:controls,scene:scene)
+            run.rememberInputs(s)
             run.method=s.reproduction ?? .progressive
             if let selected=store.preferredFormula,selected.model==s.naiModel {
                 run.priority=selected
@@ -3990,16 +4008,18 @@ extension AgentEngine {
                 run.extraFiles=supplemental.files
             }
         }
-        try await store.learning.prepare([original],settings:s,fresh:!resume)
+        try await store.learning.prepare([original],settings:s,fresh:continuation==nil)
         try ensureRun(s)
+        activeLabID=run.id
         store.checkpoint(run)
         let cap=LabRun.batch(s)
         let inbox=StyleBuffer()
         let snapshot=run
-        if run.priority != nil || run.pinned != nil { styleActivity="已指定原方 · 先实测完整配方" }
+        if run.refining==true {styleActivity="沿用历史最佳 · 优先微调"+(store.labImage(run.best)?.trial?.grade.weak ?? "画风")}
+        else if run.priority != nil || run.pinned != nil { styleActivity="已指定原方 · 先实测完整配方" }
         else if !run.features.isEmpty { styleActivity=run.sourceSummary }
         else {styleActivity="准备画风检索"}
-        contentActivity=run.contentProgress ?? "建立无画风基准"
+        contentActivity=run.contentProgress ?? (run.frozen ? "构图已锁定":continuation==nil ? "建立无画风基准":"继续校正内容")
         async let hunt:Void=prepareStyle(snapshot,photo:original,settings:s,buffer:inbox)
         var merged=false
         while !run.finished {
@@ -4148,7 +4168,7 @@ extension AgentEngine {
     // to the enclosing run, including cancellation and foreground changes.
     private func prepareStyle(_ input:LabRun,photo:UIImage,settings s:Settings,buffer:StyleBuffer) async {
         defer {buffer.finished=true}
-        guard input.priority==nil,input.pinned==nil,input.features.isEmpty,
+        guard input.refining != true,input.priority==nil,input.pinned==nil,input.features.isEmpty,
               input.pending?.image==nil,api.usage.remaining>=3 else { return }
         styleActivity="分析画法 · 检索画师与完整配方"
         do {

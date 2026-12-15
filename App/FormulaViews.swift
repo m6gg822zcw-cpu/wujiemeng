@@ -109,6 +109,7 @@ struct FormulaPoolView:View {
                 if run.pinned != nil {
                     Button("取消指定基底") {
                         var next=run
+                        next.refining=nil
                         next.pinned=nil
                         next.finished=false
                         next.pending=nil
@@ -211,12 +212,14 @@ private struct FormulaCandidateView:View {
         var next=run
         next.finished=false
         next.pending=nil
+        next.refining=nil
         next.pinned=item.id
         next.misses=0
         next.next=item.title
         if let shot {
             next.best=shot.id
             next.current=shot.id
+            next.activeSeed=shot.seed
             next.scene=shot.recipe.scene
             next.status="已恢复原方 · "+item.title
             next.detail=shot.trial?.grade.reason ?? ""
@@ -345,6 +348,7 @@ private struct ShortFormulaCopy:View {
             var next=run
             next.collect([copy])
             next.oversized=nil
+            next.refining=nil
             next.pinned=copy.id
             next.finished=false
             next.pending=nil

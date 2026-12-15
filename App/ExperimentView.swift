@@ -285,7 +285,7 @@ struct ExperimentPanel:View {
                                 Text("内容 \(trial.grade.structure) · 画风 \(trial.grade.match)").font(.caption)
                             }
                             Spacer()
-                            if trial.kept && test.id != run.best && !run.blocked {
+                            if trial.kept && (test.id != run.best || store.prompt != test.prompt || store.recipe?.negative != test.negative || store.recipe?.parameters != test.recipe.parameters) && !run.blocked {
                                 Button("回到此轮"){ restore(test,trial) }.font(.caption).disabled(store.busy)
                             }
                         }
@@ -302,6 +302,7 @@ struct ExperimentPanel:View {
         next.scene=test.recipe.scene
         next.activeSeed=test.seed
         next.recovery=nil
+        next.refining=nil
         next.contentProgress=report.grade.ready ? "已锁定构图":"待校准"
         next.frozen=report.grade.ready
         next.finished=false
@@ -430,3 +431,59 @@ private struct TrialEditor:View {
     }
 }
 
+
+struct ContinueOptimization:View {
+    @ObservedObject var store:StudioStore
+    @ObservedObject var agent:AgentEngine
+    let draft:Recipe
+    let restored:()->Void
+    @State private var adjusting=false
+    @State private var restoring=false
+    private var saved:LabRun? {store.state.progress(for:draft.id)}
+    private var hasTrials:Bool { store.state.images.contains{$0.trial?.run==draft.id} }
+    private var exact:Bool {
+        let method=saved?.strategy ?? store.settings.reproduction ?? .progressive
+        return method == .exact && saved?.pending==nil &&
+            (draft.formula != nil || !draft.style.isEmpty || !draft.artists.isEmpty)
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:8) {
+            if let saved,store.matchingLab==nil || store.reference==nil {
+                Text(draft.name+" · 已保存 \(saved.history.count) 轮，当前原图、目标或生成参数已更改。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("恢复原任务设置"){restoring=true}.buttonStyle(.bordered)
+                    .confirmationDialog("恢复这份配方的原图、目标、底模和参数？保留当前连接与用量上限，本次不会生图。",isPresented:$restoring) {
+                        Button("恢复原任务设置") {
+                            Task {
+                                do {try await store.restoreLabInputs(saved);restored()}
+                                catch {store.notice=error.localizedDescription}
+                            }
+                        }
+                    }
+            } else if store.reference != nil && saved==nil && !hasTrials {
+                Text("这份配方没有实测进度。可指定为新任务基底，再点击开始反推。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("设为新任务基底 · "+draft.name) {
+                    guard let item=StyleFormula.saved(draft,library:store.state.artists,model:store.settings.naiModel) else {
+                        store.notice="请先选择与当前底模一致的配方";return
+                    }
+                    store.preferredFormula=item
+                }.buttonStyle(.bordered)
+            } else {
+                if let saved {
+                    Text("沿用 \(saved.history.count) 轮记录 · "+(saved.pending?.image != nil ? "优先复盘已生成图":saved.frozen ? "保留构图和历史最佳配方":"接着校正内容与构图"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Button {
+                    if exact && store.reference != nil {adjusting=true}
+                    else {agent.start(optimizingCurrent:true)}
+                } label: {
+                    Label("继续优化 · "+draft.name,systemImage:"slider.horizontal.3")
+                }.buttonStyle(.bordered).accessibilityIdentifier("resume-recipe")
+                .confirmationDialog("原方复现已锁定。保留原文和实测记录，允许在历史最佳配方上逐项微调？",isPresented:$adjusting) {
+                    Button("转为渐进微调并继续"){agent.start(optimizingCurrent:true,allowAdjustment:true)}
+                }
+            }
+        }
+    }
+}
