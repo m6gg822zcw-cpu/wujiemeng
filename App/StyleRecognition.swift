@@ -222,7 +222,7 @@ struct StylePluginControls:View {
 
 extension StyleRecognitionPlugin.Profile {
     func visualTopics(mode:Exploration,focus:String="",hint:String="",excluding tried:Set<String> = [])->[PaintTerm] {
-        var ordered=topics(focus:focus,hint:hint,excluding:tried)
+        var ordered=AtlasQueryBook.focused(topics(focus:focus,hint:hint,excluding:tried))
         let cap=mode == .eco ? 2:(mode == .standard ? 3:4)
         // With only generic names, explore lighting separately. Never claim that
         // an exploratory word was identified in the original.

@@ -92,14 +92,14 @@ enum Substitute {
         switch axis {
         case "面部","比例","皮肤":labels=["半写实","写实","漫画"]
         case "眼睛","线条","头发":labels=["细线","线稿","粗线","素描"]
-        case "光影","背景","后期":labels=["柔光","逆光","光影","高对比","光晕"]
-        case "配色":labels=["低饱和","粉彩","鲜艳","高对比"]
+        case "光影","背景","后期":labels=["柔光","逆光","轮廓光","体积光","漫射光"]
+        case "配色":labels=["平涂","彩色线稿","渐变上色","水彩"]
         case "材质","上色":labels=["厚涂","水彩","赛璐璐","油画","平涂"]
         default:labels=["细线","半写实","柔光","上色"]
         }
         var seen=tried
         let priority=PaintTerm.terms([hint])+labels.compactMap { label in PaintTerm.all.first { $0.label==label } }
-        return Array(priority.filter { seen.insert($0.word).inserted }.prefix(2))
+        return Array(AtlasQueryBook.focused(priority).filter { seen.insert($0.word).inserted }.prefix(2))
     }
 
     static func role(_ axis:String)->String {

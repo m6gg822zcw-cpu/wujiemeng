@@ -5650,6 +5650,14 @@ extension RecipeWorkflowTests {
 final class StyleBench52Tests:XCTestCase {
     func testMeasurementWordsNeverReachTheTwoBooks()throws {
         let topics=PaintTerm.terms(["高对比","逆光","细腻厚涂","低饱和"])
+        for axis in ["光影","配色"] {
+            let extra=Substitute.terms(axis:axis,hint:"高对比，低饱和",excluding:[])
+            XCTAssertFalse(extra.isEmpty)
+            XCTAssertFalse(extra.contains{AtlasQueryBook.descriptive($0.label)})
+        }
+        var profile=StyleRecognitionPlugin.Profile()
+        profile.local.terms=topics
+        XCTAssertFalse(profile.visualTopics(mode:.maximum).contains{AtlasQueryBook.descriptive($0.label)})
         XCTAssertTrue(try XCTUnwrap(topics.first(where:{$0.label=="高对比"})).atlasKeywords.isEmpty)
         for model in [Settings.full5,"nai-diffusion-4-5-full"] {
             let book=try XCTUnwrap(AtlasQueryBook.book(model))
