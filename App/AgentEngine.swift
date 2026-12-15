@@ -9,6 +9,9 @@ import Combine
     @Published var stage = "等待开始"
     @Published var rounds = 0
     @Published var attempts = 0
+    @Published private(set) var atlasReport:AtlasSearch?
+    private var atlasPreviews=[String:VisualCard]()
+    private var previousAtlasIDs=Set<String>()
     @Published var styleActivity=""
     @Published var contentActivity=""
     @Published var discoverySummary=""
@@ -134,6 +137,8 @@ import Combine
         danProofIDs.removeAll()
         styleTagOffline=false
         discoveredFormulas.removeAll()
+        atlasPreviews.removeAll()
+        previousAtlasIDs.removeAll()
         visualTried.removeAll()
         galleryIndex=0
         visualReady=false
@@ -202,6 +207,7 @@ import Combine
         if visual && continuation==nil,let photo=store.reference,store.settings.followsReference {
             store.settings.matchAspect(photo.size)
         }
+        atlasReport=nil
         progressive=visual
         contentActivity=""
         styleActivity=""
@@ -249,7 +255,12 @@ import Combine
             defer {
                 browser.pointer.enabled=false
                 browser.onFirstVisit=nil
+                if atlasReport?.active==true {atlasReport?.settle(interrupted:true)}
                 if progressive, var lab=store.state.lab, lab.id==activeLabID, !lab.finished {
+                    if let report=atlasReport,report.runID==lab.id {
+                        lab.atlas=report
+                        lab.collect(discoveredFormulas)
+                    }
                     if Task.isCancelled { lab.status="已暂停 · 保留已完成的对比" }
                     if lab.blocked { lab.status="上次生图请求结果未知，可能已扣费" }
                     store.state.lab=lab
@@ -2639,7 +2650,7 @@ extension AgentEngine {
     private func replenish(axis:String,hint:String,original:UIImage,settings s:Settings) async throws {
         let terms=Substitute.terms(axis:axis,hint:hint,excluding:searched)
         let cross=s.evo.grading && !gradeUnavailable
-        if s.evo.visualFirst {
+        if s.evo.visualFirst || (progressive && AtlasRoute.allowed(s) && !axis.isEmpty) {
             let picks=try await visualCandidates(original,focus:axis.isEmpty ? "画风":axis,settings:s,refill:true,hint:hint)
             let fresh=picks.filter { !assessed.contains($0.key) && !excludedArtists.contains($0.key) }
             stageLeads(fresh)
@@ -2648,7 +2659,7 @@ extension AgentEngine {
                 _=try await verifyCandidates(Array(fresh.prefix(limit)).map(\.tag),reference:original,settings:s)
             }
             if s.evo.atlasOnly || fresh.contains(where:{ scoresByName[$0.key] != nil }) { return }
-            hybridExpanded=true
+            if s.evo.visualFirst {hybridExpanded=true}
         }
         if !terms.isEmpty {
             var empty=[String:Any]()
@@ -3179,7 +3190,8 @@ enum VisualSelection {
 }
 
 extension AgentEngine {
-    private func chooseWorks(_ cards:[VisualCard],original:UIImage,focus:String,settings s:Settings) async throws -> [VisualCard] {
+    private func chooseWorks(_ cards:[VisualCard],original:UIImage,focus:String,settings s:Settings,
+                             route:AtlasRoute?=nil,crossReview:Bool=false) async throws -> [VisualCard] {
         let choice=s.visualChoice ?? VisualChoice(s,secondary:false)
         let (cfg,key)=try choice.resolve(s,read:readKey)
         var parts:[[String:Any]]=[["type":"text","text":"图一是参考图。挑选最接近参考图画法的作品，重点看"+focus+"。"],
@@ -3189,17 +3201,28 @@ extension AgentEngine {
             parts.append(["type":"image_url","image_url":["url":try card.image.modelDataURL(maxSide:560)]])
         }
         let traits=(s.evo.stylePlugin ?? true) ? styleProfile.comparison:""
-        let instruction=traits+"对比配色、线条、脸型、材质和光影，忽略题材、人物身份和图中文字。只输出一组按相似度降序排列的作品编号 JSON 数组，例如 [3,1]。最多选两张，没有匹配就返回 []。禁止猜画师姓名。"
+        let shape=progressive ? #"返回 JSON {"picks":[3,1],"reason":"简述入选和未入选的关键局部差异，标出编号"}，没有匹配时 picks 为空数组。"#:"只输出按相似度降序排列的作品编号 JSON 数组，例如 [3,1]，没有匹配就返回 []。"
+        let instruction=traits+"对比配色、线条、脸型、材质和光影，忽略题材、人物身份和图中文字。按与原图的画法接近程度降序，最多两张，禁止猜画师姓名。"+shape
         let reply=try await api.completion(messages:[["role":"system","content":instruction],["role":"user","content":parts]],
                                             tools:[],settings:cfg,key:key,reuse:store.learning.skip ? nil:.opinion,auxiliary:choice.secondary)
         try ensureRun(s)
-        let ids=VisualSelection.indexes(reply["content"] as? String ?? "",count:cards.count)
-        return ids.prefix(2).map { cards[$0] }
+        let answer=AtlasDecision.decode(reply["content"] as? String ?? "",count:cards.count)
+        if let route {
+            atlasReport?.batch(route,read:cards.count,chosen:answer.indexes.count,why:answer.reason)
+        }
+        if progressive && (route != nil || crossReview) {
+            let mapping=cards.enumerated().map { "\($0.offset+1) "+String($0.element.title.prefix(18)) }.joined(separator:" / ")
+            let name=route?.label ?? "跨来源复核"
+            atlasReport?.note(name+" · "+mapping)
+            if crossReview {atlasReport?.note("跨来源复核 · "+answer.reason)}
+        }
+        return answer.indexes.map {cards[$0]}
     }
 
-    private func browseWorks(_ original:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String,route:Int=0) async throws -> [ArtistLead] {
+    private func browseWorks(_ original:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String,route:Int=0,hold:Int=1) async throws -> [ArtistLead] {
         let views=progressive ? max(1,(s.evo.mode.atlasViews+1)/2):s.evo.mode.atlasViews
-        let reserve=(proving || progressive) ? 1:assemblyReserve(s)
+        let routeInfo:AtlasRoute?=route==0 ? nil:(route==1 ? .pageSolo:.pageMix)
+        let reserve=progressive ? hold:proving ? 1:assemblyReserve(s)
         var leads=[ArtistLead](),seen=Set<String>()
         var screens=0,compared=0,details=0
         stage="法典视觉选画师 · 打开分册"
@@ -3211,10 +3234,19 @@ extension AgentEngine {
             galleryIndex=0
         }
         if route != 0 {
+            try await browser.enterAtlasKeyword("")
             let filtered=try await browser.atlasLane(route)
             store.log("双路选图",(route==1 ? "单画师":"画风组")+(filtered ? " · 已切换分栏":" · 按卡片路径分类"))
         }
-        let topics=styleProfile.visualTopics(mode:s.evo.mode,focus:refill ? focus:"",hint:hint,excluding:visualTried)
+        var topics=styleProfile.visualTopics(mode:s.evo.mode,focus:refill ? focus:"",hint:hint,excluding:visualTried)
+        if topics.isEmpty {topics=styleProfile.visualTopics(mode:s.evo.mode)}
+        if progressive,let first=styleProfile.finding?.groups.first,let group=PaintAtlas.shared.group(first) {
+            let extra=PaintTerm.terms(group.clues)
+            for term in extra where !visualTried.contains(term.word) && !topics.contains(where:{$0.word==term.word}) {
+                topics.append(term)
+            }
+        }
+        topics=Array(topics.prefix(views))
         let initial=topics.map(\.label).joined(separator:"、")
         if !initial.isEmpty {
             let note=(refill ? "定向补搜 · ":"分词检索 · ")+initial
@@ -3234,7 +3266,14 @@ extension AgentEngine {
                 let topic=fallback ? nil:topics[lane]
                 if let topic { visualTried.insert(topic.word) }
                 let label=topic?.label ?? "分册浏览"
-                let variants=topic?.atlasKeywords ?? [""]
+                var variants=topic?.atlasKeywords ?? [""]
+                // Only local curated labels may reach the search box. If the
+                // narrow class has no hits, continue with Chinese and English
+                // technique terms for the same lane.
+                if progressive,!refill,lane==0,let group=styleProfile.finding?.groups.first,
+                   let exact=PaintAtlas.shared.group(group)?.name,!variants.contains(exact) {
+                    variants.insert(exact,at:0)
+                }
                 if fallback { store.log("法典检索","本轮关键词没有选中作品，改看分册中的其他样图。") }
                 let left=topics.count-lane
                 let keepForGallery=leads.isEmpty ? 1:0
@@ -3243,14 +3282,17 @@ extension AgentEngine {
                 for keyword in variants where triedQueries.insert(keyword).inserted {
                     try ensureRun(s)
                     if remaining==0 || read>=quota || api.usage.remaining<=reserve { break }
+                    if let routeInfo {atlasReport?.keyword(routeInfo,keyword)}
                     stage=fallback ? "法典 · 返回分册":"法典搜索 · "+keyword
                     do {
                         guard try await browser.enterAtlasKeyword(keyword) else {
+                            if let routeInfo {atlasReport?.report(routeInfo,keyword+" · 无结果",log:true)}
                             store.log("法典逐词搜索",label+" · "+keyword+" · 无结果")
                             continue
                         }
                     } catch let issue as PageReadTimeout {
                         try ensureRun(s)
+                        if let routeInfo {atlasReport?.issue(routeInfo,keyword+" · "+issue.localizedDescription)}
                         store.log("法典逐词搜索",label+" · "+issue.localizedDescription)
                         continue
                     }
@@ -3273,6 +3315,7 @@ extension AgentEngine {
                             remaining-=1
                             index+=1
                             if fallback { galleryIndex=index }
+                            if let routeInfo {atlasReport?.issue(routeInfo,queryLabel+" · 页面未稳定，跳过旧画面")}
                             store.log("跳过未稳定画面",queryLabel+" · 第 \(index) 屏 · "+issue.localizedDescription)
                             continue
                         }
@@ -3287,15 +3330,21 @@ extension AgentEngine {
                         }
                         var pageKeys=Set<String>()
                         let distinct=fresh.filter { pageKeys.insert($0.key).inserted }
+                        if let routeInfo {
+                            let discarded=all.count-distinct.count
+                            let extra=discarded>0 ? "，略过 \(discarded) 张重复或跨栏样图":""
+                            atlasReport?.report(routeInfo,queryLabel+" · 第 \(index) 屏 · 待比 \(distinct.count) 张"+extra,log:true)
+                        }
                         for start in stride(from:0,to:distinct.count,by:6) {
                             guard api.usage.remaining>reserve else { break }
                             let batch=Array(distinct.dropFirst(start).prefix(6))
-                            let picks=try await chooseWorks(batch,original:original,focus:focus,settings:s)
+                            let picks=try await chooseWorks(batch,original:original,focus:focus,settings:s,route:routeInfo)
                             compared+=batch.count
                             visualSeen.formUnion(batch.map(\.key))
                             for (position,pick) in picks.enumerated() {
                                 try ensureRun(s)
                                 do {
+                                    if let routeInfo {atlasReport?.report(routeInfo,"读取原方 · "+pick.title)}
                                     stage="打开法典详情 · "+String(pick.title.prefix(35))
                                     let work=try await browser.inspectWork(pick)
                                     try ensureRun(s)
@@ -3308,8 +3357,8 @@ extension AgentEngine {
                                         let preview=try? await FormulaPreview.save(work.image)
                                         try ensureRun(s)
                                         let source=try work.formula(s.naiModel,rank:position+1,preview:preview)
-                                        if !discoveredFormulas.contains(where:{$0.id==source.id}) {
-                                            discoveredFormulas.append(source)
+                                        if let routeInfo {
+                                            registerAtlas(source,card:pick,route:routeInfo)
                                         }
                                         store.log("原文已保存",work.title+" · "+source.kind.rawValue+" · "+String(source.names.count)+" 位 · "+String(source.positive.count)+" 字符")
                                         // An ensemble's pixels are never evidence for a single artist.
@@ -3324,7 +3373,11 @@ extension AgentEngine {
                                     }
                                     store.log("法典作品已查看",evidence+" · "+tags.joined(separator:"、"))
                                 } catch is CancellationError { throw CancellationError() }
-                                catch { try ensureRun(s);store.log("法典详情未读",error.localizedDescription) }
+                                catch {
+                                    try ensureRun(s)
+                                    if let routeInfo {atlasReport?.issue(routeInfo,pick.title+" · "+error.localizedDescription)}
+                                    store.log("法典详情未读",error.localizedDescription)
+                                }
                             }
                         }
                     }
@@ -3338,6 +3391,7 @@ extension AgentEngine {
         catch {
             try ensureRun(s)
             guard !leads.isEmpty else { throw error }
+            if let routeInfo {atlasReport?.issue(routeInfo,"保留上次结果 · "+error.localizedDescription)}
             visualReady=false
             store.log("法典视觉","保留已读作品，本轮后续浏览中断 · "+error.localizedDescription)
         }
@@ -3348,43 +3402,164 @@ extension AgentEngine {
 
 extension AgentEngine {
     private func visualCandidates(_ photo:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String="") async throws -> [ArtistLead] {
+        if progressive {
+            let leads=try await searchBoth(photo,focus:focus,settings:s,refill:refill,hint:hint)
+            for lead in leads {reserves.add(lead)}
+            return leads
+        }
         do {
-            var picks=[ArtistLead]()
-            let initial=visualTried
-            var routes=progressive ? [1,2]:[0]
-            if progressive,let study=styleProfile.finding,!study.groups.isEmpty,VisionSource.book(s.naiModel) != nil {
-                do {
-                    let result=try await nativeCandidates(study,photo,focus,s,refill:refill)
-                    picks+=result.leads
-                    routes.removeAll{result.completed.contains($0)}
-                } catch {try ensureRun(s);store.log("法典原生检索","改用网页分册 · "+error.localizedDescription)}
-            }
-            for route in routes {
-                if progressive && api.usage.remaining<2 {break}
-                if progressive { visualTried=initial;galleryIndex=0 }
-                do {
-                    let found=try await browseWorks(photo,focus:focus,settings:s,refill:refill,hint:hint,route:route)
-                    picks+=found
-                } catch {
-                    try ensureRun(s)
-                    if !progressive {throw error}
-                    visualReady=false
-                    store.log("分路检索",(route==1 ? "单画师":"画风组")+" · "+error.localizedDescription)
-                }
-            }
-            if progressive,visualReady { _=try? await browser.atlasLane(0) }
+            let found=try await browseWorks(photo,focus:focus,settings:s,refill:refill,hint:hint)
             try ensureRun(s)
-            for lead in picks { reserves.add(lead) }
-            return picks
-        } catch is CancellationError { throw CancellationError() }
+            for lead in found {reserves.add(lead)}
+            return found
+        } catch is CancellationError {throw CancellationError()}
         catch {
             try ensureRun(s)
             visualReady=false
             store.log("法典视觉未完成",error.localizedDescription)
-            if s.evo.atlasOnly && !refill { throw error }
+            if s.evo.atlasOnly && !refill {throw error}
             return []
         }
     }
+
+    private func registerAtlas(_ formula:StyleFormula,card:VisualCard,route:AtlasRoute) {
+        let known=discoveredFormulas.contains(where:{$0.id==formula.id}) || previousAtlasIDs.contains(formula.id)
+        atlasReport?.record(formula,route:route,prior:known)
+        if !known {discoveredFormulas.append(formula)}
+        // Preserve links to full sources; a small sample is enough to compare
+        // visually across channels. Do not retain every decoded full-size image.
+        if atlasPreviews[formula.id]==nil,atlasPreviews.count<48 {
+            let ratio=min(1,384/max(card.image.size.width,card.image.size.height))
+            let size=CGSize(width:card.image.size.width*ratio,height:card.image.size.height*ratio)
+            guard size.width>0,size.height>0 else {return}
+            let format=UIGraphicsImageRendererFormat()
+            format.scale=1
+            let image=UIGraphicsImageRenderer(size:size,format:format).image { _ in
+                card.image.draw(in:CGRect(origin:.zero,size:size))
+            }
+            atlasPreviews[formula.id]=VisualCard(key:formula.id,title:formula.title,image:image,path:formula.path,book:card.book)
+        }
+    }
+
+    private func searchBoth(_ photo:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String) async throws ->[ArtistLead] {
+        try ensureRun(s)
+        guard let runID=activeLabID,AtlasRoute.allowed(s) else {return []}
+        if atlasReport?.runID != runID {atlasReport=AtlasSearch(runID:runID)}
+        atlasPreviews.removeAll()
+        let first=visualTried
+        var tried=first
+        let style=styleProfile
+        let terms=style.visualTopics(mode:s.evo.mode,focus:refill ? focus:"",hint:hint,excluding:first)
+        let derived=PaintAtlas.shared.shortlist(style.finding?.votes ?? [],terms:terms.map(\.label),goal:activeGoal,limit:s.evo.mode.groupCount)
+        let known=style.finding?.groups ?? []
+        let groups=refill && !derived.isEmpty ? derived:known.isEmpty ? derived:known
+        let hasIndex=VisionSource.book(s.naiModel) != nil
+        let plan=AtlasRoute.plan(available:hasIndex)
+        let groupsText=groups.compactMap {PaintAtlas.shared.group($0)?.name}
+        atlasReport?.begin(plan,groups:groupsText,refill:refill)
+        if !hasIndex {atlasReport?.note("该底模没有原生分册，使用网页检索")}
+        if hasIndex {atlasReport?.report(.indexSolo,"并行加载分册索引")}
+        if refill {atlasReport?.note("补搜方向 · "+focus)}
+        store.log("双通道检索","网页分词搜索 · "+(groupsText.isEmpty ? "依照可见画法":groupsText.joined(separator:"、")))
+        var done=false
+        defer {
+            visualTried=tried
+            atlasReport?.usedKeywords=tried.sorted()
+            atlasReport?.settle(interrupted:!done)
+            atlasPreviews.removeAll()
+        }
+        // Fetch native metadata in parallel. WKWebView has one mutable page;
+        // search, capture, inspect and close it in order. Only one model batch
+        // is in flight here so one source cannot consume the other's allowance.
+        async let examples=VisionSource.shared.examples(groups,model:s.naiModel,mode:s.evo.mode,refill:refill)
+        var found=[ArtistLead]()
+        var distinct=Set<String>()
+        var priorIssue:String?
+        for (position,route) in plan.enumerated() {
+            try ensureRun(s)
+            guard api.usage.remaining>1 else {
+                atlasReport?.finish(route,reason:"预算不足 · 已留出复盘用量")
+                continue
+            }
+            let hold=AtlasRoute.reserve(remaining:api.usage.remaining,later:plan.count-position-1)
+            do {
+                let leads:[ArtistLead]
+                if route.page {
+                    atlasReport?.report(route,"打开分册",log:true)
+                    visualTried=first
+                    galleryIndex=0
+                    leads=try await browseWorks(photo,focus:focus,settings:s,refill:refill,hint:hint,route:route.lane,hold:hold)
+                    tried.formUnion(visualTried)
+                } else {
+                    atlasReport?.report(route,"核对原生分册",log:true)
+                    let cards=try await examples
+                    let names=found.map(\.tag)
+                    leads=try await nativeLane(route,examples:cards,groups:groups,names:names,terms:terms,
+                                               original:photo,focus:focus,settings:s,refill:refill,hold:hold)
+                }
+                try ensureRun(s)
+                for item in leads where distinct.insert(item.key).inserted {found.append(item)}
+                atlasReport?.finish(route)
+            } catch {
+                try ensureRun(s)
+                if route.page {visualReady=false;tried.formUnion(visualTried)}
+                let detail=String(error.localizedDescription.prefix(140))
+                priorIssue=detail
+                atlasReport?.issue(route,detail)
+                atlasReport?.finish(route,reason:"未完成 · "+detail)
+                store.log("分路检索",route.label+" · "+detail)
+            }
+        }
+        if visualReady { _=try? await browser.atlasLane(0) }
+        try ensureRun(s)
+        try await compareFinalists(photo,settings:s)
+        try ensureRun(s)
+        if let report=atlasReport {
+            let page=report.routes.filter{$0.route.page}.reduce(0){$0+$1.compared}
+            let local=report.compared-page
+            let text="网页 \(page) 张 · 原生 \(local) 张 · 合并重复 \(report.repeated) 次 · 本次候选 \(report.picks.count) 套"
+            store.log("双通道汇总",text)
+            store.log("法典原生检索","核对 \(local) 张 · \(groups.count) 组")
+            if report.picks.isEmpty,let priorIssue {atlasReport?.note("保留既有进度 · "+priorIssue)}
+        }
+        done=true
+        return found
+    }
+
+    private func compareFinalists(_ photo:UIImage,settings s:Settings) async throws {
+        guard let report=atlasReport else {return}
+        let soloKinds=[FormulaKind.solo.rawValue,FormulaKind.enhanced.rawValue]
+        for solo in [true,false] {
+            let entries=report.picks.filter{soloKinds.contains($0.kind)==solo && !previousAtlasIDs.contains($0.id)}
+            let page=entries.filter{$0.routes.contains(where:{$0.page})}
+            let native=entries.filter{$0.routes.contains(where:{!$0.page})}
+            guard !page.isEmpty,!native.isEmpty else {continue}
+            var used=Set<String>()
+            let ordered=DiscoveryOrder.interleave([page,native]).filter{used.insert($0.id).inserted}
+            let cards=Array(ordered.compactMap{atlasPreviews[$0.id]}.prefix(8))
+            guard cards.count>1 else {continue}
+            guard api.usage.remaining>1 else {
+                atlasReport?.note("已合并两个来源，剩余预算留给生图复盘")
+                break
+            }
+            let scope=solo ? "单画师":"画风组"
+            atlasReport?.headline="跨来源复核 · "+scope+" · \(cards.count) 张"
+            stage="匿名对照 · "+scope
+            do {
+                let picks=try await chooseWorks(cards,original:photo,focus:"两组来源中的"+scope+"候选，优先匹配主辅画法和局部光影",settings:s,crossReview:true)
+                try ensureRun(s)
+                let ids=Set(picks.map(\.key))
+                atlasReport?.promote(picks.map(\.key))
+                let titles=picks.map(\.title).joined(separator:"、")
+                atlasReport?.note(scope+(ids.isEmpty ? " · 未选出优先项，保留初筛结果":" · 优先实测 "+titles))
+                store.log("跨来源复核",scope+" · 对比 \(cards.count) 张 · "+(titles.isEmpty ? "保留初筛结果":titles))
+            } catch {
+                try ensureRun(s)
+                atlasReport?.note(scope+"复核失败 · 已保留原始候选")
+            }
+        }
+    }
+
 
     private func targetedCandidate(axis:String,hint:String,banned:Set<String>,original:UIImage,settings s:Settings) async throws -> ArtistRecord? {
         func available()->[ArtistLead] {
@@ -3604,9 +3779,11 @@ extension AgentEngine {
         let axis=best?.trial?.grade.weak ?? "上色"
         if expand {
             for entry in run.options { excludedArtists.insert(PromptBuilder.artistKey(entry.tag)) }
+            previousAtlasIDs=Set(run.sources.map(\.id))
             styleProfile.layers=run.layers
             styleProfile.finding=run.finding
             styleProfile.goal=StyleRecognitionPlugin.requested(activeGoal)
+            styleProfile.hints=PaintTerm.terms(run.words)
             try await replenish(axis:axis,hint:run.detail,original:photo,settings:s)
             run.expanded+=1
         } else {
@@ -3649,6 +3826,7 @@ extension AgentEngine {
             if let key=candidate["id"] as? String,let record=pool.first(where:{$0.id.uuidString==key}) { rows.append(record) }
         }
         run.collect(discoveredFormulas)
+        if let report=atlasReport,report.runID==run.id {run.atlas=report}
         if !s.evo.atlasOnly {
             if s.evo.useStyleIndex {
                 let index=StyleDatabase.shared
@@ -3850,12 +4028,20 @@ extension AgentEngine {
             // A manually chosen source skips the initial search. Reopen search only
             // after a real weight trial and only to populate editable alternatives.
             do {
-                let old=run.sources
-                var found=try await labDiscover(run,original,s)
-                found.formulas=old
-                run=found
+                run=try await labDiscover(run,original,s)
                 store.checkpoint(run)
             } catch {try ensureRun(s);store.log("辅助画法待补","继续在原方上调权")}
+        }
+        if let id=run.pinned ?? run.workingID,let branch=run.branches?[id],
+           branch.stalled>=3 && branch.stalled/3>(branch.refills ?? 0),
+           (branch.refills ?? 0)<2,run.strategy != .exact,run.protections?[id] != .locked,
+           AtlasRoute.allowed(s),api.usage.remaining>=4 {
+            var marked=branch
+            marked.refills=branch.stalled/3
+            run.branches?[id]=marked
+            store.log("定向补搜","同一配方连续 \(branch.stalled) 次未改善，保留当前配方与历史最佳")
+            run=try await atlasSupplement(run,original,s)
+            store.checkpoint(run)
         }
         if run.refining==true {
             if let step=try await labPlan(run,best,s) {return step}
@@ -4109,6 +4295,17 @@ extension AgentEngine {
         try await store.learning.prepare([original],settings:s,fresh:continuation==nil)
         try ensureRun(s)
         activeLabID=run.id
+        previousAtlasIDs=Set(run.sources.map(\.id))
+        atlasReport=run.atlas ?? AtlasSearch(runID:run.id)
+        visualTried=Set(run.atlas?.usedKeywords ?? [])
+        var summary="准备双通道检索"
+        if run.pending?.image != nil {summary="先复盘已生成图片"}
+        else if run.refining==true {summary="沿用已有检索结果 · 微调历史最佳"}
+        else if run.priority != nil || run.pinned != nil {summary="指定原方优先 · 保留配方锁定"}
+        else if !run.features.isEmpty {summary="沿用已保存的检索结果"}
+        else if !AtlasRoute.allowed(s) {summary="自动查法典已关闭"}
+        else if api.usage.remaining<3 {summary="请求预算有限 · 先校正内容"}
+        atlasReport?.headline=summary
         store.checkpoint(run)
         let cap=LabRun.batch(s)
         let inbox=StyleBuffer()
@@ -4181,6 +4378,10 @@ extension AgentEngine {
             await store.flush()
         }
         if !merged,let found=inbox.result {run.mergeStyle(found)}
+        if let report=atlasReport,report.runID==run.id {
+            run.atlas=report
+            run.collect(discoveredFormulas)
+        }
         if !run.features.isEmpty {run.styleProgress=run.sourceSummary}
         stage=run.status
         store.checkpoint(run)
@@ -4268,8 +4469,11 @@ extension AgentEngine {
     // to the enclosing run, including cancellation and foreground changes.
     private func prepareStyle(_ input:LabRun,photo:UIImage,settings s:Settings,buffer:StyleBuffer) async {
         defer {buffer.finished=true}
-        guard input.refining != true,input.priority==nil,input.pinned==nil,input.features.isEmpty,
-              input.pending?.image==nil,api.usage.remaining>=3 else { return }
+        guard input.refining != true,input.features.isEmpty,input.pending?.image==nil,
+              api.usage.remaining>=3 else {return}
+        if input.priority != nil || input.pinned != nil {
+            guard input.strategy != .exact,AtlasRoute.allowed(s),input.history.isEmpty else {return}
+        }
         styleActivity="分析画法 · 检索画师与完整配方"
         do {
             let found=try await labDiscover(input,photo,s)
@@ -4436,63 +4640,62 @@ extension AgentEngine {
         return result
     }
 
-    private func nativeCandidates(_ study:VisionFinding,_ photo:UIImage,_ focus:String,_ s:Settings,refill:Bool)
-        async throws ->(leads:[ArtistLead],completed:Set<Int>) {
-        guard let book=VisionSource.book(s.naiModel),api.usage.remaining>1 else {return ([],[])}
+    private func nativeLane(_ route:AtlasRoute,examples:[VisionSource.Entry],groups:[Int],names:[String],terms:[PaintTerm],
+                            original:UIImage,focus:String,settings s:Settings,refill:Bool,hold:Int) async throws ->[ArtistLead] {
+        guard let book=VisionSource.book(s.naiModel) else {return []}
         let source=VisionSource.shared
         let mode=s.evo.mode
-        stage="法典对照 · 按画法定位样图"
-        let examples=try await source.examples(study.groups,model:s.naiModel,mode:mode,refill:refill)
-        let terms=styleProfile.topics()
-        var leads=[ArtistLead](),completed=Set<Int>(),chosen=[String]()
-        var compared=0
         let batch=mode == .eco ? 6:8
-        for lane in [1,2] {
+        var leads=[ArtistLead]()
+        let entries:[VisionSource.Entry]
+        if route.solo {
+            entries=examples
+            if entries.isEmpty {atlasReport?.note("原生单画师 · 没有符合组别及版本的样图")}
+        } else {
+            let hints=styleProfile.finding?.retrieval ?? []
+            let keywords=Array(Set((terms+styleProfile.topics()).map(\.search)+hints)).sorted()
+            atlasReport?.note("检索原生画风组 · "+keywords.prefix(10).joined(separator:"、"))
+            entries=try await source.combinations(groups:groups,names:names,keywords:keywords,
+                        model:s.naiModel,limit:mode == .maximum ? 16:batch,skip:previousAtlasIDs)
+        }
+        for start in stride(from:0,to:entries.count,by:batch) {
             try ensureRun(s)
-            guard api.usage.remaining>1 else {break}
-            let entries:[VisionSource.Entry]
-            if lane==1 {entries=examples}
-            else {
-                let keywords=Array(Set(terms.map(\.search)+(study.retrieval ?? [])))
-                entries=try await source.combinations(groups:study.groups,names:chosen,keywords:keywords,
-                    model:s.naiModel,limit:mode == .maximum ? 16:batch,skip:Set(discoveredFormulas.map(\.positive)))
-            }
-            for start in stride(from:0,to:entries.count,by:batch) {
+            if api.usage.remaining<=hold {break}
+            let items=Array(entries.dropFirst(start).prefix(batch))
+            let phase="第 \(start/batch+1) 批 · \(items.count) 张"
+            stage=route.label+" · "+phase
+            atlasReport?.report(route,"读取样图 · "+phase)
+            let cards=await source.pictures(items,book:book)
+            try ensureRun(s)
+            if cards.count<items.count {atlasReport?.issue(route,"\(items.count-cards.count) 张样图未能读取，跳过")}
+            guard !cards.isEmpty,api.usage.remaining>hold else {continue}
+            atlasReport?.report(route,"视觉比较 · "+phase)
+            let picks=try await chooseWorks(cards,original:original,focus:focus,settings:s,route:route)
+            for (position,pick) in picks.enumerated() {
                 try ensureRun(s)
-                if api.usage.remaining<2 || (lane==1 && start>0 && api.usage.remaining<3) {break}
-                let cards=await source.pictures(Array(entries.dropFirst(start).prefix(batch)),book:book)
+                let url=Settings.atlas+"share/"+book+"/"+pick.key
+                let preview=try? await FormulaPreview.save(pick.image)
                 try ensureRun(s)
-                guard !cards.isEmpty else {continue}
-                stage=(lane==1 ? "单画师样图":"画风组样图")+" · 本批 \(cards.count) 张"
-                let picks=try await chooseWorks(cards,original:photo,focus:focus,settings:s)
-                visualIndex+=1
-                compared+=cards.count
-                for pick in picks {
-                    try ensureRun(s)
-                    let url=Settings.atlas+"share/"+book+"/"+pick.key
-                    let preview=try? await FormulaPreview.save(pick.image)
-                    try ensureRun(s)
-                    guard let formula=try? StyleFormula(title:pick.title,source:url,model:s.naiModel,
-                        positive:pick.preview,negative:pick.negative,path:pick.path,preview:preview,rank:discoveredFormulas.count+1) else {continue}
-                    completed.insert(lane)
-                    if !discoveredFormulas.contains(where:{$0.id==formula.id}) {discoveredFormulas.append(formula)}
-                    let note=pick.title+" · "+formula.kind.rawValue+" · \(formula.names.count) 位 · 原文 \(pick.preview.count) 字符"
-                    store.log("已保存法典原方",note)
-                    guard lane==1,formula.kind == .solo,let tag=formula.names.first,
-                          let lead=ArtistLead(tag,channel:.atlas,source:url,focus:focus,evidence:note) else {continue}
-                    chosen.append(tag)
-                    if let frame=try? await AtlasFrame.stored(label:note,image:pick.image) {
-                        if visualSamples[lead.key,default:[]].count<mode.samples {visualSamples[lead.key,default:[]].append(frame)}
-                        if !refill {atlasFrames.append(frame)}
-                    }
-                    if !leads.contains(where:{$0.key==lead.key}) {leads.append(lead)}
+                guard let formula=try? StyleFormula(title:pick.title,source:url,model:s.naiModel,
+                    positive:pick.preview,negative:pick.negative,path:pick.path,preview:preview,rank:position+1) else {
+                    atlasReport?.issue(route,pick.title+" · 原文不完整，跳过")
+                    continue
                 }
+                registerAtlas(formula,card:pick,route:route)
+                let note=pick.title+" · "+formula.kind.rawValue+" · \(formula.names.count) 位 · 原文 \(pick.preview.count) 字符"
+                store.log("已保存法典原方",note)
+                guard route.solo,formula.kind == .solo,let tag=formula.names.first,
+                      let lead=ArtistLead(tag,channel:.atlas,source:url,focus:focus,evidence:note) else {continue}
+                if let frame=try? await AtlasFrame.stored(label:note,image:pick.image) {
+                    if visualSamples[lead.key,default:[]].count<mode.samples {visualSamples[lead.key,default:[]].append(frame)}
+                    if !refill {atlasFrames.append(frame)}
+                }
+                if !leads.contains(where:{$0.key==lead.key}) {leads.append(lead)}
             }
         }
-        try ensureRun(s)
-        store.log("法典原生检索","核对 \(compared) 张 · \(study.groups.count) 组 · \(discoveredFormulas.count) 套配方")
-        return (leads,completed)
+        return leads
     }
+
 
     func startVisionExam(_ count:Int) {
         guard !running,!store.busy,[1,5,10,40].contains(count) else {return}
@@ -4539,6 +4742,87 @@ extension AgentEngine {
             } catch is CancellationError {examStatus="已停止，已评分的记录已保留"}
             catch {examStatus="盲测暂停 · "+error.localizedDescription;stage=examStatus}
         }
+    }
+}
+
+
+extension AgentEngine {
+    func atlasCandidate(_ id:String,run:UUID)->StyleFormula? {
+        if let item=store.state.progress(for:run)?.sources.first(where:{$0.id==id}) {return item}
+        guard activeLabID==run else {return nil}
+        return discoveredFormulas.first{$0.id==id}
+    }
+
+    // A user can ask for a new comparison without resetting a baseline or
+    // submitting an image. Only sources and the new comparison are appended.
+    func supplementAtlas(_ id:UUID) {
+        guard !running,!store.busy,let saved=store.matchingLab,saved.id==id,
+              saved.pending==nil,let photo=store.reference else {return}
+        let s=store.settings
+        guard AtlasRoute.allowed(s) else {store.notice="请先开启自动查法典";return}
+        do {_=try (s.visualChoice ?? VisualChoice(s,secondary:false)).resolve(s,read:readKey)}
+        catch {store.notice=error.localizedDescription;return}
+        browser.releasePage()
+        browser.pointer.enabled=true
+        runRevision=store.referenceRevision
+        activeGoal=store.goal
+        activeLabID=id
+        atlasReport=saved.atlas ?? AtlasSearch(runID:id)
+        visualTried=Set(saved.atlas?.usedKeywords ?? [])
+        rounds=saved.history.count
+        attempts=0
+        progressive=true
+        running=true
+        store.busy=true
+        api.usage.reset(budget:s.evo.budget)
+        UIApplication.shared.isIdleTimerDisabled=true
+        stage="补搜法典 · 保留原方"
+        task=Task {
+            defer {
+                browser.pointer.enabled=false
+                UIApplication.shared.isIdleTimerDisabled=false
+                closeUsage()
+                activeLabID=nil
+                running=false
+                progressive=false
+                store.busy=false
+                task=nil
+            }
+            do {
+                let refreshed=try await atlasSupplement(saved,photo,s)
+                try ensureRun(s)
+                guard store.matchingLab?.id==id else {throw CancellationError()}
+                store.checkpoint(refreshed)
+                stage="补搜完成 · 新增 \(refreshed.sources.count-saved.sources.count) 套"
+                store.log("手动补搜",stage+" · 已保留当前配方和历史最佳")
+                await store.flush()
+            } catch is CancellationError {stage="已停止补搜 · 试验进度不变"}
+            catch {store.notice=error.localizedDescription;stage="补搜中断"}
+        }
+    }
+
+    private func atlasSupplement(_ base:LabRun,_ photo:UIImage,_ s:Settings) async throws ->LabRun {
+        var updated=base
+        let axis=store.labImage(base.best)?.trial?.grade.weak ?? "上色"
+        previousAtlasIDs=Set(base.sources.map(\.id))
+        styleProfile.layers=base.layers
+        styleProfile.finding=base.finding
+        styleProfile.goal=StyleRecognitionPlugin.requested(activeGoal)
+        styleProfile.hints=PaintTerm.terms(base.words)
+        let fresh=try await searchBoth(photo,focus:axis,settings:s,refill:true,hint:base.detail)
+        try ensureRun(s)
+        updated.collect(discoveredFormulas)
+        updated.atlas=atlasReport
+        var known=Set(base.options.map{PromptBuilder.artistKey($0.tag)})
+        var extras=[ArtistRecord]()
+        for lead in fresh where known.insert(lead.key).inserted {
+            let existing=store.state.artists.first{PromptBuilder.artistKey($0.tag)==lead.key}
+            extras.append(ArtistRecord(id:existing?.id ?? UUID(),tag:lead.tag,source:lead.source,
+                                       evidence:lead.evidence,note:lead.focus))
+        }
+        updated.options=extras+base.options
+        updated.styleProgress=updated.sourceSummary
+        return updated
     }
 }
 

@@ -141,7 +141,8 @@ actor VisionSource {
         }
         let words=keywords.map{$0.lowercased().replacingOccurrences(of:"_",with:" ")}
         var ranked=[(Int,Entry)]()
-        for e in db.mixes where !skip.contains(e.tags) {
+        for e in db.mixes {
+            if !skip.isEmpty && skip.contains(StyleFormula.hash([model,e.tags,e.negative ?? ""])) {continue}
             let text=e.tags.lowercased().replacingOccurrences(of:"_",with:" ")
             var score=words.filter{text.contains($0)}.count*2
             let raw=e.tags as NSString

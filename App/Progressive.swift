@@ -12,6 +12,7 @@ struct LabRun:Codable {
     var activeSeed:UInt32?
     var styleProgress:String?
     var contentProgress:String?
+    var atlas:AtlasSearch?
     var finding:VisionFinding?
     var branches:[String:RecipeBranch]?
     var workingID:String?
@@ -526,6 +527,7 @@ struct RecipeBranch:Codable {
     var anchor:UUID
     var editsTried=[String]()
     var stalled=0
+    var refills:Int?
     func keepExploring(_ mode:Exploration)->Bool {
         let window=mode == .eco ? 3:mode == .standard ? 6:12
         return stalled<window && editsTried.count<window*3

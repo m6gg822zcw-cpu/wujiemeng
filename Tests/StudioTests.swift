@@ -5382,3 +5382,143 @@ extension RecipeWorkflowTests {
         XCTAssertTrue(store.matchingLab?.finished==true,store.notice)
     }
 }
+
+final class AtlasSearch51Tests:XCTestCase {
+    func testMandatoryWebLanesAndBudgetReserve() {
+        let ordered=AtlasRoute.plan(available:true)
+        XCTAssertEqual(ordered,[.pageSolo,.pageMix,.indexSolo,.indexMix])
+        XCTAssertEqual(AtlasRoute.plan(available:false),[.pageSolo,.pageMix])
+        var remaining=5
+        for (index,route) in ordered.enumerated() {
+            let minimum=AtlasRoute.reserve(remaining:remaining,later:ordered.count-index-1)
+            XCTAssertGreaterThan(remaining,minimum,route.label)
+            XCTAssertEqual(remaining-minimum,1)
+            remaining-=1
+        }
+        XCTAssertEqual(remaining,1)
+        XCTAssertEqual(AtlasRoute.reserve(remaining:2,later:3),1)
+        XCTAssertEqual(AtlasRoute.reserve(remaining:0,later:0),1)
+        var config=Settings()
+        XCTAssertTrue(AtlasRoute.allowed(config))
+        config.evo.webDiscovery=false
+        config.evo.picking = .combined
+        XCTAssertFalse(AtlasRoute.allowed(config))
+        config.evo.picking = .atlas
+        XCTAssertTrue(AtlasRoute.allowed(config))
+    }
+
+    func testSamePositiveDifferentNegativeAndJointRanking() throws {
+        let s=Settings()
+        var run=LabRun(reference:"one",goal:"test",controls:"test",scene:"tree")
+        var report=AtlasSearch(runID:run.id)
+        report.begin(AtlasRoute.plan(available:true),groups:["逆光半厚涂"],refill:false)
+        let text="artist:a_one, 0.55::artist:b_two::, backlighting"
+        let first=try StyleFormula(title:"page",source:Settings.atlas,model:s.naiModel,positive:text,negative:"noise")
+        let duplicate=try StyleFormula(title:"native",source:Settings.atlas+"share/a",model:s.naiModel,positive:text,negative:"noise")
+        let other=try StyleFormula(title:"separate",source:Settings.atlas,model:s.naiModel,positive:text,negative:"blur")
+        let variant=try StyleFormula(title:"weighted",source:Settings.atlas,model:s.naiModel,positive:"0.85::"+text+"::",negative:"noise")
+        report.keyword(.pageMix,"逆光")
+        report.batch(.pageMix,read:6,chosen:1,why:"轮廓更接近")
+        report.record(first,route:.pageMix,prior:false)
+        report.batch(.indexMix,read:8,chosen:2,why:"对比")
+        report.record(duplicate,route:.indexMix,prior:true)
+        report.record(other,route:.indexMix,prior:false)
+        report.record(variant,route:.indexMix,prior:false)
+        report.promote([other.id])
+        XCTAssertEqual(report.compared,14)
+        XCTAssertEqual(report.repeated,1)
+        XCTAssertEqual(report.picks.count,3)
+        XCTAssertEqual(report.picks.first(where:{$0.id==first.id})?.routes,[.pageMix,.indexMix])
+        XCTAssertEqual(report.primary,"separate")
+        run.collect([first,duplicate,other,variant])
+        run.atlas=report
+        let queued=run.queued(s)
+        XCTAssertEqual(queued.first?.recipe.formula?.id,other.id)
+        XCTAssertEqual(queued.first?.recipe.negative,"blur")
+        XCTAssertEqual(queued.first?.recipe.style,text)
+        run.pinned=first.id
+        XCTAssertEqual(run.queued(s).map(\.recipe.negative),["noise"])
+        let recovered=try JSONDecoder().decode(LabRun.self,from:JSONEncoder().encode(run))
+        XCTAssertEqual(recovered.atlas?.compared,14)
+        XCTAssertEqual(recovered.atlas?.primary,other.title)
+    }
+
+    func testLaneFailureAndRetryAreIndependent()throws {
+        var log=AtlasSearch(runID:UUID())
+        log.begin(AtlasRoute.allCases,groups:[],refill:false)
+        log.issue(.pageSolo,"页面超时")
+        log.finish(.pageSolo,reason:"未完成")
+        log.keyword(.pageMix,"rim lighting")
+        log.batch(.pageMix,read:3,chosen:0,why:"色彩不匹配")
+        log.finish(.pageMix)
+        log.batch(.indexSolo,read:2,chosen:1,why:"线条一致")
+        log.finish(.indexSolo)
+        log.finish(.indexMix,reason:"保留复盘预算")
+        log.settle()
+        XCTAssertEqual(log.completed,4)
+        XCTAssertEqual(log.compared,5)
+        XCTAssertTrue(log.events.contains{$0.contains("色彩不匹配")})
+        log.begin(AtlasRoute.allCases,groups:[],refill:true)
+        XCTAssertTrue(log.active)
+        XCTAssertEqual(log.pass,2)
+        XCTAssertEqual(log.compared,0)
+        log.settle(interrupted:true)
+        XCTAssertFalse(log.active)
+        XCTAssertTrue(log.routes.allSatisfy{$0.state=="中断"})
+    }
+
+    func testVisualChoiceProtocolAndRejectionReason() {
+        let result=AtlasDecision.decode(#"{"picks":[true,-1,0,2,2,1,3],"reason":"光源在左侧"}"#,count:3)
+        XCTAssertEqual(result.indexes,[1,0])
+        XCTAssertEqual(result.reason,"光源在左侧")
+        XCTAssertEqual(AtlasDecision.decode("[2,1]",count:2).indexes,[1,0])
+        XCTAssertTrue(AtlasDecision.decode(#"{"picks":[700],"reason":"ok"}"#,count:2).indexes.isEmpty)
+        XCTAssertTrue(AtlasDecision.decode("no",count:2).indexes.isEmpty)
+    }
+}
+
+extension AtlasTests {
+    @MainActor func testBothWebLanesSubmitFreshTermsInOrder() async throws {
+        let image=try XCTUnwrap(qualityFixture().pngData()).base64EncodedString()
+        let browser=try await fixture("""
+        <select id="codexSelect"><option selected>v5</option></select><span id="codexBtnText">v5</span>
+        <button onclick="lane=1">单画师词典 14,704</button>
+        <button onclick="lane=2">画风组词典 1,178</button>
+        <button onclick="lane=0">全部</button>
+        <input id="search" type="search">
+        <article class="card" data-id="start"><div class="card-title">start</div>
+        <img width="280" height="200" src="data:image/png;base64,\(image)">
+        <div class="card-path">v5 › examples</div>
+        <div class="card-tags">artist:initial</div>
+        <button class="card-detail-btn">详情</button></article>
+        <script>
+        var lane=0;window.trace=[];
+        document.querySelector('#search').oninput=e=>{
+          let term=e.target.value;
+          if(term)window.trace.push(String(lane)+'-'+term);
+          let c=document.querySelector('article');
+          c.dataset.id=lane+'-'+term;
+          c.querySelector('.card-title').textContent=(lane===1?'个人':'画风')+' '+term;
+          c.querySelector('.card-path').textContent=lane===1?'单画师词典':'画风组词典';
+          c.querySelector('.card-tags').textContent='artist:verified, '+term;
+        };
+        </script>
+        """)
+        let window=try visibleWindow(browser.webView)
+        defer {window.isHidden=true;browser.releasePage()}
+        try await browser.prepareVisualBook(model:Settings.full5,clearSearch:false)
+        for lane in AtlasRoute.plan(available:true) where lane.page {
+            _=try await browser.enterAtlasKeyword("")
+            let switched=try await browser.atlasLane(lane.lane)
+            XCTAssertTrue(switched)
+            let matched=try await browser.enterAtlasKeyword("逆光")
+            XCTAssertTrue(matched)
+            let cards=try await browser.nextVisualScreen(index:0,views:2,keyword:"逆光")
+            XCTAssertEqual(cards?.first?.lane,lane.lane)
+        }
+        let sequence=try await browser.webView.evaluateJavaScript("window.trace") as? [String]
+        XCTAssertEqual(sequence,["1-逆光","2-逆光"])
+        print("ATLAS_WEB_BOTH_LANES_OK",sequence ?? [])
+    }
+}
+

@@ -16,6 +16,7 @@ struct EvolutionView:View {
             DiscoveryControls(store:store)
             StudyControls(store:store)
             Section("多源画师检索") {
+                Text("渐进反推按画法自动搜索法典网页，同时载入同代原生分册。分别比较单画师和画风组，合并原方后复核。视觉请求计入预算，可在工坊查看检索明细。").font(.footnote).foregroundStyle(.secondary)
                 if !store.settings.evo.atlasOnly {
                 Toggle("自动查法典和社区画师串",isOn:Binding(get:{ store.settings.evo.webDiscovery ?? true },set:{ store.settings.evo.webDiscovery=$0 }))
                 }

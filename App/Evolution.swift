@@ -314,8 +314,8 @@ enum ArtistSelection:String,Codable,CaseIterable {
     var note:String {
         switch self {
         case .combined:return "通过画风词从已启用的来源收集候选。开启交叉核验后可自动补样。"
-        case .atlas:return "先按画风词逐项搜索，再看作品，点开详情核对正面标签。只在法典挑选画师，不从全网、D 站或服务器名单选人。"
-        case .hybrid:return "先按光影、笔触等关键词分开查法典并看图。合适的候选不足时，再从已启用的来源补充。"
+        case .atlas:return "同时查法典网页与原生索引，按样图对照完整原方。只在法典挑选画师，不从全网、D 站或服务器名单选人。"
+        case .hybrid:return "先从法典网页与原生索引分别检索并看图。合适的候选不足时，再从已启用的来源补充。"
         }
     }
 }

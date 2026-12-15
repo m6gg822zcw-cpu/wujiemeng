@@ -201,7 +201,17 @@ extension LabRun {
         formulas=pool
     }
     func queued(_ s:Settings)->[LabStep] {
-        let eligible=sources.filter { $0.model==s.naiModel && (pinned==nil || $0.id==pinned) }
+        var eligible=sources.filter { $0.model==s.naiModel && (pinned==nil || $0.id==pinned) }
+        // Preserve user pinning and the historical list. Promote the current
+        // comparison's finalists before applying each lane's trial budget.
+        if pinned==nil,let atlas,atlas.runID==id,!atlas.picks.isEmpty {
+            let nominated=Set(atlas.currentIDs)
+            let live=eligible.filter{nominated.contains($0.id)}
+            var ranks=[String:Int]()
+            for (index,key) in atlas.currentIDs.enumerated() {ranks[key]=index}
+            let sorted=live.sorted{(ranks[$0.id] ?? Int.max)<(ranks[$1.id] ?? Int.max)}
+            eligible=sorted+eligible.filter{!nominated.contains($0.id)}
+        }
         let singles=eligible.filter { $0.kind == .solo }
         let enhanced=eligible.filter { $0.kind == .enhanced }
         let mixes=eligible.filter { !$0.kind.standalone }

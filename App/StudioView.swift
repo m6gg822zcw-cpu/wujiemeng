@@ -20,6 +20,7 @@ struct StudioView: View {
     @State private var showSettings = false
     @State private var showExtensions = false
     @State private var showLogs = false
+    @State private var showAtlas=false
     @State private var showImport = false
     @State private var share: SharePayload?
 
@@ -89,6 +90,9 @@ struct StudioView: View {
         .sheet(isPresented: $showExtensions) { NavigationStack { ExtensionCenter(store:store).toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成") { showExtensions = false } } } } }
         .sheet(isPresented: $showSettings) { SettingsPane(store: store) }
         .sheet(isPresented: $showLogs) { LogsPane(store: store) }
+        .sheet(isPresented:$showAtlas) {
+            if let report=agent.atlasReport {AtlasDetails(store:store,agent:agent,browser:browser,fallback:report)}
+        }
         .sheet(item: $share) { ActivityView(items: $0.items) }
         .sheet(isPresented: $showImport) {
             StudioDocumentPicker(multiple: false) { urls in
@@ -174,7 +178,11 @@ struct StudioView: View {
         HStack {
             ProgressView().tint(Theme.cyan)
             VStack(alignment: .leading, spacing: 2) {
-                Text(agent.stage).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                if let report=agent.atlasReport,agent.progressive,report.active {
+                    Button {showAtlas=true} label:{
+                        Text(report.headline).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                    }.accessibilityIdentifier("atlas-live-status")
+                } else {Text(agent.stage).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)}
                 Text(agent.progressive ? "第 \(agent.rounds) 轮 · 本批 \(agent.attempts) 张":"第 \(agent.rounds) 轮 · 实测 \(agent.attempts) · 空跑 \(agent.studyAttempts)").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -243,6 +251,8 @@ struct Workbench: View {
                         proxy.frame(in:.named("workbenchScroll")).maxY > 0
                     } action: { headerOnScreen=$0 }
                 if let run=store.matchingLab {
+                    AtlasPanel(store:store,agent:agent,browser:agent.browser,run:run)
+                    Divider()
                     ExperimentPanel(store:store,agent:agent,run:run)
                 }
                 Divider()
