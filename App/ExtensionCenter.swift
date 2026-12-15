@@ -9,6 +9,7 @@ struct ExtensionCenter: View {
     }
     @State private var importMode: SelectionMode?
     @State private var working = false
+    @State private var legacy=false
     @State private var status = ""
     @State private var selected: AnalysisExtension?
     @State private var sample: URL?
@@ -18,6 +19,10 @@ struct ExtensionCenter: View {
             Section {
                 Button { importMode = .single } label: { Label("从文件导入",systemImage:"square.and.arrow.down") }.accessibilityIdentifier("extensionImport")
                 Button("批量导入文件") { importMode = .multiple }
+                Text("渐进反推已内置画皮资料、画法识别与画师配比。同一原版扩展只应用一次，自定义内容仍可导入。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button(legacy ? "收起兼容扩展":"兼容旧配方的可选扩展"){legacy.toggle()}.accessibilityIdentifier("legacyModules")
+                if legacy {
                 Button(store.huaPiExtension == nil ? "安装画皮 · 画风蒸馏器" : "更新画皮 · 使用内置版本") {
                     installBundled("HuaPiDistiller", ext: "zip")
                 }
@@ -25,6 +30,7 @@ struct ExtensionCenter: View {
                     .accessibilityIdentifier("installStyleSkill")
                 Button("安装 NAI 画师串制作教程") { installBundled("NAIArtistMix") }
                     .accessibilityIdentifier("installArtistMix")
+                }
                 Text("预设支持 JSON、TXT，Skill 支持 SKILL.md 和 .skill 包，插件支持 JS 和带 manifest.json 的 ZIP。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if working { ProgressView("正在解析扩展…") }

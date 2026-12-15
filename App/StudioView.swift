@@ -26,6 +26,13 @@ struct StudioView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            if [1,4,6].contains(store.tab) {
+                HStack(spacing:0) {
+                    sectionButton("画风资料",6)
+                    sectionButton("画师法典",1)
+                    sectionButton("学习中心",4)
+                }.padding(.horizontal,16)
+            }
             ZStack {
                 if store.tab == 1 || (agent.running && browser.requested) {
                     Group {
@@ -43,7 +50,10 @@ struct StudioView: View {
                         .allowsHitTesting(store.tab == 1)
                         .accessibilityHidden(store.tab != 1)
                 }
-                if store.tab == 0 {
+                if store.tab == 6 {
+                    SourceLibrary(store:store,agent:agent)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity).background(Theme.paper)
+                } else if store.tab == 0 {
                     Workbench(store: store, agent: agent)
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
                 } else if store.tab == 2 {
@@ -165,7 +175,7 @@ struct StudioView: View {
             ProgressView().tint(Theme.cyan)
             VStack(alignment: .leading, spacing: 2) {
                 Text(agent.stage).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                Text("第 \(agent.rounds) 轮 · 实测 \(agent.attempts) · 空跑 \(agent.studyAttempts)").font(.caption).foregroundStyle(.secondary)
+                Text(agent.progressive ? "第 \(agent.rounds) 轮 · 本批 \(agent.attempts) 张":"第 \(agent.rounds) 轮 · 实测 \(agent.attempts) · 空跑 \(agent.studyAttempts)").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if browser.requested, store.tab != 1, agent.awaitingGeneration == nil {
@@ -176,27 +186,34 @@ struct StudioView: View {
                 Button(agent.awaitingStudy ? "确认空跑":"确认测一张") { agent.confirmGeneration(token) }
                     .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
             }
-            Button("停止", role: .destructive) { agent.stop() }.buttonStyle(.bordered)
+            Button(agent.progressive ? "暂停":"停止", role: .destructive) { agent.stop() }.buttonStyle(.bordered)
         }.padding(12).background(Theme.panel)
+    }
+    private func sectionButton(_ title:String,_ index:Int)->some View {
+        Button { store.tab=index } label: {
+            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(store.tab==index ? Theme.cyan:Color.secondary)
+                .frame(maxWidth:.infinity,minHeight:40).contentShape(Rectangle())
+                .overlay(alignment:.bottom) { if store.tab==index { Capsule().fill(Theme.cyan).frame(width:30,height:2) } }
+        }.buttonStyle(.plain).accessibilityIdentifier("source-\(index)")
     }
     private var bottomBar: some View {
         HStack(spacing: 0) {
             tab("工坊", icon: "sparkle", value: 0)
-            tab("法典", icon: "globe.asia.australia", value: 1)
+            tab("资料库", icon: "books.vertical", value: 6)
             tab("配方", icon: "slider.horizontal.3", value: 2)
             tab("画廊", icon: "photo.on.rectangle.angled", value: 3)
-            tab("学习", icon:"brain",value:4)
-            tab("浏览", icon:"safari",value:5)
+            tab("浏览器", icon:"safari",value:5)
         }.padding(.vertical, 3).background(Theme.paper)
             .overlay(alignment:.top) { Rectangle().fill(Theme.rim).frame(height:1) }
     }
     private func tab(_ name: String, icon: String, value: Int) -> some View {
-        Button { store.tab = value } label: {
+        let active=store.tab==value || (value==6 && [1,4].contains(store.tab))
+        return Button { store.tab = value } label: {
             VStack(spacing: 5) {
-                Capsule().fill(store.tab == value ? Theme.violet : Color.clear).frame(width:20,height:2)
+                Capsule().fill(active ? Theme.violet : Color.clear).frame(width:20,height:2)
                 Image(systemName: icon).font(.system(size: 19, weight: .medium))
-                Text(name).font(.caption.weight(store.tab == value ? .bold : .regular))
-            }.foregroundStyle(store.tab == value ? Theme.violet : Color.secondary).frame(maxWidth: .infinity,minHeight:44).contentShape(Rectangle())
+                Text(name).font(.caption.weight(active ? .bold : .regular))
+            }.foregroundStyle(active ? Theme.violet : Color.secondary).frame(maxWidth: .infinity,minHeight:44).contentShape(Rectangle())
         }.accessibilityLabel(name).accessibilityIdentifier("tab-\(value)")
     }
 }
@@ -208,10 +225,9 @@ struct Workbench: View {
     @State private var loadingPhoto = false
     @State private var picking = false
     @State private var sceneDescription = ""
-    @State private var showDistiller = false
-    @State private var showPrivateInference = false
-    @State private var showDan=false
-    @State private var showEvolution=false
+    @State private var extraSelection=[PhotosPickerItem]()
+    @State private var extraImages=[UIImage]()
+    @State private var restart=false
     @State private var photoProblem:String?
     @State private var headerOnScreen=true
     private var generationDimensions:String { "\(store.settings.width) × \(store.settings.height)" }
@@ -222,6 +238,9 @@ struct Workbench: View {
                     .onGeometryChange(for:Bool.self) { proxy in
                         proxy.frame(in:.named("workbenchScroll")).maxY > 0
                     } action: { headerOnScreen=$0 }
+                if let run=store.matchingLab {
+                    ExperimentPanel(store:store,agent:agent,run:run)
+                }
                 Divider()
                 Button { Diagnostics.shared.mark("选择参考图"); picking=true } label: {
                     HStack(spacing:14) {
@@ -237,8 +256,12 @@ struct Workbench: View {
                 if store.reference != nil {
                     HStack {
                         Text(photoProblem ?? "参考图已就绪").foregroundStyle(photoProblem == nil ? Theme.cyan:.orange)
-                        Spacer(); Button("移除") { store.replaceReference(nil); selection=nil }.disabled(store.busy)
+                        Spacer(); Button("移除") { store.replaceReference(nil); selection=nil;extraSelection=[];extraImages=[] }.disabled(store.busy)
                     }.font(.caption)
+                    PhotosPicker(selection:$extraSelection,maxSelectionCount:3,selectionBehavior:.ordered,matching:.images) {
+                        Label(extraImages.isEmpty ? "补充画风参考（可选）":"辅助参考 \(extraImages.count) 张 · 仅用于画法分析",systemImage:"photo.stack")
+                            .font(.caption)
+                    }.disabled(store.busy || loadingPhoto)
                 }
                 Divider()
                 HStack(alignment:.center,spacing:15) {
@@ -265,17 +288,22 @@ struct Workbench: View {
                     .accessibilityValue(Text(verbatim:generationDimensions))
                     .accessibilityIdentifier("generationSize").disabled(store.busy)
                 }
-                ArtistModePicker(store:store)
-                if store.settings.evo.visualFirst {
-                    Label(store.reference==nil ? "请先选择参考图":"法典逐词搜图 · "+store.settings.evo.mode.title+" · 缺图空跑上限 "+String(store.settings.evo.canProbe ? store.settings.evo.studyLimit:0)+" 张",systemImage:"eye")
-                        .font(.caption).foregroundStyle(Theme.cyan)
-                }
-                Button { agent.start() } label: {
-                    HStack { Text("开始反推"); Image(systemName:"arrow.right") }
+                PrecisionBar(store:store)
+                Button {
+                    if store.matchingLab != nil { restart=true }
+                    else { agent.start(supplementaryReferences:extraImages,progressive:true) }
+                } label: {
+                    HStack { Text(store.matchingLab==nil ? "开始反推":"重新建立基准"); Image(systemName:"arrow.right") }
                         .font(.headline).frame(maxWidth:.infinity,minHeight:50)
                         .background(Theme.action,in:Capsule()).foregroundStyle(Theme.paper)
                 }.buttonStyle(.plain).disabled(store.busy || loadingPhoto || (store.settings.evo.visualFirst && store.reference==nil) || (store.reference==nil && store.goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
-                if agent.discoveryRevision == store.referenceRevision, !agent.styleReport.isEmpty {
+                .confirmationDialog("从内容基准重新开始？已保存的配方和图片会保留，本次进度将被替换。",isPresented:$restart) {
+                    Button("新建试验") { agent.start(supplementaryReferences:extraImages,progressive:true) }
+                }
+                if store.reference != nil {
+                    Text("先画纯内容基准，构图通过后每轮只调一项。原图用于识图，NAI 只接收文字。").font(.caption).foregroundStyle(.secondary)
+                }
+                if store.matchingLab==nil,agent.discoveryRevision == store.referenceRevision, !agent.styleReport.isEmpty {
                     DisclosureGroup {
                         Text(agent.styleReport).font(.footnote).textSelection(.enabled)
                             .frame(maxWidth:.infinity,alignment:.leading)
@@ -287,24 +315,11 @@ struct Workbench: View {
                     Text(agent.discoverySummary).font(.footnote).textSelection(.enabled)
                 }
                 Divider()
-                VStack(spacing:0) {
-                    if store.reference != nil {
-                        DreamEntry(title:"服务器反推",symbol:"server.rack") { showPrivateInference=true }
-                            .disabled(store.busy || loadingPhoto)
-                            .sheet(isPresented:$showPrivateInference) { InferenceResultView(agent:agent,store:store) }
-                    }
-                    DreamEntry(title:"画风进化",symbol:"slider.horizontal.3",value:store.settings.evo.mode.title) { showEvolution=true }
-                        .disabled(store.busy).sheet(isPresented:$showEvolution) {
-                            NavigationStack { EvolutionView(store:store,learning:store.learning).toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成"){showEvolution=false} } } }
-                        }
-                    DreamEntry(title:"D 站画师与 TAG",symbol:"photo.stack") { showDan=true }
-                        .disabled(store.busy).sheet(isPresented:$showDan) { DanSheet(store:store) }
-                    DreamEntry(title:"画风蒸馏器",symbol:"paintpalette") { showDistiller=true }
-                        .disabled(store.busy).sheet(isPresented:$showDistiller) { HuaPiBrowser(store:store,agent:agent) }
-                    if store.settings.inference?.preferences.enabled == true { LearningStrip(store:store,learning:store.learning) }
-                    else { DreamEntry(title:"持续学习",symbol:"brain",value:"未开启") { store.tab=4 } }
-                }
-                if let current = store.recipe {
+                DisclosureGroup("高级设置与资料来源") {
+                    ArtistModePicker(store:store)
+                    DreamEntry(title:"查看资料库",symbol:"books.vertical",value:"检索与学习") { store.tab=6 }
+                }.font(.subheadline)
+                if let current = store.recipe, !agent.progressive {
                     Button { agent.start(optimizingCurrent:true) } label: {
                         Label("继续优化 · " + current.name,systemImage:"slider.horizontal.3")
                     }.buttonStyle(.bordered).disabled(store.busy || loadingPhoto)
@@ -322,8 +337,7 @@ struct Workbench: View {
                             .background(Theme.panel, in: RoundedRectangle(cornerRadius: 18))
                     }.disabled(store.busy)
                 }
-                Text("生图模型  " + (store.settings.naiModel == Settings.full5 ? "NAI V5 Full" : store.settings.naiModel)).font(.subheadline.weight(.medium))
-                Text("可在「浏览」页上网，请保持本 App 在前台。反推测图将由复盘模型或主模型看图评分。综合至少 90 分且各项不低于 75 分，首张达标或较最佳改善时定稿。")
+                Text("可在「浏览器」页上网。切到系统后台会暂停任务，返回工坊可继续。")
                     .font(.caption).foregroundStyle(.secondary)
                 if let recipe = store.recipe {
                     VStack(alignment: .leading, spacing: 10) {
@@ -353,6 +367,21 @@ struct Workbench: View {
             let checked=await Task.detached(priority:.utility) { QualityCheck.scan(current) }.value
             if !Task.isCancelled { photoProblem=checked.problem }
         }
+        .task(id:extraSelection) {
+            extraImages=[]
+            guard !extraSelection.isEmpty else { return }
+            loadingPhoto=true
+            defer { loadingPhoto=false }
+            for item in extraSelection {
+                guard let data=try? await item.loadTransferable(type:Data.self),data.count<=32*1024*1024,
+                      let image=await Task.detached(priority:.userInitiated,operation:{ ImageLoader.load(data,limit:896) }).value else {
+                    if !Task.isCancelled { store.notice="有辅助图读取失败，请重新选择";extraImages=[] }
+                    return
+                }
+                if Task.isCancelled { return }
+                extraImages.append(image)
+            }
+        }
         .task(id: selection) {
             guard let item = selection else { return }
             loadingPhoto = true
@@ -369,6 +398,8 @@ struct Workbench: View {
                     }
                     try Task.checkCancellation()
                     sceneDescription = ""
+                    extraSelection=[]
+                    extraImages=[]
                     store.replaceReference(image)
                 } catch { if !Task.isCancelled { store.notice = error.localizedDescription } }
             }

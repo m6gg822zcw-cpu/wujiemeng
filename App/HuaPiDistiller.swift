@@ -1,5 +1,4 @@
 import SwiftUI
-import PhotosUI
 
 struct HuaPiLibrary: Decodable {
     static let identifier = "huapi.style-distiller"
@@ -72,24 +71,13 @@ struct HuaPiBrowser: View {
     @State private var status = ""
     @State private var blend = "自动"
     @State private var direction = ""
-    @State private var photos: [PhotosPickerItem] = []
-    @State private var loading = false
-
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     Text("目标生图模型 · " + store.settings.naiLabel).font(.headline)
-                    if store.huaPiExtension?.enabled != true {
-                        Button("启用画风蒸馏器") {
-                            Task { do { try await store.enableHuaPi() } catch { status = error.localizedDescription } }
-                        }
-                    }
+                    Text("工坊会自动检索画皮。选取资料可带回工坊，首张基准不使用画师、风格或作品预设。").font(.footnote).foregroundStyle(.secondary)
                     if !status.isEmpty { Text(status).font(.caption) }
-                    PhotosPicker(selection:$photos, maxSelectionCount:4, selectionBehavior:.ordered, matching:.images) {
-                        Label(photos.isEmpty ? "选择本轮参考图（最多 4 张）" : "本轮已选 \(photos.count) 张参考图", systemImage:"photo.on.rectangle")
-                    }
-                    if loading { ProgressView("读取本轮参考图…") }
                     Picker("画师配比", selection:$blend) {
                         ForEach(["自动","原作还原","均衡混搭","复合混搭"], id:\.self) { Text($0) }
                     }
@@ -102,8 +90,7 @@ struct HuaPiBrowser: View {
                             }
                         }
                     }
-                    Button("用当前参考图或描述蒸馏") { use("", start: true) }
-                        .disabled(store.busy || (photos.isEmpty && store.reference == nil && store.goal.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && direction.isEmpty))
+                    Button("带入工坊") { use("") }.disabled(store.busy)
                     Picker("资料", selection: $page) {
                         Text("作品配方").tag(0); Text("分类画师").tag(1); Text("负面预设").tag(2)
                     }.pickerStyle(.segmented)
@@ -123,7 +110,7 @@ struct HuaPiBrowser: View {
                                     Section("正面画法词") { Text(row.posStr) }
                                     Section("作品负面词") { Text(row.negStr) }
                                     Section("上游推荐参数") { Text(row.paramsText) }
-                                    Button("使用这套配方蒸馏") { use(row.name + "（" + row.id + "）", start: true) }
+                                    Button("将这套画师候选带入工坊") { use(row.name + "（" + row.id + "）") }
                                     if !status.isEmpty { Text(status).font(.caption) }
                                 }.textSelection(.enabled).navigationTitle(row.name)
                             } label: {
@@ -132,52 +119,28 @@ struct HuaPiBrowser: View {
                         }
                     } else if page == 1 {
                         ForEach(data.artists.filter { matches([$0.tag,$0.note,$0.group]) }) { row in
-                            Button { use(row.tag, start: true) } label: {
+                            Button { use(row.tag) } label: {
                                 VStack(alignment:.leading) { Text(row.tag); Text(row.group + " · " + row.note).font(.caption).foregroundStyle(.secondary) }
                             }
                         }
                     } else {
                         Section("独立负面预设") { Text(data.negative).textSelection(.enabled) }
-                        Button("带入这套负面预设") { use("使用独立负面预设", start: false) }
+                        Button("带入这套负面预设") { use("使用独立负面预设") }
                     }
                     Section { Text(data.credit).font(.caption) }
                 }
-            }.disabled(loading).interactiveDismissDisabled(loading).navigationTitle("画风蒸馏器").searchable(text:$search, prompt:"作品、画师或画法")
+            }.disabled(store.busy).navigationTitle("画皮资料").searchable(text:$search, prompt:"作品、画师或画法")
             .toolbar { Button("完成") { dismiss() } }
         }
     }
     private func matches(_ fields: [String]) -> Bool {
         search.isEmpty || fields.contains { $0.localizedCaseInsensitiveContains(search) }
     }
-    private func use(_ selection: String, start: Bool = false) {
-        guard !loading else { return }
-        loading = true
-        Task {
-            defer { loading = false }
-            do {
-                var refs: [UIImage] = []
-                if start {
-                    for item in photos {
-                        guard let data = try await item.loadTransferable(type:Data.self), data.count <= 32 * 1024 * 1024,
-                              let image = await Task.detached(priority:.userInitiated, operation:{ ImageLoader.load(data,limit:1024) }).value else {
-                            throw StudioError("有参考图读取失败或超过 32 MB，请重新选择")
-                        }
-                        refs.append(image)
-                    }
-                }
-                try await store.enableHuaPi()
-                if let primary = refs.first { store.replaceReference(primary) }
-                let note = store.goal.components(separatedBy:"\n").filter { !$0.hasPrefix("画皮候选：") && !$0.isEmpty }
-                let old = store.goal.components(separatedBy:"\n").last { $0.hasPrefix("画皮候选：") }
-                let previous = old.map { String($0.dropFirst("画皮候选：".count)).components(separatedBy:" · ").first ?? "" } ?? ""
-                let knownDirections = (try? HuaPiLibrary.bundled.get())?.directions ?? [:]
-                let keep = !["原作还原","均衡混搭","复合混搭"].contains(previous) && knownDirections[previous] == nil
-                let chosen = selection.isEmpty && keep ? previous : selection
-                let options = [chosen, blend == "自动" ? "" : blend, direction].filter { !$0.isEmpty }
-                store.goal = (note + (options.isEmpty ? [] : ["画皮候选：" + options.joined(separator:" · ")])).joined(separator:"\n")
-                dismiss()
-                if start { agent.start(supplementaryReferences:Array(refs.dropFirst())) }
-            } catch { status = error.localizedDescription }
-        }
+    private func use(_ selection:String) {
+        let note=store.goal.components(separatedBy:"\n").filter{ !$0.hasPrefix("画皮候选：") && !$0.isEmpty }
+        let choices=[selection,blend=="自动" ? "":blend,direction].filter{!$0.isEmpty}
+        store.goal=(note+(choices.isEmpty ? []:["画皮候选："+choices.joined(separator:" · ")])).joined(separator:"\n")
+        store.tab=0
+        dismiss()
     }
 }

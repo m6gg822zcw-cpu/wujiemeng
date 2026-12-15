@@ -4448,3 +4448,182 @@ extension RecipeWorkflowTests {
         XCTAssertEqual(agent.attempts,0)
     }
 }
+
+final class ProgressiveTests:XCTestCase {
+    func testNeutralBaselineAndSingleFactorTransitions() throws {
+        let raw="two people standing, blue jacket, artist:wlop, wlop, best quality, {nixeu}, 1.5::artist:foo::, rim light, digital art, cel shading, anime style, expert shading, masterpiece, blue jacket"
+        let facts=LabCompiler.facts(raw)
+        XCTAssertTrue(facts.contains("blue jacket"))
+        XCTAssertTrue(Set(facts).isSubset(of:["two people standing","blue jacket"]))
+        let s=Settings()
+        var run=LabRun(reference:"a",goal:"厚涂",controls:try LabRun.controls(s),scene:facts.joined(separator:", "))
+        run.words=["backlighting"]
+        run.options=[ArtistRecord(tag:"artist:wlop",source:"local",evidence:"index",note:"")]
+        let recipe=LabCompiler.base(run,settings:s)
+        XCTAssertEqual(try PromptBuilder.build(recipe,library:[]),run.scene)
+        XCTAssertTrue(recipe.artists.isEmpty)
+        XCTAssertEqual(recipe.style,"")
+        XCTAssertTrue(run.compatible(s,reference:"a",goal:"厚涂"))
+        XCTAssertFalse(run.compatible(s,reference:"b",goal:"厚涂"))
+        var copy=s
+        copy.seed &+= 1
+        XCTAssertFalse(run.compatible(copy,reference:"a",goal:"厚涂"))
+        let steps=LabCompiler.choices(run,best:recipe,library:run.options,precision:.standard)
+        XCTAssertEqual(steps.count,2)
+        let artist=try XCTUnwrap(steps.first(where:{$0.kind=="artist"}))
+        XCTAssertEqual(artist.recipe.style,"")
+        XCTAssertEqual(artist.recipe.artists.count,1)
+        XCTAssertEqual(artist.recipe.parameters?.seed,s.seed)
+        run.keys.insert(artist.key)
+        XCTAssertEqual(LabCompiler.choices(run,best:recipe,library:run.options,precision:.standard).count,1)
+        run.locked.insert(run.options[0].id)
+        let locked=LabCompiler.choices(run,best:artist.recipe,library:run.options,precision:.maximum)
+        XCTAssertEqual(locked.map(\.kind),["technique"])
+        XCTAssertNil(LabCompiler.corrected(scene:run.scene,remove:"",add:"artist:abc"))
+        XCTAssertNil(LabCompiler.corrected(scene:run.scene,remove:"",add:"coat, hat"))
+    }
+    func testIndependentScoresRejectDriftAndMaskChanges() {
+        func grade(_ structure:Int,_ match:Int,_ first:Int=95,_ hair:Int=90)->LabGrade {
+            var style=Array(repeating:match,count:12)
+            style[8]=hair
+            return LabGrade(content:[first,structure,structure,structure,structure,structure,structure],
+                style:style,severe:false,reason:"test",fix:"",remove:"",closer:true)
+        }
+        let baseline=grade(92,71)
+        XCTAssertTrue(baseline.ready)
+        XCTAssertFalse(baseline.passed)
+        XCTAssertTrue(grade(92,95).improves(baseline,frozen:true))
+        XCTAssertFalse(grade(80,99).improves(baseline,frozen:true))
+        XCTAssertFalse(grade(98,99,20).improves(baseline,frozen:true))
+        XCTAssertFalse(grade(92,98,95,-1).improves(baseline,frozen:true))
+        XCTAssertTrue(grade(92,93,95,-1).passed)
+        XCTAssertFalse(grade(92,93,95,131).valid)
+        XCTAssertEqual(LabGrade.weights.reduce(0,+),100)
+    }
+    func testMemoryRequiresIndependentReferences() {
+        let row=TrialMemory(reference:"a",model:"5",feature:"线条",artist:"sample",change:"shift",delta:3,accepted:true)
+        var other=row
+        other.reference="b"
+        XCTAssertTrue(TrialMemory.hints([row,row],model:"5",feature:"线条",excluding:"c").isEmpty)
+        XCTAssertTrue(TrialMemory.hints([row,other],model:"5",feature:"线条",excluding:"a").isEmpty)
+        XCTAssertEqual(TrialMemory.hints([row,other],model:"5",feature:"线条",excluding:"c").count,1)
+    }
+    func testUnmodifiedBundledModulesOnlyAndLegacyState() throws {
+        XCTAssertEqual(NativeModules.packages.count,3)
+        for module in NativeModules.packages {
+            XCTAssertTrue(NativeModules.includes(module))
+            var custom=module
+            custom.source+=" custom"
+            XCTAssertFalse(NativeModules.includes(custom))
+        }
+        let state=try JSONDecoder().decode(SavedState.self,from:Data(#"{"artists":[],"images":[],"recipes":[],"logs":[]}"#.utf8))
+        XCTAssertNil(state.lab)
+        let library=try HuaPiLibrary.bundled.get()
+        let preset=try XCTUnwrap(library.recipes.first(where:{!library.anchors($0).isEmpty}))
+        XCTAssertEqual(library.shortlist(goal:preset.id,terms:[],model:Settings.full5).first?.id,preset.id)
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testLabResumesReviewWithoutPayingTwiceAndConfirmsOnNewSeed() async throws {
+        let store=StudioStore()
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
+            for image in store.state.images { try? FileManager.default.removeItem(at:Disk.imageURL(image.file)) }
+        }
+        var cfg=Settings()
+        cfg.model="lab-fixture"
+        cfg.naiBase="https://images.example.org"
+        cfg.automatedTests=true
+        cfg.automaticParameters=false
+        cfg.evo.webDiscovery=false
+        cfg.evo.publicSearch=false
+        cfg.danbooru=DanPreferences(enabled:false)
+        cfg.useModelCache=false
+        cfg.maxImages=4
+        store.settings=cfg
+        store.replaceReference(qualityFixture())
+        store.goal="逆光"
+        let old=Recipe(name:"previous",artists:[],scene:"old content",style:"forbidden",negative:"old negative",analysis:"")
+        try store.addRecipe(old)
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        var prompts=[String](),seeds=[Int](),reviews=0
+        MockProtocol.handler={ request in
+            var raw=request.httpBody
+            if raw==nil,let stream=request.httpBodyStream {
+                stream.open();defer {stream.close()}
+                var bytes=[UInt8](repeating:0,count:8192),data=Data()
+                while true {
+                    let n=stream.read(&bytes,maxLength:bytes.count)
+                    if n<=0 {break}
+                    data.append(contentsOf:bytes.prefix(n))
+                }
+                raw=data
+            }
+            let body=try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(raw)) as? [String:Any])
+            if request.url?.path.hasSuffix("/generate-image")==true {
+                let params=try XCTUnwrap(body["parameters"] as? [String:Any])
+                prompts.append(try XCTUnwrap(body["input"] as? String))
+                seeds.append(try XCTUnwrap(params["seed"] as? Int))
+                XCTAssertEqual(params["qualityToggle"] as? Bool,false)
+                XCTAssertEqual(params["negative_prompt"] as? String,LabCompiler.negative)
+                XCTAssertNil(params["image"])
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let instruction=try XCTUnwrap(messages[0]["content"] as? String)
+            let answer:String
+            if instruction.contains("内容基准") {
+                answer = #"{"facts":["blue jacket","red umbrella","artist:wlop","masterpiece","cel shading","backlighting"]}"#
+            } else if instruction.contains("渐进实测复盘") {
+                reviews+=1
+                let parts=try XCTUnwrap(messages[1]["content"] as? [[String:Any]])
+                XCTAssertEqual(parts.count,prompts.count==1 ? 3:4)
+                if reviews==1 {answer="{}"}
+                else {
+                    let grade=LabGrade(content:Array(repeating:95,count:7),style:Array(repeating:prompts.count==1 ? 62:94,count:12),severe:false,reason:"光影",fix:"",remove:"",closer:true)
+                    answer=String(decoding:try JSONEncoder().encode(grade),as:UTF8.self)
+                }
+            } else if instruction.contains("单变量试验") {
+                answer = #"{"index":0,"reason":"光影"}"#
+            } else {
+                answer = #"{"is_fused_style":false,"base_percent":100,"features":[{"term":"赛璐璐","layer":"base","region":"脸部","confidence":94},{"term":"逆光","layer":"base","region":"轮廓","confidence":91}]}"#
+            }
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":["content":answer]]]]))
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{ _ in "fixture" })
+        defer { agent.stop() }
+        agent.start(progressive:true)
+        for _ in 0..<300 where agent.running { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(prompts.count,1,store.notice)
+        XCTAssertNotNil(store.state.lab?.pending?.image,store.notice)
+        let bytes=try JSONEncoder().encode(store.state)
+        store.state=try JSONDecoder().decode(SavedState.self,from:bytes)
+        XCTAssertTrue(store.state.lab?.blocked==false)
+        store.notice=""
+        agent.start(progressive:true,resume:true)
+        for _ in 0..<500 where agent.running { try await Task.sleep(for:.milliseconds(50)) }
+        XCTAssertFalse(agent.running)
+        let run=try XCTUnwrap(store.matchingLab,store.notice)
+        XCTAssertTrue(run.finished,store.notice+" "+run.status)
+        XCTAssertEqual(reviews,4)
+        XCTAssertEqual(prompts.count,3,store.notice)
+        guard prompts.count==3 else { return }
+        XCTAssertEqual(prompts[0],"blue jacket, red umbrella")
+        XCTAssertNotEqual(prompts[0],prompts[1])
+        XCTAssertEqual(prompts[1],prompts[2])
+        XCTAssertEqual(seeds,[42,42,104771])
+        XCTAssertEqual(store.state.recipes.count,2)
+        let final=try XCTUnwrap(store.recipe)
+        XCTAssertTrue(store.proofLabel(final).contains("双种子实测通过"))
+        store.settings.seed &+= 1
+        XCTAssertFalse(store.proofLabel(final).contains("最终配方"))
+        store.settings=cfg
+        store.state.images.removeFirst()
+        XCTAssertFalse(store.proofLabel(final).contains("最终配方"))
+    }
+}
+

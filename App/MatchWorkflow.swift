@@ -72,9 +72,13 @@ extension StudioStore {
             guard let selected=try? params.applying(to:settings) else { return "草案 · 参数待检查" }
             active=selected
         } else { active=settings }
+        if tests.contains(where:{labProof($0,draft:draft,prompt:text,active:active)}) {
+            return "双种子实测通过 · 最终配方"
+        }
         if (reference==nil || proofDigest != nil),tests.contains(where:{ $0.proves(draft,prompt:text,using:active,reference:proofDigest) }) {
             return reference==nil ? "原参考图实测通过 · 最终配方":"实测通过 · 最终配方"
         }
+        if tests.contains(where:{$0.trial != nil && $0.usableForAnalysis}) { return "已逐项实测 · 尚未通过双种子验证" }
         if tests.contains(where:{$0.fusionReview?.valid==true && $0.usableForAnalysis}) {
             return "已有对比记录 · 当前条件未定稿"
         }

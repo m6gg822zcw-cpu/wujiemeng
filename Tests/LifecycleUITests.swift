@@ -14,6 +14,9 @@ final class LifecycleUITests: XCTestCase {
         let center = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "反推扩展")).firstMatch
         XCTAssertTrue(center.waitForExistence(timeout: 8), app.debugDescription)
         center.tap()
+        let legacy=app.descendants(matching:.any).matching(identifier:"legacyModules").firstMatch
+        XCTAssertTrue(legacy.waitForExistence(timeout:8))
+        legacy.tap()
         let install = app.buttons["installStyleSkill"]
         XCTAssertTrue(install.waitForExistence(timeout: 8))
         install.tap()
@@ -49,12 +52,20 @@ final class LifecycleUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["tab-0"].waitForExistence(timeout: 20))
         for round in 0..<3 {
-            for tab in [1,2,3,4,5,0] {
+            for tab in [6,2,3,5,0] {
                 let button = app.buttons["tab-\(tab)"]
                 XCTAssertTrue(button.waitForExistence(timeout: 8))
                 button.tap()
                 if tab==5 { XCTAssertTrue(app.textFields["leisure-address"].waitForExistence(timeout:6)) }
-                if tab==4 { XCTAssertTrue(app.staticTexts["学习中心"].waitForExistence(timeout:6)) }
+                if tab==6 {
+                    XCTAssertTrue(app.buttons["source-1"].waitForExistence(timeout:8))
+                    app.buttons["source-1"].tap()
+                    XCTAssertTrue(app.staticTexts["画师检索"].waitForExistence(timeout:8))
+                    app.buttons["source-4"].tap()
+                    XCTAssertTrue(app.staticTexts["学习中心"].waitForExistence(timeout:8))
+                    app.buttons["source-6"].tap()
+                    XCTAssertTrue(app.buttons["library-index"].waitForExistence(timeout:8))
+                }
                 XCTAssertEqual(app.state, .runningForeground)
             }
             app.buttons["history"].tap()

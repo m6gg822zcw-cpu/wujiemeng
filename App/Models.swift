@@ -37,6 +37,7 @@ struct Settings: Codable, Equatable {
         if naiModel == "nai-diffusion-4-5-full" { naiModel = Self.full5 }
     }
     var evolution: EvolutionOptions?
+    var labLimit:Int?
     var maxRounds = 0
     var maxImages = -1
     var maxTokens = 4096
@@ -132,6 +133,7 @@ struct TestImage: Codable, Identifiable {
     var negative: String
     var seed: UInt32
     var settings: Settings
+    var trial:TrialResult?
     var review = ""
     var serverReview: String? = nil
     var visualLesson: VisualLesson?
@@ -165,6 +167,8 @@ struct SavedState: Codable {
     var logs: [RunLog] = []
     var assessments: [StyleMatch]?
     var studies:[ArtistStudy]?
+    var lab:LabRun?
+    var localTrials:[TrialMemory]?
 }
 
 enum PromptBuilder {

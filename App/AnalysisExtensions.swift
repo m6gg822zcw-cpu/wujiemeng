@@ -167,8 +167,10 @@ enum ExtensionImport {
         try JSONEncoder().encode(items).write(to:Disk.root.appendingPathComponent("extensions-v1.json"),options:[.atomic,.completeFileProtection])
         extensions = items
     }
-    func extensionNotes(_ phase: ExtensionHook, goal: String, draft: [String:Any] = [:]) async throws -> String {
-        let active = extensions.filter { $0.enabled && $0.hooks.contains(phase) }
+    func extensionNotes(_ phase: ExtensionHook, goal: String, draft: [String:Any] = [:], native:Bool=false) async throws -> String {
+        let active = extensions.filter { item in
+            item.enabled && item.hooks.contains(phase) && !(native && NativeModules.includes(item))
+        }
         guard !active.isEmpty else { return "" }
         var input: [String:Any] = ["apiVersion":1,"phase":phase.rawValue,"goal":goal,"draft":draft,"targetNAI":settings.targetNAI,"reference":NSNull()]
         if active.contains(where:{ $0.kind == .plugin }), let ref = reference {
