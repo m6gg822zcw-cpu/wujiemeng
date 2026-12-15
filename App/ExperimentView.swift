@@ -59,51 +59,88 @@ struct SourceLibrary:View {
         case index,huapi,dan,settings,inference
         var id:Int { rawValue }
     }
-    @State private var sheet:Destination?
-    @State private var clear=false
+    @State private var destination:Destination?
+    private var catalogue:some View {
+        VStack(alignment:.leading,spacing:12) {
+            DreamHeading(title:"资料库",detail:"按画法查找")
+            Text("画法与画师").font(.headline)
+            DreamEntry(title:"双库检索",symbol:"magnifyingglass",value:"技法、画师与作品量") {
+                destination = .index
+            }.accessibilityIdentifier("library-index")
+            DreamEntry(title:"画皮资料",symbol:"paintpalette",value:"画师串与原始参数") { destination = .huapi }
+            DreamEntry(title:"D 站画师与标签",symbol:"photo.stack") { destination = .dan }.disabled(store.busy)
+        }
+    }
+    private var sources:some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("检索与分析").font(.headline)
+            ArtistModePicker(store:store)
+            DreamEntry(title:"来源与进阶参数",symbol:"slider.horizontal.3",value:store.settings.evo.mode.title) {
+                destination = .settings
+            }.disabled(store.busy)
+            DreamEntry(title:"私有服务反推",symbol:"server.rack",value:store.reference==nil ? "先上传原图":"") {
+                destination = .inference
+            }.disabled(store.busy || store.reference==nil)
+        }
+    }
+    @ViewBuilder private func page(_ item:Destination)->some View {
+        switch item {
+        case .index:
+            NavigationStack {
+                StyleLookupView().toolbar {
+                    ToolbarItem(placement:.confirmationAction) { Button("完成"){destination=nil} }
+                }
+            }
+        case .huapi: HuaPiBrowser(store:store,agent:agent)
+        case .dan: DanSheet(store:store)
+        case .inference: InferenceResultView(agent:agent,store:store)
+        case .settings:
+            NavigationStack {
+                EvolutionView(store:store,learning:store.learning).toolbar {
+                    ToolbarItem(placement:.confirmationAction) { Button("完成"){destination=nil} }
+                }
+            }
+        }
+    }
     var body:some View {
         ScrollView {
             VStack(alignment:.leading,spacing:12) {
-                DreamHeading(title:"资料库",detail:"按画法查找")
-                Text("画法与画师").font(.headline)
-                DreamEntry(title:"双库检索",symbol:"magnifyingglass",value:"技法、画师与作品量"){sheet = .index}
-                    .accessibilityIdentifier("library-index")
-                DreamEntry(title:"画皮资料",symbol:"paintpalette",value:"画师串与原始参数"){sheet = .huapi}
-                DreamEntry(title:"D 站画师与标签",symbol:"photo.stack"){sheet = .dan}.disabled(store.busy)
+                catalogue
                 Divider()
-                Text("检索与分析").font(.headline)
-                ArtistModePicker(store:store)
-                DreamEntry(title:"来源与进阶参数",symbol:"slider.horizontal.3",value:store.settings.evo.mode.title){sheet = .settings}.disabled(store.busy)
-                DreamEntry(title:"私有服务反推",symbol:"server.rack",value:store.reference==nil ? "先上传原图":nil){sheet = .inference}
-                    .disabled(store.busy || store.reference==nil)
+                sources
                 Divider()
-                DisclosureGroup("本机单项试验 · \(store.state.localTrials?.count ?? 0) 条") {
-                    VStack(alignment:.leading,spacing:10) {
-                        Toggle("记录画师调试效果",isOn:$store.settings.evo.track).disabled(store.busy)
-                        ForEach(Array((store.state.localTrials ?? []).prefix(30).enumerated()),id:\.offset) { _,row in
-                            VStack(alignment:.leading) {
-                                Text(row.change).font(.subheadline)
-                                Text(row.feature+" · "+String(row.delta)+" 分 · "+(row.accepted ? "保留":"回退")).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        Button("清除本机单项记录",role:.destructive){clear=true}.disabled(store.busy)
-                    }.padding(.vertical,8)
-                }
+                LocalTrialHistory(store:store)
             }.padding(20).frame(maxWidth:820)
+        }.sheet(item:$destination) { item in page(item) }
+    }
+}
+
+private struct LocalTrialHistory:View {
+    @ObservedObject var store:StudioStore
+    @State private var confirmClear=false
+    private var history:[TrialMemory] { store.state.localTrials ?? [] }
+    private func row(_ item:TrialMemory)->some View {
+        let status:String=item.accepted ? "保留":"回退"
+        return VStack(alignment:.leading) {
+            Text(item.change).font(.subheadline)
+            Text("\(item.feature) · \(item.delta) 分 · \(status)").font(.caption).foregroundStyle(.secondary)
         }
-        .confirmationDialog("清除所有本机单项试验记录？",isPresented:$clear) {
+    }
+    private var tracking:Binding<Bool> {
+        Binding(get:{store.settings.evo.track},set:{store.settings.evo.track=$0})
+    }
+    var body:some View {
+        DisclosureGroup("本机单项试验 · \(history.count) 条") {
+            VStack(alignment:.leading,spacing:10) {
+                Toggle("记录画师调试效果",isOn:tracking).disabled(store.busy)
+                ForEach(0..<min(30,history.count),id:\.self) { index in
+                    if history.indices.contains(index) { row(history[index]) }
+                }
+                Button("清除本机单项记录",role:.destructive){confirmClear=true}.disabled(store.busy)
+            }.padding(.vertical,8)
+        }
+        .confirmationDialog("清除所有本机单项试验记录？",isPresented:$confirmClear) {
             Button("清除",role:.destructive){store.state.localTrials=nil;store.save()}
-        }
-        .sheet(item:$sheet) { item in
-            switch item {
-            case .index:
-                NavigationStack { StyleLookupView().toolbar { Button("完成"){sheet=nil} } }
-            case .huapi:HuaPiBrowser(store:store,agent:agent)
-            case .dan:DanSheet(store:store)
-            case .inference:InferenceResultView(agent:agent,store:store)
-            case .settings:
-                NavigationStack { EvolutionView(store:store,learning:store.learning).toolbar { Button("完成"){sheet=nil} } }
-            }
         }
     }
 }
@@ -152,7 +189,6 @@ struct ExperimentPanel:View {
     @State private var page=0
     @State private var retry=false
     @State private var manual=false
-    @State private var showBase=false
     private let captions=["原图","历史最佳","本轮"]
     private var best:TestImage? { store.labImage(run.best) }
     private var current:TestImage? { store.labImage(run.current) }
