@@ -40,7 +40,11 @@ struct Settings: Codable, Equatable {
     var labLimit:Int?
     var maxRounds = 0
     var maxImages = -1
-    var maxTokens = 4096
+    var maxTokens = 0
+    var useHuaPi:Bool?
+    var outputPolicy41:Bool?
+    var previousTokenLimit:Int?
+    var reproduction:Reproduction?
     var tokenField = "max_tokens"
     var sendParallelToolParameter = false
     var fixedOutputSize: Bool?
@@ -87,6 +91,9 @@ struct Recipe: Codable, Identifiable {
     var targetImageModel: String?
     var styleEvidence: StyleEvidence?
     var originalPage: String? = nil
+    var formula:StyleFormula?
+    var approval:String?
+    var access:FormulaAccess?
     var parentID: UUID? = nil
     var createdAt = Date()
 }
@@ -94,7 +101,7 @@ struct Recipe: Codable, Identifiable {
 extension Recipe {
     func withSceneTags(_ tags: String) -> Recipe {
         var copy = self
-        copy.scene = artists.isEmpty ? [scene, tags].filter { !$0.isEmpty }.joined(separator: ", ") : tags
+        copy.scene = artists.isEmpty && formula==nil ? [scene, tags].filter { !$0.isEmpty }.joined(separator: ", ") : tags
         return copy
     }
 }
@@ -169,17 +176,21 @@ struct SavedState: Codable {
     var studies:[ArtistStudy]?
     var lab:LabRun?
     var localTrials:[TrialMemory]?
+    var formulaEffects:[FormulaEffect]?
 }
 
 enum PromptBuilder {
     static func build(_ recipe: Recipe, library: [ArtistRecord]) throws -> String {
         let weighted = try artistString(recipe, library: library)
+        if let formula=recipe.formula {
+            try formula.validate(recipe,added:weighted)
+            return [recipe.style,weighted,recipe.scene].filter{!$0.isEmpty}.joined(separator:", ")
+        }
         return ([weighted, recipe.style, recipe.scene])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }.joined(separator: ", ")
     }
     static func artistString(_ recipe: Recipe, library: [ArtistRecord]) throws -> String {
-        guard recipe.artists.count <= 16 else { throw StudioError("画师数量不能超过 16 位") }
         var ids = Set<UUID>()
         var keys=Set<String>()
         let weighted = try recipe.artists.map { item -> String in

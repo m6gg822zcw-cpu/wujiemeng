@@ -289,6 +289,7 @@ struct Workbench: View {
                     .accessibilityIdentifier("generationSize").disabled(store.busy)
                 }
                 PrecisionBar(store:store)
+                FormulaStrategyBar(store:store)
                 Button {
                     if store.matchingLab != nil { restart=true }
                     else { agent.start(supplementaryReferences:extraImages,progressive:true) }
@@ -571,9 +572,9 @@ struct BrowserPane: View {
                             }
                             Button("原样保存到配方") {
                                 do {
-                                    try store.addRecipe(Recipe(name: title.isEmpty ? "法典词条" : title,
-                                        artists: [], scene: positive, style: "", negative: negative,
-                                        analysis: "原始提示词", originalPage: sourceURL))
+                                    let item=try StyleFormula(title:title.isEmpty ? "法典词条":title,source:sourceURL,
+                                        model:store.settings.naiModel,positive:positive,negative:negative)
+                                    try store.addRecipe(item.styleOnly(store.settings))
                                     showExtract = false
                                     store.tab = 2
                                 } catch { extractionError = error.localizedDescription }
@@ -739,6 +740,7 @@ struct RecipePane: View {
                                 .disabled(store.busy).accessibilityLabel("编辑配方")
                         }
                         Text(store.proofLabel(recipe)).font(.caption.bold()).foregroundStyle(Theme.cyan)
+                        FormulaSourceLink(store:store,recipe:recipe)
                         if let target = recipe.targetImageModel { Text("组装时的生图模型 · " + target).font(.caption).foregroundStyle(.secondary) }
                         if !recipe.artists.isEmpty || recipe.originalPage != nil {
                             DisclosureGroup("画师来源") {
@@ -822,6 +824,11 @@ struct RecipeEditor: View {
         NavigationStack {
             Form {
                 Section("配方") { TextField("配方名", text: $draft.name) }
+                if let source=draft.formula {
+                    FormulaEditorFields(draft:$draft,item:source,tested:store.state.images.contains(where:{
+                        $0.recipe.formula?.id==source.id && $0.trial?.kind=="formula" && $0.usableForAnalysis && $0.trial?.grade.valid==true
+                    }))
+                }
                 Section("画师权重") {
                     ForEach(FusionNames.issues(draft.artists),id:\.self) { Text($0).font(.footnote).foregroundStyle(.orange) }
                     ForEach($draft.artists) { $artist in
@@ -846,10 +853,10 @@ struct RecipeEditor: View {
                             Button(item.tag) { draft.artists.append(ArtistWeight(id: item.id, weight: 1, source:item.source)) }
                         }
                     }
-                }
+                }.disabled(draft.formula != nil && draft.access != .full)
                 Section("画面 TAG") { TextEditor(text: $draft.scene).frame(minHeight: 90) }
-                Section("风格与质量 TAG") { TextEditor(text: $draft.style).frame(minHeight: 70) }
-                Section("负面提示词") { TextEditor(text: $draft.negative).frame(minHeight: 90) }
+                Section("风格与质量 TAG") { TextEditor(text: $draft.style).frame(minHeight: 70) }.disabled(draft.formula != nil && draft.access != .full)
+                Section("负面提示词") { TextEditor(text: $draft.negative).frame(minHeight: 90) }.disabled(draft.formula != nil && draft.access != .full)
                 Section("观察与选择依据") { TextEditor(text: $draft.analysis).frame(minHeight: 70) }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
             }.navigationTitle("编辑配方")
@@ -857,7 +864,7 @@ struct RecipeEditor: View {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
-                            do { try store.updateRecipe(draft); dismiss() }
+                            do { if draft.access == .full {try draft.authorize(store.state.artists)};try store.updateRecipe(draft); dismiss() }
                             catch { self.error = error.localizedDescription }
                         }
                     }
@@ -1001,6 +1008,7 @@ struct GalleryPane: View {
                     VStack(alignment: .leading, spacing: 16) {
                         GalleryImage(name: test.file, limit: 1280)
                         OriginalActions(test:test) { detailOriginal=true }
+                        RequestDetails(recipe:test.recipe,prompt:test.prompt,negative:test.negative)
                         Text(test.recipe.name).font(.title3.bold())
                         Text("\(test.settings.width) × \(test.settings.height) · \(test.settings.steps) steps · CFG \(test.settings.scale, specifier: "%.1f")")
                             .font(.caption).foregroundStyle(.secondary)

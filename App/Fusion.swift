@@ -61,8 +61,8 @@ enum FusionNames {
     static func parse(_ raw:String,aliases:[String:String]=[:],userList:Bool=false)->[Pick] {
         var result=[Pick]()
         let regex=try? NSRegularExpression(pattern:#"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*::\s*([^:]+|(?i:artist):[^:]+?)\s*::\s*$"#)
-        let pieces=String(raw.prefix(20000)).components(separatedBy:CharacterSet(charactersIn:",，\n"))
-        for part in pieces.prefix(256) {
+        let pieces=raw.components(separatedBy:CharacterSet(charactersIn:",，\n"))
+        for part in pieces {
             var field=part.trimmingCharacters(in:.whitespacesAndNewlines)
             var weight=1.0
             let ns=field as NSString

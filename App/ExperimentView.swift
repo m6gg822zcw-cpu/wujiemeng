@@ -136,11 +136,12 @@ private struct LocalTrialHistory:View {
                 ForEach(0..<min(30,history.count),id:\.self) { index in
                     if history.indices.contains(index) { row(history[index]) }
                 }
+                FormulaHistory(rows:store.state.formulaEffects ?? [])
                 Button("清除本机单项记录",role:.destructive){confirmClear=true}.disabled(store.busy)
             }.padding(.vertical,8)
         }
         .confirmationDialog("清除所有本机单项试验记录？",isPresented:$confirmClear) {
-            Button("清除",role:.destructive){store.state.localTrials=nil;store.save()}
+            Button("清除",role:.destructive){store.state.localTrials=nil;store.state.formulaEffects=nil;store.save()}
         }
     }
 }
@@ -309,6 +310,7 @@ struct ExperimentPanel:View {
             if !run.detail.isEmpty { Text(run.detail).font(.footnote).foregroundStyle(.secondary) }
             if !run.next.isEmpty { Text(run.next).font(.footnote).foregroundStyle(Theme.violet) }
             controls
+            FormulaTrialSummary(store:store,run:run)
             if let grade=current?.trial?.grade {
                 DisclosureGroup("本轮逐项评分") {
                     scoreRows(LabGrade.contentAxes,grade.content)

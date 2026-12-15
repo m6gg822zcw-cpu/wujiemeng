@@ -140,6 +140,10 @@ struct HuaPiBrowser: View {
         let note=store.goal.components(separatedBy:"\n").filter{ !$0.hasPrefix("画皮候选：") && !$0.isEmpty }
         let choices=[selection,blend=="自动" ? "":blend,direction].filter{!$0.isEmpty}
         store.goal=(note+(choices.isEmpty ? []:["画皮候选："+choices.joined(separator:" · ")])).joined(separator:"\n")
+        if let library=try? HuaPiLibrary.bundled.get(),
+           let row=library.recipes.first(where:{selection.contains("（"+$0.id+"）")}) {
+            store.preferredFormula=StyleFormula.hp(row,library:library,model:store.settings.naiModel)
+        }
         store.tab=0
         dismiss()
     }

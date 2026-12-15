@@ -272,6 +272,7 @@ private struct DiscoveryControls:View {
     var body:some View {
         Section {
             if !options.atlasOnly {
+            Toggle("检索画皮原始配方",isOn:Binding(get:{ store.settings.useHuaPi != false },set:{ store.settings.useHuaPi=$0 }))
             Toggle(isOn:Binding(get:{ options.allowsSearch },set:{ store.settings.evo.publicSearch=$0 })) {
                 Label("允许模型全网检索",systemImage:"globe.asia.australia")
             }

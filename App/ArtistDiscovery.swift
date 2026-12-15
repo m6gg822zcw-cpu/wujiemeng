@@ -202,7 +202,7 @@ struct ArtistPool {
         }
         return out
     }
-    static func fetchCommunity(_ source:ArtistSource,terms:[PaintTerm],model:String) async throws -> [ArtistLead] {
+    static func fetchCommunity(_ source:ArtistSource,terms:[PaintTerm],model:String) async throws -> (all:[ArtistLead],singles:[ArtistLead],formulas:[StyleFormula]) {
         let file=source.id=="mix-v5" ? "v5-confirmed-artist-strings.md":"artist-strings.md"
         let url=URL(string:"https://raw.githubusercontent.com/2332239652/novelai-assistant/master/"+file)!
         let cfg=URLSessionConfiguration.ephemeral
@@ -214,7 +214,10 @@ struct ArtistPool {
         let (data,response)=try await session.data(from:url)
         guard (response as? HTTPURLResponse)?.statusCode==200,data.count<1_000_000,
               let raw=String(data:data,encoding:.utf8) else { throw StudioError("社区配方暂不可读") }
-        return community(raw,source:source,terms:terms,model:model)
+        let all=community(raw,source:source,terms:terms,model:model)
+        let formulas=StyleFormula.parseCommunity(raw,source:source,terms:terms,model:model)
+        let composite=Set(formulas.filter{$0.kind != .solo}.flatMap(\.names).map(PromptBuilder.artistKey))
+        return (all,all.filter{!composite.contains($0.key)},formulas)
     }
 }
 

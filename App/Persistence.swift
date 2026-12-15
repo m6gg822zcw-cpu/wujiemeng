@@ -106,9 +106,11 @@ enum Disk {
         DispatchQueue.main.async { self?.notice = "保存失败 · " + message }
     }
     @Published private(set) var referenceRevision = UUID()
+    @Published var preferredFormula:StyleFormula?
     @Published var inferenceReport: InferenceResult?
     @Published var danTrace:DanTrace?
     func replaceReference(_ image: UIImage?) {
+        if reference != nil {preferredFormula=nil}
         danTrace=nil
         referenceRevision = UUID()
         learning.reset()
@@ -145,8 +147,10 @@ enum Disk {
                 saved.upgradeLimits()
                 if let data=try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data,forKey:"studio.settings.v1") }
             }
+            saved.migrateOutputPolicy()
+            if let encoded=try? JSONEncoder().encode(saved) { UserDefaults.standard.set(encoded,forKey:"studio.settings.v1") }
             settings = saved
-        } else { var s=Settings(); s.upgradeLimits(); settings=s }
+        } else { var s=Settings(); s.upgradeLimits(); s.migrateOutputPolicy(); settings=s }
         UserDefaults.standard.set(true, forKey: "studio.migrated.110")
         state = SavedState()
         goal = UserDefaults.standard.string(forKey: "studio.goal") ?? ""

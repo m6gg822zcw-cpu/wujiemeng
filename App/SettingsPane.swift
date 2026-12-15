@@ -128,7 +128,7 @@ struct SettingsPane: View {
                     TextField("法典网址", text: $store.settings.codexURL)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     NavigationLink("画风进化与调用预算") { EvolutionView(store:store,learning:store.learning) }
-                    Stepper("最大输出 \(store.settings.maxTokens) token", value: $store.settings.maxTokens, in: 1024...32768, step: 1024)
+                    OutputLimit(value:$store.settings.maxTokens,previous:store.settings.previousTokenLimit)
                     Picker("输出长度参数", selection: $store.settings.tokenField) {
                         Text("max_tokens").tag("max_tokens")
                         Text("max_completion_tokens").tag("max_completion_tokens")

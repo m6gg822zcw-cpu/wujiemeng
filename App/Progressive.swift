@@ -7,6 +7,13 @@ struct LabRun:Codable {
     var scene:String
     var features=""
     var layers:StyleLayers?
+    var formulas:[StyleFormula]?
+    var method:Reproduction?
+    var protections:[String:FormulaAccess]?
+    var openParts:[String:Set<String>]?
+    var pinned:String?
+    var priority:StyleFormula?
+    var oversized:String?
     var options=[ArtistRecord]()
     var words=[String]()
     var verified=[String:String]()
@@ -176,11 +183,16 @@ enum LabCompiler {
                       style:"",negative:negative,analysis:"内容基准",parameters:params,targetImageModel:s.naiModel)
     }
     static func choices(_ run:LabRun,best:Recipe,library:[ArtistRecord],precision:Exploration)->[LabStep] {
+        if run.strategy == .exact || run.mode(for:best) == .locked { return [] }
         var result=[LabStep](),seen=run.keys
         func include(_ value:Recipe,_ name:String,_ kind:String) {
             var draft=value
             draft.analysis=name
-            if let layers=run.layers {
+            if draft.formula != nil {
+                draft.access=run.mode(for:best)
+                do { try draft.authorize(library) } catch { return }
+            }
+            if let layers=run.layers,draft.formula==nil {
                 let ids=Set(draft.artists.map{$0.id.uuidString})
                 draft.styleEvidence=StyleEvidence(layers:layers,verified:run.verified.filter { ids.contains($0.key) },
                     techniqueTags:split(draft.style).map(StyleFilter.core))
@@ -188,19 +200,25 @@ enum LabCompiler {
             guard let step=try? LabStep.make(draft,name,kind,library),seen.insert(step.key).inserted else { return }
             result.append(step)
         }
+        for (copy,label,kind) in StyleFormula.adjustments(run,best,precision:precision) {
+            include(copy,label,kind)
+        }
+        if let source=best.formula,run.mode(for:best) == .partial,run.openParts?[source.id] != nil { return result }
         let styles=split(best.style)
         for term in run.words where !styles.contains(term) {
             var draft=best
-            draft.style=(styles+[term]).joined(separator:", ")
+            draft.style=best.style.isEmpty ? term:best.style+", "+term
             include(draft,"加入技法 · "+term,"technique")
         }
         let selected=Set(best.artists.map(\.id))
-        let fresh=run.options.filter { !selected.contains($0.id) }
-        if selected.count<3 {
+        let inSource=Set(best.formula==nil ? []:FormulaSyntax.names(best.style))
+        let fresh=run.options.filter { !selected.contains($0.id) && !inSource.contains(FusionNames.clean($0.tag) ?? "") }
+        let firstArtist=selected.isEmpty && inSource.isEmpty
+        if !fresh.isEmpty {
             for row in fresh.prefix(24) {
                 var draft=best
-                draft.artists.append(ArtistWeight(id:row.id,weight:selected.isEmpty ? 1.0:0.55,source:row.source,role:selected.isEmpty ? "核心":"辅助"))
-                include(draft,(selected.isEmpty ? "主画师 · ":"辅画师 · ")+row.tag,"artist")
+                draft.artists.append(ArtistWeight(id:row.id,weight:firstArtist ? 1.0:0.55,source:row.source,role:firstArtist ? "核心":"辅助"))
+                include(draft,(firstArtist ? "主画师 · ":"辅画师 · ")+row.tag,"artist")
             }
         }
         for (i,item) in best.artists.enumerated() where !run.locked.contains(item.id) {
@@ -222,7 +240,7 @@ enum LabCompiler {
             if !draft.artists.isEmpty { draft.artists[0].role="核心" }
             include(draft,"去掉画师 · "+record.tag,"prune")
         }
-        for term in styles {
+        for term in styles where best.formula==nil {
             var draft=best
             draft.style=styles.filter { $0 != term }.joined(separator:", ")
             include(draft,"去掉技法 · "+term,"prune")

@@ -61,7 +61,9 @@ final class APIClient {
         var body: [String: Any] = [
             "model": settings.model, "messages": learningHint?.injecting(messages) ?? messages, "stream": false
         ]
-        body[settings.tokenField == "max_completion_tokens" ? "max_completion_tokens" : "max_tokens"] = settings.maxTokens
+        if settings.maxTokens>0 {
+            body[settings.tokenField == "max_completion_tokens" ? "max_completion_tokens" : "max_tokens"] = settings.maxTokens
+        }
         if !tools.isEmpty {
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -87,12 +89,12 @@ final class APIClient {
         let data = try await request(url: url, key: key, body: body, estimate:learningHint?.estimate ?? 0, auxiliary:auxiliary)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = object["choices"] as? [[String: Any]], let first = choices.first,
-              let message = first["message"] as? [String: Any] else {
+              var message = first["message"] as? [String: Any] else {
             throw StudioError("模型返回格式不兼容：需要 Chat Completions 的 message")
         }
         if !auxiliary { usage.record(object["usage"] as? [String:Any]) }
         if first["finish_reason"] as? String == "length" {
-            throw StudioError("模型输出被截断，请在设置中提高最大输出 token 后重试")
+            message=try await recover(message,at:url,key:key,body:body,auxiliary:auxiliary)
         }
         try Task.checkCancellation()
         let reason = first["finish_reason"] as? String
@@ -215,3 +217,67 @@ final class UsageMeter: @unchecked Sendable {
         return "主模型 \(primary) 次 · 协作 \(other) 次 · NAI 提交 \(images) 次 · 本地命中 \(hits) 次\n主模型输入 \(show(input,inputs)) · 输出 \(show(output,outputs)) · 学习文本约 \(estimate) token"
     }
 }
+
+extension Settings {
+    mutating func migrateOutputPolicy() {
+        guard outputPolicy41 != true else { return }
+        if maxTokens>0 { previousTokenLimit=maxTokens }
+        maxTokens=0
+        outputPolicy41=true
+    }
+}
+
+extension APIClient {
+    // Recover text only. Never submit a partial tool call, replay a tool result,
+    // or call the image endpoint from this loop. Each request uses UsageMeter.
+    private func recover(_ first:[String:Any],at url:URL,key:String,body:[String:Any],auxiliary:Bool) async throws ->[String:Any] {
+        var message=first
+        var calls=first["tool_calls"] as? [[String:Any]] ?? []
+        var function=calls.last?["function"] as? [String:Any]
+        let tool = !calls.isEmpty
+        let failure=StudioError("模型输出截断，未能安全补全。请调整提供商的输出配置后继续，已生成图片可继续复盘。")
+        if tool {
+            guard let function,let name=function["name"] as? String,!name.isEmpty else { throw failure }
+            for earlier in calls.dropLast() {
+                guard let fn=earlier["function"] as? [String:Any],let args=fn["arguments"] as? String,
+                      (try? JSONSerialization.jsonObject(with:Data(args.utf8))) is [String:Any] else { throw failure }
+            }
+        }
+        var collected=(tool ? function?["arguments"]:first["content"]) as? String ?? ""
+        var requestBody=body
+        for name in ["tools","tool_choice","parallel_tool_calls"] { requestBody.removeValue(forKey:name) }
+        let original=body["messages"] as? [[String:Any]] ?? []
+        var complete=false
+        for _ in 0..<3 {
+            try Task.checkCancellation()
+            let target=tool ? "工具 "+(function?["name"] as? String ?? "")+" 的 arguments JSON":"回复原文"
+            let instruction="刚才的"+target+"因输出上限截断。请严格从断点续写，只返回缺失的后缀，保留必要空格和所有权重符号，不重复已有部分，不要调用工具，不要代码围栏。"
+            var next=original
+            if !collected.isEmpty { next.append(["role":"assistant","content":collected]) }
+            next.append(["role":"user","content":instruction])
+            requestBody["messages"]=next
+            let bytes=try await request(url:url,key:key,body:requestBody,auxiliary:auxiliary)
+            guard let json=try JSONSerialization.jsonObject(with:bytes) as? [String:Any],
+                  let choice=(json["choices"] as? [[String:Any]])?.first,
+                  let reply=choice["message"] as? [String:Any],reply["tool_calls"]==nil,
+                  let fragment=reply["content"] as? String,!fragment.isEmpty else { throw failure }
+            if !auxiliary { usage.record(json["usage"] as? [String:Any]) }
+            if collected.count>16 && fragment.hasPrefix(collected) { collected=fragment }
+            else { collected+=fragment }
+            if choice["finish_reason"] as? String != "length" { complete=true;break }
+        }
+        guard complete else { throw failure }
+        let clean=collected.trimmingCharacters(in:.whitespacesAndNewlines)
+        if tool || clean.hasPrefix("{") || clean.hasPrefix("[") {
+            guard let value=try? JSONSerialization.jsonObject(with:Data(clean.utf8)),
+                  !tool || value is [String:Any] else { throw failure }
+        }
+        if tool {
+            function?["arguments"]=collected
+            calls[calls.count-1]["function"]=function
+            message["tool_calls"]=calls
+        } else { message["content"]=collected }
+        return message
+    }
+}
+

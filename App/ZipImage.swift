@@ -99,6 +99,8 @@ enum ZipImage {
             reason = "生图请求受限，请稍后再试"
         } else if status == 404 || status == 405 || matches(["cannot post", "route not found"]) {
             reason = "未找到生图接口，请检查基础地址与 /ai/generate-image 路径"
+        } else if status == 413 || matches(["prompt too long","prompt is too long","too many tokens","maximum prompt length","prompt length exceeds","提示词过长"]) {
+            reason = "提示词超出接口长度，原文已保留，请另建精简副本"
         } else if status == 400 || status == 422 || matches(["validation error", "invalid parameter"]) {
             reason = "生图参数被拒绝，请核对尺寸、采样器与底模"
         } else if (500...599).contains(status) {

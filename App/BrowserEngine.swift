@@ -542,7 +542,7 @@ import Network
         if(!el)return '';
         const node=el.cloneNode(true);
         node.querySelectorAll('.tag-zh-zh,.tag-zh-detail,button').forEach(x=>x.remove());
-        return (node.textContent||'').trim().slice(0,8000);
+        return (node.textContent||'').trim();
       };
       const lb=q('#lightbox'), active=!!lb&&!lb.hidden&&lb.classList.contains('is-open');
       let positive='',negative='',heading='';
@@ -569,7 +569,7 @@ import Network
           const onScreen=r.bottom>Math.max(0,clip.top) && r.top<Math.min(innerHeight,clip.bottom) && r.right>Math.max(0,clip.left) && r.left<Math.min(innerWidth,clip.right);
           if(typeof visibleOnly!=='undefined' && visibleOnly && !onScreen)continue;
           const title=clean(card.querySelector('.card-title'));
-          const prompt=clean(card.querySelector('.card-tags')).slice(0,2400);
+          const prompt=clean(card.querySelector('.card-tags'));
           const path=clean(card.querySelector('.card-path'));
           const buttons=Array.from(card.querySelectorAll('.card-detail-btn,.zoom-btn'));
           const btn=buttons.find(visible)||buttons[0];
@@ -1360,7 +1360,7 @@ extension BrowserEngine {
                     if let book, let cardBook=path.components(separatedBy:" › ").first,
                        (options as? [String])?.contains(cardBook) == true, cardBook != book { continue }
                     let detail=(book==nil ? "待核对底模 · ":"")+label+" · "+title+" · "+t.search
-                    for tag in ArtistLead.positive(prompt).prefix(8) {
+                    for tag in ArtistLead.positive(prompt) {
                         if let lead=ArtistLead(tag,channel:.atlas,source:source.url,focus:t.label,evidence:detail) {
                             lane.append(lead)
                         }
@@ -2018,6 +2018,16 @@ struct VisualCard {
     let key:String
     let title:String
     let image:UIImage
+    var path=""
+    var preview=""
+    var negative=""
+    var book=""
+    var lane:Int {
+        if path.contains("画风组") || title.contains("画风") {return 2}
+        if path.contains("单画师") {return 1}
+        if preview.isEmpty { return 0 }
+        return FormulaSyntax.names(preview).count==1 ? 1:2
+    }
 }
 
 struct VisualWork {
@@ -2025,7 +2035,23 @@ struct VisualWork {
     let prompt:String
     let image:UIImage
     let fingerprint:UInt64
-    var tags:[String] { ArtistLead.positive(prompt) }
+    var tags:[String] { FormulaSyntax.names(prompt) }
+    var negative=""
+    var path=""
+    var book=""
+    var source=Settings.atlas
+    var parameters=""
+    var declared:Int?
+    func formula(_ model:String,rank:Int,preview:String?)throws->StyleFormula {
+        if !book.isEmpty,ArtistPool.preferredBook([book],model:model)==nil {
+            throw StudioError("法典分册与当前模型不一致")
+        }
+        let marker=(path+" "+title).lowercased()
+        if (marker.contains("nai5f") && model != Settings.full5) ||
+            (marker.contains("nai4.5") && !model.contains("-4-5-")) { throw StudioError("样图版本与底模不符") }
+        return try StyleFormula(title:title,source:source,model:model,positive:prompt,negative:negative,
+            path:path,parameters:parameters,declared:declared,preview:preview,rank:rank)
+    }
 }
 
 extension BrowserEngine {
@@ -2052,7 +2078,7 @@ extension BrowserEngine {
             const text=sel=>card.querySelector(sel)?.textContent?.trim()||'';
             const title=text(box?'#lightboxTitle':'.card-title');
             const key=[card.dataset.id||'',title,text('.card-path'),text('.card-tags').slice(0,512),img.currentSrc||img.src].join('|');
-            results.push({key,title,path:text('.card-path'),id:button?.getAttribute('data-wujie-id')||'',x:x/vw,y:y/vh,w:w/vw,h:h/vh});
+            results.push({key,title,path:text('.card-path'),preview:text('.card-tags'),id:button?.getAttribute('data-wujie-id')||'',x:x/vw,y:y/vh,w:w/vw,h:h/vh});
             break;
         }
     }
@@ -2078,7 +2104,9 @@ extension BrowserEngine {
             guard let cropped=pixels.cropping(to:rect),min(cropped.width,cropped.height)>=80 else { continue }
             let image=UIImage(cgImage:cropped)
             let key=ModelCache.digest(Data(raw.utf8))
-            items.append((VisualCard(key:key,title:title,image:image),listing["positive"] as? String ?? ""))
+            let card=VisualCard(key:key,title:title,image:image,path:row["path"] as? String ?? "",
+                preview:row["preview"] as? String ?? "",negative:listing["negative"] as? String ?? "",book:book)
+            items.append((card,listing["positive"] as? String ?? ""))
         }
         return items
     }
@@ -2130,11 +2158,34 @@ extension BrowserEngine {
         guard let id=matched?["id"] as? String,!id.isEmpty,id.allSatisfy(\.isNumber) else { throw StudioError("原作品已移出视野，未使用旧编号") }
         do {
             try await click(id,visualKey:chosen.key)
-            let details=try await visualPixels(detail:true)
-            guard let (art,prompt)=details.first,!prompt.isEmpty,!ArtistLead.positive(prompt).isEmpty else { throw StudioError("详情缺少已加载的作品或正面画师标签") }
-            let check=await Task.detached(priority:.userInitiated) { QualityCheck.scan(art.image,minimum:160) }.value
-            guard check.passed else { throw StudioError("详情图画质未通过") }
-            let work=VisualWork(title:art.title.isEmpty ? chosen.title:art.title,prompt:prompt,image:art.image,fingerprint:check.fingerprint)
+            var work:VisualWork?
+            for pass in 0..<2 {
+                try Task.checkCancellation()
+                if pass>0 { try await Task.sleep(for:.milliseconds(320)) }
+                _=try await javascript(#"""
+                const box=document.querySelector('#lightbox.is-open');
+                const expand=Array.from(box?.querySelectorAll('button,[role=button]')||[]).filter(b=>/^(展开|展开全部|查看更多|显示全部|show more)$/i.test(b.textContent.trim()));
+                for (const b of expand) if(b.getClientRects().length)b.click();
+                """#)
+                let details=try await visualPixels(detail:true)
+                guard let (art,text)=details.first else {continue}
+                let metadata=try await javascript(Self.formulaFields) as? [String:Any] ?? [:]
+                guard let confirmed=metadata["text"] as? String,confirmed==text,
+                      (metadata["title"] as? String ?? "")==art.title,
+                      (metadata["negativeText"] as? String ?? "")==art.negative,
+                      metadata["collapsed"] as? Bool != true else {continue}
+                let prompt=metadata["positive"] as? String ?? text
+                let negative=metadata["negative"] as? String ?? art.negative
+                guard StyleFormula.readable(prompt),negative.isEmpty || StyleFormula.readable(negative) else { continue }
+                let check=await Task.detached(priority:.userInitiated) { QualityCheck.scan(art.image,minimum:160) }.value
+                guard check.passed else { throw StudioError("详情图画质未通过") }
+                let source=(webView.url?.host=="novelai.quicktagcloud.com" ? webView.url?.absoluteString:nil) ?? Settings.atlas
+                work=VisualWork(title:art.title.isEmpty ? chosen.title:art.title,prompt:prompt,image:art.image,
+                    fingerprint:check.fingerprint,negative:negative,path:chosen.path,book:art.book,
+                    source:source,parameters:metadata["params"] as? String ?? "",declared:metadata["count"] as? Int)
+                break
+            }
+            guard let work else { throw StudioError("两次读取均未确认完整原文，已跳过本作品，不拆取画师") }
             try await closeVisualWork()
             return work
         } catch is CancellationError { throw CancellationError() }
@@ -2149,5 +2200,58 @@ extension BrowserEngine {
         _=try await javascript("document.querySelector('#lightboxClose')?.click()")
         try begin(.detail,before:prior)
         _=try await settle("返回法典作品列表")
+    }
+}
+
+extension BrowserEngine {
+    // Read original tags, not translated display labels. No clipboard access.
+    private static let formulaFields = #"""
+    const root=document.querySelector('#lightbox.is-open');
+    if(!root)return {};
+    const read=sel=>{
+        const n=document.querySelector(sel)?.cloneNode(true);
+        if(!n)return '';
+        n.querySelectorAll('.tag-zh-zh,.tag-zh-detail,button').forEach(x=>x.remove());
+        return n.textContent.trim();
+    };
+    const text=read('#lightboxTags'), negativeText=read('#lightboxNegative');
+    const buttons=Array.from(root.querySelectorAll('button,[role=button]'));
+    const raw=(match,fallback)=>{
+        const b=buttons.find(el=>match.test(el.textContent.trim()));
+        const data=b?.getAttribute('data-clipboard-text')||b?.getAttribute('data-copy-text')||'';
+        if(!data)return fallback;
+        const stem=fallback.replace(/(?:\.{3}|…).*$/s,'').trim();
+        if(stem&&!data.includes(stem))return '';
+        return data;
+    };
+    const positive=raw(/复制正向|复制正面|copy positive/i,text);
+    const negative=raw(/复制负向|复制负面|copy negative/i,negativeText);
+    const params=read('#lightboxParams,#lightboxParameters,[data-generation-parameters],.generation-params');
+    const count=(root.textContent||'').match(/画师\s*(\d+)\s*位/);
+    const collapsed=buttons.some(b=>b.getClientRects().length&&/^(展开|展开全部|显示全部|show more)$/i.test(b.textContent.trim()));
+    return {title:read('#lightboxTitle'),text,negativeText,positive,negative,params,count:count?Number(count[1]):null,collapsed};
+    """#
+
+    // Use the catalogue filter if present. With older layouts the two lanes
+    // are still selected independently from the path on each visible card.
+    func atlasLane(_ lane:Int) async throws -> Bool {
+        guard webView.url?.host=="novelai.quicktagcloud.com" else {return false}
+        let target=lane==1 ? "单画师词典":lane==2 ? "画风组词典":"全部"
+        let switched=try await javascript(#"""
+        if(document.querySelector('#lightbox.is-open'))return false;
+        const tabs=Array.from(document.querySelectorAll('button,[role=tab],[role=button],.filter-chip,.category-tab'));
+        const label=e=>(e.textContent||'').trim().replace(/\s+/g,'').replace(/[\d,]+$/,'');
+        const items=tabs.filter(e=>e.getClientRects().length&&['单画师词典','画风组词典','全部'].includes(label(e)));
+        if(!items.some(e=>label(e)==='单画师词典')||!items.some(e=>label(e)==='画风组词典'))return false;
+        const item=items.find(e=>label(e)===desired);
+        if(!item)return false;
+        if(!item.classList.contains('active')&&item.getAttribute('aria-selected')!=='true')item.click();
+        return true;
+        """#,arguments:["desired":target]) as? Bool ?? false
+        if switched {
+            discardPageEvidence()
+            try await Task.sleep(for:.milliseconds(260))
+        }
+        return switched
     }
 }

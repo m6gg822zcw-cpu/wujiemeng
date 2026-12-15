@@ -6,12 +6,14 @@ struct ReviewProfile: Codable, Identifiable, Equatable {
     var model = ""
     var base = ""
     var sendImage = true
+    var outputLimit:Int?
     var credentialBase: String?
     var account: String { "reviewer." + id.uuidString + "|" + (base.isEmpty ? (credentialBase ?? "") : base) }
 
     func connection(primary: Settings, primaryKey: String, override: String) throws -> (Settings, String) {
         var s = primary
         s.model = model
+        if let outputLimit { s.maxTokens=outputLimit }
         s.apiBase = base.isEmpty ? primary.apiBase : base
         let endpoint = try APIURL.endpoint(s.apiBase, path: "models")
         let sharesEndpoint = endpoint == (try? APIURL.endpoint(primary.apiBase, path: "models"))
@@ -105,6 +107,12 @@ struct ReviewerEditor: View {
                         }
                     }
                     TextField("手动输入模型 ID", text: $draft.model)
+                }
+                Section("最大输出 Token") {
+                    Toggle("跟随主模型",isOn:Binding(get:{draft.outputLimit==nil},set:{ draft.outputLimit=$0 ? nil:0 }))
+                    if draft.outputLimit != nil {
+                        OutputLimit(value:Binding(get:{draft.outputLimit ?? 0},set:{draft.outputLimit=$0}))
+                    }
                 }
                 if visualOnly {
                     Text("启用副 API 复盘后，会发送参考图和测图的缩略图。请使用可信的双图视觉模型。保存后返回上页点选副 API 生效。").font(.footnote).foregroundStyle(.secondary)

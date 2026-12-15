@@ -3825,6 +3825,7 @@ final class VisualPickingTests:XCTestCase {
         XCTAssertEqual(initialY,restoredY)
         XCTAssertEqual(work.tags,["artist:confirmed"])
         XCTAssertEqual(work.title,"Detail work")
+        XCTAssertEqual(work.negative,"artist:wrong")
         let current=try await browser.snapshot()
         XCTAssertEqual(current["active"] as? Bool,false)
         XCTAssertGreaterThan(work.image.size.width,150)
@@ -4534,6 +4535,7 @@ extension RecipeWorkflowTests {
         }
         var cfg=Settings()
         cfg.model="lab-fixture"
+        cfg.useHuaPi=false // Isolate the interrupted single-artist trial from bundled recipes.
         cfg.naiBase="https://images.example.org"
         cfg.automatedTests=true
         cfg.automaticParameters=false
@@ -4624,6 +4626,234 @@ extension RecipeWorkflowTests {
         store.settings=cfg
         store.state.images.removeFirst()
         XCTAssertFalse(store.proofLabel(final).contains("最终配方"))
+    }
+}
+
+
+private func body41(_ request:URLRequest)throws->[String:Any] {
+    var bytes=request.httpBody
+    if bytes==nil,let stream=request.httpBodyStream {
+        stream.open();defer{stream.close()}
+        var data=Data(),buffer=[UInt8](repeating:0,count:8192)
+        while true {
+            let count=stream.read(&buffer,maxLength:buffer.count)
+            if count<=0 {break}
+            data.append(contentsOf:buffer.prefix(count))
+        }
+        bytes=data
+    }
+    return try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(bytes)) as? [String:Any])
+}
+private func reply41(_ text:String,reason:String="stop")throws->(Int,Data) {
+    let message:[String:Any]=["role":"assistant","content":text]
+    let choice:[String:Any]=["message":message,"finish_reason":reason]
+    return (200,try JSONSerialization.data(withJSONObject:["choices":[choice]]))
+}
+
+final class Formula41Tests:XCTestCase {
+    let sample="artist:omone hokoma agm, [artist:houkisei], 0.5::artist:modare::, [artist:ru zhai], {artist:kedama mill}, 0.2::kakure_eria::, 0.8::artist:ningen mame::, artist:ohisashiburi, {{jima}}, very aesthetic, masterpiece, no text, 1.35::A highly intricate photo-style finished cel shading-style character with a photorealistic-style body over a rendering::, anime coloring, 1.63::mixed media::, light particles, soft focus"
+    func testRoutesFiveKindsAndProtectsAmbiguity()throws {
+        let rows:[(String,FormulaKind)]=[("artist:wj_one",.solo),("{artist:wj_one}, soft shading",.enhanced),
+            ("[artist:wj_one], 0.5::artist:wj_two::",.mix),(sample,.full),("smooth shading, soft focus",.technique)]
+        for (raw,kind) in rows {
+            let parsed=FormulaSyntax(raw)
+            XCTAssertEqual(parsed.classify(path:"",declared:nil),kind,raw)
+        }
+        XCTAssertEqual(FormulaSyntax("artist:one").classify(path:"画风组词典",declared:7),.uncertain)
+        XCTAssertEqual(FormulaSyntax("[artist:one, artist:two").classify(path:"",declared:nil),.uncertain)
+        XCTAssertThrowsError(try StyleFormula(title:"broken",source:Settings.atlas,model:Settings.full5,positive:"artist:one, …"))
+    }
+    func testVerbatimPayloadIgnoresCountAndExcerptLimits()throws {
+        let settings=Settings()
+        let names=(0..<25).map{"artist:wj_fixture_"+String($0)}.joined(separator:", ")
+        let positive=sample+", "+String(repeating:"color, ",count:4000)+names
+        let formula=try StyleFormula(title:"277",source:Settings.atlas,model:settings.naiModel,positive:positive,negative:"-1.2::noise::")
+        XCTAssertTrue(formula.names.contains("artist:wj_fixture_24"))
+        let run=LabRun(reference:"test",goal:"",controls:"",scene:"blue jacket")
+        let original=try formula.step(run,settings)
+        let draft=try JSONDecoder().decode(Recipe.self,from:JSONEncoder().encode(original.recipe))
+        let text=try PromptBuilder.build(draft,library:[])
+        XCTAssertEqual(text,positive+", blue jacket")
+        let payload=try NAIRequest.payload(prompt:text,negative:draft.negative,settings:settings)
+        XCTAssertEqual(payload["input"] as? String,text)
+        let params=try XCTUnwrap(payload["parameters"] as? [String:Any])
+        XCTAssertEqual(params["negative_prompt"] as? String,formula.negative)
+        let v4=params["v4_prompt"] as? [String:Any]
+        let caption=v4?["caption"] as? [String:Any]
+        XCTAssertEqual(caption?["base_caption"] as? String,text)
+        XCTAssertEqual(draft.withSceneTags("new scene").scene,"new scene")
+        XCTAssertTrue(FusionNames.parse(positive).contains(where:{$0.tag=="artist:wj_fixture_24"}))
+    }
+    func testProtectionSelectiveEditsAndRestore()throws {
+        let s=Settings()
+        let src=try StyleFormula(title:"277",source:Settings.atlas,model:s.naiModel,positive:"[artist:one], 0.5::artist:two::, 1.63::mixed media::, masterpiece",negative:"noise")
+        var run=LabRun(reference:"x",goal:"",controls:"",scene:"person")
+        var draft=src.original(run,s)
+        draft.style="artist:one"
+        XCTAssertThrowsError(try PromptBuilder.build(draft,library:[]))
+        draft.restoreSource()
+        run.protections=[src.id:.locked]
+        XCTAssertTrue(LabCompiler.choices(run,best:draft,library:[],precision:.standard).isEmpty)
+        run.protections=[src.id:.partial]
+        run.openParts=[src.id:["1.63::mixed media::"]]
+        let edits=LabCompiler.choices(run,best:draft,library:[],precision:.maximum)
+        XCTAssertFalse(edits.isEmpty)
+        for edit in edits {
+            let text=try PromptBuilder.build(edit.recipe,library:[])
+            XCTAssertTrue(text.hasPrefix("[artist:one], 0.5::artist:two::,"))
+            XCTAssertTrue(text.hasSuffix("masterpiece, person"))
+            XCTAssertEqual(edit.recipe.negative,src.negative)
+        }
+        draft=try XCTUnwrap(edits.first?.recipe)
+        draft.style+=" changed"
+        XCTAssertThrowsError(try PromptBuilder.build(draft,library:[]))
+        draft.restoreSource()
+        XCTAssertEqual(draft.style,src.positive)
+    }
+    func testDistinctSourcesSameArtistNoDuplicateOrArtificialWinner()throws {
+        let s=Settings()
+        var run=LabRun(reference:"a",goal:"",controls:"",scene:"umbrella")
+        let items=try ["artist:wj_one","artist:wj_one, soft shading",sample,"artist:wj_one"].map {
+            try StyleFormula(title:"work",source:Settings.atlas,model:s.naiModel,positive:$0)
+        }
+        run.collect(items)
+        XCTAssertEqual(run.sources.count,3)
+        let steps=run.queued(s)
+        XCTAssertEqual(steps.map{$0.recipe.formula?.kind},[.solo,.full,.enhanced])
+        run.keys.insert(try XCTUnwrap(steps.first).key)
+        XCTAssertEqual(run.queued(s).count,2)
+        run.pinned=items[2].id
+        XCTAssertEqual(run.queued(s).map(\.recipe.style),[sample])
+        run.method = .exact
+        XCTAssertTrue(LabCompiler.choices(run,best:items[2].original(run,s),library:[],precision:.maximum).isEmpty)
+    }
+    func testHuaPiPreservesAllPositiveAndNegativeFields()throws {
+        let hp=try HuaPiLibrary.bundled.get()
+        for preset in hp.recipes {
+            let formula=try XCTUnwrap(StyleFormula.hp(preset,library:hp,model:Settings.full5),preset.name)
+            XCTAssertEqual(formula.positive,[preset.artistStr,preset.posStr].filter{!$0.isEmpty}.joined(separator:", "))
+            XCTAssertEqual(formula.negative,preset.negStr)
+            XCTAssertEqual(formula.parameters,preset.paramsText)
+        }
+    }
+    func testMigrationAndIndependentReviewerLimit() throws {
+        var s=Settings()
+        XCTAssertEqual(s.maxTokens,0)
+        s.maxTokens=4096
+        s.migrateOutputPolicy()
+        XCTAssertEqual(s.maxTokens,0)
+        XCTAssertEqual(s.previousTokenLimit,4096)
+        s.maxTokens=262144
+        s.migrateOutputPolicy()
+        XCTAssertEqual(s.maxTokens,262144)
+        var profile=ReviewProfile(model:"vision")
+        profile.outputLimit=0
+        let resolved=try profile.connection(primary:s,primaryKey:"test",override:"")
+        XCTAssertEqual(resolved.0.maxTokens,0)
+        XCTAssertEqual(s.maxTokens,262144)
+    }
+}
+
+extension RecipeWorkflowTests {
+    func testUnlimitedAndCustomTokenFieldsWithResumedJSON() async throws {
+        var s=Settings()
+        s.model="fixture"
+        let api=APIClient(session:sessionForRecipeTests())
+        var count=0
+        defer {MockProtocol.handler=nil}
+        MockProtocol.handler={request in
+            count+=1
+            let body=try body41(request)
+            XCTAssertNil(body["max_tokens"])
+            if count==3 {XCTAssertEqual(body["max_completion_tokens"] as? Int,262144)}
+            else {XCTAssertNil(body["max_completion_tokens"])}
+            switch count {
+            case 1:return try reply41("{\"choice\":",reason:"length")
+            case 2:
+                XCTAssertEqual((body["messages"] as? [[String:Any]])?.count,3)
+                XCTAssertNil(body["tools"])
+                return try reply41("2}")
+            default:return try reply41("ok")
+            }
+        }
+        let messages=[["role":"user","content":"hi"]]
+        let result=try await api.completion(messages:messages,tools:[],settings:s,key:"fixture")
+        XCTAssertEqual(result["content"] as? String,"{\"choice\":2}")
+        s.maxTokens=262144
+        s.tokenField="max_completion_tokens"
+        _=try await api.completion(messages:messages,tools:[],settings:s,key:"fixture")
+        XCTAssertEqual(count,3)
+    }
+
+    func testTruncatedToolArgumentsOnlyCompletedOnce() async throws {
+        var s=Settings()
+        s.model="fixture"
+        let api=APIClient(session:sessionForRecipeTests())
+        var count=0
+        defer {MockProtocol.handler=nil}
+        MockProtocol.handler={request in
+            count+=1
+            XCTAssertFalse(request.url?.path.contains("generate-image")==true)
+            if count==1 {
+                return (200,Data(#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"example","arguments":"{\"value\":"}}]}}]}"#.utf8))
+            }
+            return try reply41("5}")
+        }
+        let message=try await api.completion(messages:[["role":"user","content":"test"]],tools:[],settings:s,key:"fixture")
+        let calls=try XCTUnwrap(message["tool_calls"] as? [[String:Any]])
+        let function=try XCTUnwrap(calls.first?["function"] as? [String:Any])
+        XCTAssertEqual(function["arguments"] as? String,"{\"value\":5}")
+        XCTAssertEqual(count,2)
+    }
+
+    @MainActor func testCompleteSourceActuallySentAndConfirmedWithoutSplitting() async throws {
+        let store=StudioStore()
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.reproduction = .exact
+        s.evo.webDiscovery=false
+        s.evo.publicSearch=false
+        s.useModelCache=false
+        s.maxImages=3
+        store.settings=s
+        store.goal="277"
+        store.replaceReference(qualityFixture())
+        let text="{artist:one}, 0.5::artist:two::, {{jima}}, 1.63::mixed media::, masterpiece, no text"
+        let item=try StyleFormula(title:"277",source:Settings.atlas,model:s.naiModel,positive:text,negative:"noise, blur")
+        store.preferredFormula=item
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        var sent=[String](),negative=[String]()
+        MockProtocol.handler={request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                sent.append(try XCTUnwrap(body["input"] as? String))
+                let p=try XCTUnwrap(body["parameters"] as? [String:Any])
+                negative.append(try XCTUnwrap(p["negative_prompt"] as? String))
+                return (200,png)
+            }
+            XCTAssertNil(body["max_tokens"])
+            XCTAssertNil(body["max_completion_tokens"])
+            if sent.isEmpty {return try reply41(#"{"facts":["blue jacket"]}"#)}
+            let grade=LabGrade(content:Array(repeating:96,count:7),style:Array(repeating:sent.count==1 ? 61:96,count:12),severe:false,reason:"match",fix:"",remove:"",closer:true)
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true)
+        for _ in 0..<300 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(sent,["blue jacket",text+", blue jacket",text+", blue jacket"],store.notice)
+        XCTAssertEqual(negative,[LabCompiler.negative,item.negative,item.negative])
+        XCTAssertEqual(store.recipe?.formula?.positive,text)
+        XCTAssertTrue(store.matchingLab?.finished==true,store.notice)
     }
 }
 

@@ -15,6 +15,7 @@ import Combine
     private var danProofIDs=Set<UUID>()
     private var styleTagOffline=false
     private var visualTried=Set<String>()
+    private var discoveredFormulas=[StyleFormula]()
     private var galleryIndex=0
     var discoveryRevision:UUID?
     private var research=false
@@ -127,6 +128,7 @@ import Combine
         styleWords.removeAll()
         danProofIDs.removeAll()
         styleTagOffline=false
+        discoveredFormulas.removeAll()
         visualTried.removeAll()
         galleryIndex=0
         visualReady=false
@@ -272,6 +274,7 @@ import Combine
         for profile in settings.reviewers ?? [] {
             var connection = settings
             connection.model = profile.model
+            if let limit=profile.outputLimit { connection.maxTokens=limit }
             if !profile.base.isEmpty { connection.apiBase = profile.base }
             guard seen.insert(try identity(connection)).inserted else { continue }
             let saved = profile.storedKey(primaryBase: settings.apiBase, read: readKey)
@@ -907,7 +910,7 @@ import Combine
             }
         }
         if let mixes = page["artistStrings"] as? [String] {
-            page["artistStrings"] = mixes.prefix(8).map { String($0.prefix(1600)) }
+            page["artistStrings"] = mixes
         }
         return page
     }
@@ -1369,6 +1372,7 @@ import Combine
     private func generate(recipe: Recipe, settings base: Settings, manual: Bool = false, frozen:TestImage? = nil, compareReference:Bool=true,labKey:String?=nil) async throws -> (TestImage, UIImage) {
         let s = (base.automaticParameters ?? true) ? try recipe.parameters?.applying(to: base) ?? base : base
         let prompt = try PromptBuilder.build(recipe, library: store.state.artists)
+        if let source=recipe.formula,source.model != s.naiModel { throw StudioError("请切换到原方对应的底模再测图") }
         let revision = store.referenceRevision
         let tracking=base.evo.track && !store.learning.skip
         let pairRequested=compareReference && frozen==nil && store.reference != nil
@@ -2208,8 +2212,7 @@ extension AgentEngine {
                 do {
                     let choice=s.visualChoice ?? VisualChoice(s,secondary:false)
                     let (target,token)=try choice.resolve(s,read:readKey)
-                    var cfg=target
-                    cfg.maxTokens=min(target.maxTokens,1450)
+                    let cfg=target
                     var parts:[[String:Any]]=[["type":"text","text":"观察第一张参考图。"+sample.description+"。数值只作参考，不据此推断笔触。"],
                                               ["type":"image_url","image_url":["url":try photo.modelDataURL(maxSide:1024)]]]
                     for (index,crop) in sample.crops.enumerated() {
@@ -2293,6 +2296,12 @@ extension AgentEngine {
         counts.append("服务器 \(serverNames.count)")
         if let trace { pool.add(ArtistLead(trace,channel:.trace,source:"https://danbooru.donmai.us/",focus:"待核验",evidence:"同图线索")) }
         reserves=pool
+        if progressive && !s.evo.visualFirst && (s.evo.webDiscovery ?? true) {
+            let rows=try await visualCandidates(photo,focus:"对照独立画师与完整画风",settings:s,refill:false)
+            stageLeads(rows)
+            for item in rows { pool.add(item) }
+            counts.append("法典配方 \(discoveredFormulas.count)")
+        }
         if s.evo.visualFirst {
             let picks=try await visualCandidates(photo,focus:"整体画风和互补细节",settings:s,refill:false)
             counts.append("法典视觉 \(picks.count)")
@@ -2302,7 +2311,7 @@ extension AgentEngine {
             }
             let wanted=allowsSolo(s) ? 1:min(s.evo.verifyCount,s.evo.fusionMode == .standard ? 4:2)
             if s.evo.atlasOnly || verifiedIDs.count>=wanted {
-                guard !candidateContext(baseline:nil).isEmpty else { throw StudioError("法典中没有可核对的画师。请检查分册与视觉模型，或改用混合探索。") }
+                guard !candidateContext(baseline:nil).isEmpty || (progressive && !discoveredFormulas.isEmpty) else { throw StudioError("法典中没有可核对的配方。请检查分册与视觉模型，或改用混合探索。") }
                 discoverySummary="法典视觉 · \(visualIndex) 屏 · \(picks.count) 位候选 · \(verifiedIDs.count) 位通过核验"
                 context["检索结果"]=discoverySummary
                 context["本轮候选"]=candidateContext(baseline:nil)
@@ -2467,14 +2476,16 @@ extension AgentEngine {
             collect(library,"个人画师库")
         }
         if s.evo.webDiscovery ?? true {
-            for src in s.artistSources where !(s.evo.visualFirst && src.id=="quicktag") && ["custom","quicktag","mix-v45","mix-v5"].contains(src.id) && src.fit != .other {
+            for src in s.artistSources where !((s.evo.visualFirst || progressive) && src.id=="quicktag") && ["custom","quicktag","mix-v45","mix-v5"].contains(src.id) && src.fit != .other {
                 try ensureRun(s)
                 stage="查"+src.name+" · "+names
                 do {
                     let hits:[ArtistLead]
                     var atlasGroups=[[ArtistLead]]()
                     if src.id.hasPrefix("mix-") {
-                        hits=try await ArtistPool.fetchCommunity(src,terms:localTerms,model:s.naiModel)
+                        let fetched=try await ArtistPool.fetchCommunity(src,terms:localTerms,model:s.naiModel)
+                        hits=progressive ? fetched.singles:fetched.all
+                        if progressive { discoveredFormulas+=fetched.formulas }
                     } else {
                         try await browser.navigate(src.url)
                         try ensureRun(s)
@@ -3123,9 +3134,9 @@ extension AgentEngine {
         return ids.prefix(2).map { cards[$0] }
     }
 
-    private func browseWorks(_ original:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String) async throws -> [ArtistLead] {
-        let views=s.evo.mode.atlasViews
-        let reserve=proving ? 1:assemblyReserve(s)
+    private func browseWorks(_ original:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String,route:Int=0) async throws -> [ArtistLead] {
+        let views=progressive ? max(1,(s.evo.mode.atlasViews+1)/2):s.evo.mode.atlasViews
+        let reserve=(proving || progressive) ? 1:assemblyReserve(s)
         var leads=[ArtistLead](),seen=Set<String>()
         var screens=0,compared=0,details=0
         stage="法典视觉选画师 · 打开分册"
@@ -3135,6 +3146,10 @@ extension AgentEngine {
             openedSources.insert("quicktag")
             visualReady=true
             galleryIndex=0
+        }
+        if route != 0 {
+            let filtered=try await browser.atlasLane(route)
+            store.log("双路选图",(route==1 ? "单画师":"画风组")+(filtered ? " · 已切换分栏":" · 按卡片路径分类"))
         }
         let topics=styleProfile.visualTopics(mode:s.evo.mode,focus:refill ? focus:"",hint:hint,excluding:visualTried)
         let initial=topics.map(\.label).joined(separator:"、")
@@ -3152,7 +3167,7 @@ extension AgentEngine {
                 try ensureRun(s)
                 guard remaining>0,api.usage.remaining>reserve else { break }
                 let fallback=lane==topics.count
-                if fallback && !leads.isEmpty { break }
+                if fallback && (!leads.isEmpty || (progressive && details>0)) { break }
                 let topic=fallback ? nil:topics[lane]
                 if let topic { visualTried.insert(topic.word) }
                 let label=topic?.label ?? "分册浏览"
@@ -3204,7 +3219,9 @@ extension AgentEngine {
                         remaining-=1
                         visualIndex+=1
                         screens+=1
-                        let fresh=all.filter { !visualSeen.contains($0.key) }
+                        let fresh=all.filter { card in
+                            !visualSeen.contains(card.key) && (route==0 || card.lane==route || card.lane==0)
+                        }
                         var pageKeys=Set<String>()
                         let distinct=fresh.filter { pageKeys.insert($0.key).inserted }
                         for start in stride(from:0,to:distinct.count,by:6) {
@@ -3213,7 +3230,7 @@ extension AgentEngine {
                             let picks=try await chooseWorks(batch,original:original,focus:focus,settings:s)
                             compared+=batch.count
                             visualSeen.formUnion(batch.map(\.key))
-                            for pick in picks {
+                            for (position,pick) in picks.enumerated() {
                                 try ensureRun(s)
                                 do {
                                     stage="打开法典详情 · "+String(pick.title.prefix(35))
@@ -3224,14 +3241,25 @@ extension AgentEngine {
                                     let evidence="法典视觉 · "+queryLabel+" · 第 \(index) 屏 · "+String(work.title.prefix(80))
                                     let frame=try await AtlasFrame.stored(label:evidence,image:work.image)
                                     if !refill { atlasFrames.append(frame) }
-                                    for tag in tags.prefix(8) {
+                                    if progressive {
+                                        let preview=try? await FormulaPreview.save(work.image)
+                                        try ensureRun(s)
+                                        let source=try work.formula(s.naiModel,rank:position+1,preview:preview)
+                                        if !discoveredFormulas.contains(where:{$0.id==source.id}) {
+                                            discoveredFormulas.append(source)
+                                        }
+                                        store.log("原文已保存",work.title+" · "+source.kind.rawValue+" · "+String(source.names.count)+" 位 · "+String(source.positive.count)+" 字符")
+                                        // An ensemble's pixels are never evidence for a single artist.
+                                        if source.kind != .solo { continue }
+                                    }
+                                    for tag in tags {
                                         guard let lead=ArtistLead(tag,channel:.atlas,source:Settings.atlas,focus:focus+" · "+label,evidence:evidence) else { continue }
                                         if ArtistSample.belongs(work.prompt,to:tag),visualSamples[lead.key,default:[]].count<s.evo.mode.samples {
                                             visualSamples[lead.key,default:[]].append(frame)
                                         }
                                         if seen.insert(lead.key).inserted { leads.append(lead) }
                                     }
-                                    store.log("法典作品已查看",evidence+" · "+tags.prefix(8).joined(separator:"、"))
+                                    store.log("法典作品已查看",evidence+" · "+tags.joined(separator:"、"))
                                 } catch is CancellationError { throw CancellationError() }
                                 catch { try ensureRun(s);store.log("法典详情未读",error.localizedDescription) }
                             }
@@ -3258,7 +3286,23 @@ extension AgentEngine {
 extension AgentEngine {
     private func visualCandidates(_ photo:UIImage,focus:String,settings s:Settings,refill:Bool,hint:String="") async throws -> [ArtistLead] {
         do {
-            let picks=try await browseWorks(photo,focus:focus,settings:s,refill:refill,hint:hint)
+            var picks=[ArtistLead]()
+            let initial=visualTried
+            let routes=progressive ? [1,2]:[0]
+            for route in routes {
+                if progressive { visualTried=initial;galleryIndex=0 }
+                do {
+                    let found=try await browseWorks(photo,focus:focus,settings:s,refill:refill,hint:hint,route:route)
+                    picks+=found
+                } catch {
+                    try ensureRun(s)
+                    if !progressive {throw error}
+                    visualReady=false
+                    store.log("分路检索",(route==1 ? "单画师":"画风组")+" · "+error.localizedDescription)
+                }
+            }
+            if progressive,visualReady { _=try? await browser.atlasLane(0) }
+            try ensureRun(s)
             for lead in picks { reserves.add(lead) }
             return picks
         } catch is CancellationError { throw CancellationError() }
@@ -3455,8 +3499,7 @@ extension AgentEngine {
         for picture in pictures {
             parts.append(["type":"image_url","image_url":["url":try picture.modelDataURL(maxSide:1120)]])
         }
-        var target=connection.0
-        target.maxTokens=min(1800,s.maxTokens)
+        let target=connection.0
         let reply=try await api.completion(messages:[["role":"system","content":instruction],["role":"user","content":parts]],
             tools:[],settings:target,key:connection.1,reuse:cache && !store.learning.skip ? .opinion:nil,
             auxiliary:mode.secondary || reviewer != nil)
@@ -3532,6 +3575,7 @@ extension AgentEngine {
         for candidate in candidateContext(baseline:nil) {
             if let key=candidate["id"] as? String,let record=pool.first(where:{$0.id.uuidString==key}) { rows.append(record) }
         }
+        run.collect(discoveredFormulas)
         if !s.evo.atlasOnly {
             if s.evo.useStyleIndex {
                 let index=StyleDatabase.shared
@@ -3541,17 +3585,27 @@ extension AgentEngine {
                     rows.append(ArtistRecord(tag:lead.tag,source:lead.source,evidence:lead.evidence,note:lead.focus))
                 }
             }
-            if let hp=try? HuaPiLibrary.bundled.get() {
+            if s.useHuaPi != false, let hp=try? HuaPiLibrary.bundled.get() {
                 let groups=hp.shortlist(goal:activeGoal,terms:terms,model:s.naiModel)
-                let curated=groups.flatMap { hp.anchors($0) }
+                let selected=groups.compactMap { StyleFormula.hp($0,library:hp,model:s.naiModel) }
+                run.collect(selected)
                 let exact=hp.artists.filter { activeGoal.contains($0.tag) }.map {
                     ArtistRecord(tag:$0.tag,source:hp.source,evidence:$0.note,note:$0.group)
                 }
                 if !groups.isEmpty || !exact.isEmpty {
-                    rows=exact+Array(rows.prefix(4))+Array(curated.prefix(6))+Array(rows.dropFirst(4))
-                    store.log("画皮资料",groups.map(\.name).joined(separator:"、")+" · 仅提取候选与原始比例")
+                    rows=exact+rows
+                    store.log("画皮资料",groups.map(\.name).joined(separator:"、")+" · 保留原始正负向与比例")
                 }
             }
+        }
+        if !s.evo.atlasOnly {
+            let saved=store.state.recipes.filter { item in
+                guard item.id != run.id else {return false}
+                let tokens=item.name+" "+item.style
+                return activeGoal.contains(item.name) || terms.filter{$0.matches(tokens)}.count>=2
+            }
+            let library=store.state.artists
+            run.collect(saved.prefix(8).compactMap { StyleFormula.saved($0,library:library,model:s.naiModel) })
         }
         var seen=Set(run.options.map { PromptBuilder.artistKey($0.tag) })
         var fresh=[ArtistRecord]()
@@ -3574,7 +3628,13 @@ extension AgentEngine {
             if used.insert(word).inserted { run.words.append(word) }
         }
         run.words=Array(run.words.prefix(18))
-        run.status="已检索 \(run.options.count) 位候选 · \(run.words.count) 项技法"
+        if !run.sources.isEmpty || run.strategy == .exact {
+            if !run.sources.contains(where:{$0.kind == .solo}),let standalone=run.options.first,
+               let source=try? StyleFormula(title:standalone.tag,source:standalone.source,model:s.naiModel,positive:standalone.tag,path:"独立画师候选") {
+                run.collect([source])
+            }
+        }
+        run.status="已收集 \(run.sources.count) 套原方 · \(run.options.count) 位画师 · \(run.words.count) 项技法"
         store.log("统一检索",run.status)
         return run
     }
@@ -3629,13 +3689,14 @@ extension AgentEngine {
 extension AgentEngine {
     private func labPlan(_ run:LabRun,_ best:TestImage,_ s:Settings) async throws ->LabStep? {
         guard let grade=best.trial?.grade else { return nil }
+        if let next=run.queued(s).first {return next}
         let library=store.state.artists+run.options
         let choices=LabCompiler.choices(run,best:best.recipe,library:library,precision:s.evo.mode)
         let history=run.history.compactMap { store.labImage($0)?.trial }
         let changed=history.contains { !["baseline","content","confirm"].contains($0.kind) }
-        if grade.passed && changed {
+        if grade.passed && changed && (best.recipe.formula != nil || !best.recipe.artists.isEmpty || !best.recipe.style.isEmpty) {
             let prunable=choices.filter{$0.kind=="prune"}
-            if let first=prunable.first { return first }
+            if best.recipe.formula==nil,let first=prunable.first { return first }
             if let key=best.trial?.key,!run.testedSeed.contains(key) {
                 var revised=best.recipe
                 revised.parameters?.seed=s.seed &+ 104729
@@ -3643,11 +3704,19 @@ extension AgentEngine {
                 if !run.keys.contains(check.key) { return check }
             }
         }
+        if run.strategy == .exact || run.mode(for:best.recipe) == .locked { return nil }
         var allowed=choices
         let techniques=choices.filter{$0.kind=="technique"}
         let artists=choices.filter{$0.kind=="artist"}
         let weights=choices.filter{$0.kind=="weight"}
-        if !changed && !techniques.isEmpty { allowed=techniques }
+        if best.recipe.formula != nil {
+            // The whole source may win. Never force a second artist.
+            if run.misses>=2 {
+                let replacements=choices.filter { ["swap","prune","technique"].contains($0.kind) }
+                if !replacements.isEmpty {allowed=replacements}
+            }
+        }
+        else if !changed && !techniques.isEmpty { allowed=techniques }
         else if !history.contains(where:{$0.kind=="artist"}) && !artists.isEmpty { allowed=artists }
         else if !best.recipe.artists.isEmpty && !history.contains(where:{$0.kind=="weight"}) && !weights.isEmpty { allowed=weights }
         else if run.misses>=2 {
@@ -3667,7 +3736,8 @@ extension AgentEngine {
         let memory=run.skipLearning || !s.evo.track ? []:TrialMemory.hints(store.state.localTrials ?? [],
             model:s.naiModel,feature:grade.weak,excluding:run.reference)
         let recent=history.suffix(6).map { ($0.kept ? "保留 ":"回退 ")+$0.label+" \(String($0.grade.match))" }
-        let packet:[String:Any]=["目标":activeGoal,"原图":run.features,"薄弱项":grade.weak,"差异":grade.reason,
+        let notes=run.skipLearning || !s.evo.track ? []:FormulaEffect.hints(store.state.formulaEffects ?? [],run:run,model:s.naiModel)
+        let packet:[String:Any]=["整套配方试验":Array(notes.prefix(8)),"目标":activeGoal,"原图":run.features,"薄弱项":grade.weak,"差异":grade.reason,
             "当前配方":best.prompt,"画风分":grade.style,"最近试验":recent,"可选操作":evidence,"同类历史":Array(memory.prefix(8)),
             "用户规则":String((s.systemAddition+"\n"+run.notes+"\n"+run.reviewNotes).prefix(5500))]
         let instruction="""
@@ -3702,15 +3772,30 @@ extension AgentEngine {
             return nil
         }
         guard let best else { throw StudioError("历史最佳图不可用，请选择仍保留的轮次") }
-        if run.features.isEmpty {
+        if let selected=run.priority,run.features.isEmpty {
+            run.collect([selected])
+            run.pinned=selected.id
+            run.priority=nil
+            if let step=run.queued(s).first { return step }
+        }
+        if run.features.isEmpty && run.pinned==nil {
             run=try await labDiscover(run,original,s)
             store.checkpoint(run)
         }
-        if run.misses>=3 && run.expanded<3 && run.misses%3==0 {
+        if let selected=run.priority {
+            run.collect([selected])
+            run.pinned=selected.id
+            run.priority=nil
+        }
+        if let candidate=run.queued(s).first { return candidate }
+        if let pinned=run.pinned,best.recipe.formula?.id != pinned { return nil }
+        if run.strategy == .fusion { try includeTestedComponents(&run,settings:s);store.checkpoint(run) }
+        if run.misses>=3 && run.expanded<3 && run.misses%3==0 && run.pinned==nil {
             run=try await labDiscover(run,original,s,expand:true)
             store.checkpoint(run)
         }
         if let step=try await labPlan(run,best,s) { return step }
+        if run.strategy == .exact || run.pinned != nil || run.mode(for:best.recipe) == .locked { return nil }
         if run.expanded<3 {
             run=try await labDiscover(run,original,s,expand:true)
             store.checkpoint(run)
@@ -3734,11 +3819,12 @@ extension AgentEngine {
             store.state.artists.append(row)
         }
         let prompt=try PromptBuilder.build(step.recipe,library:store.state.artists)
+        try auditStep(step,run:run,settings:s,prompt:prompt)
         var frozen=s
         if step.kind=="confirm" { frozen.seed=s.seed &+ 104729 }
         guard let parameters=step.recipe.parameters,let applied=try? parameters.applying(to:frozen),
               try LabRun.controls(applied)==LabRun.controls(frozen),
-              step.recipe.targetImageModel==s.naiModel,step.recipe.negative==LabCompiler.negative,
+              step.recipe.targetImageModel==s.naiModel,step.recipe.formula != nil || step.recipe.negative==LabCompiler.negative,
               step.recipe.id==run.id,step.key == (try LabStep.make(step.recipe,step.label,step.kind,store.state.artists)).key
         else { throw StudioError("试验参数已变化，请重新建立基准") }
         _=try NAIRequest.payload(prompt:prompt,negative:step.recipe.negative,settings:frozen)
@@ -3795,11 +3881,25 @@ extension AgentEngine {
             if grade.ready { run.frozen=true }
         } else { run.misses+=1 }
         if step.kind=="baseline" { run.baseline=test.id }
+        if step.kind=="formula",let source=test.recipe.formula,source.kind == .enhanced,run.pinned==nil,
+           run.strategy != .exact,let tag=source.names.first,
+           let solo=try? StyleFormula(title:tag,source:source.source,model:s.naiModel,positive:tag,path:"增强样图的独立对照") {
+            run.collect([solo])
+        }
         let outcome=checking ? (run.finished ? "双种子通过":"复测未通过"):(accepted ? "保留":"回退")
         let summary="\(outcome) · 内容 \(grade.structure) · 画风 \(grade.match)"
         store.state.images[i].trial=TrialResult(run:run.id,label:step.label,kind:step.kind,grade:grade,kept:accepted,key:step.key)
         store.state.images[i].review=step.label+"\n"+summary+"\n"+grade.reason
         if wasFrozen,!checking,!run.skipLearning,s.evo.track,!store.learning.skip,let prior,let old {
+            if let source=test.recipe.formula {
+                let base=step.kind=="formula" ? store.state.images.first(where:{
+                    $0.recipe.id==run.id && $0.recipe.scene==run.scene && $0.recipe.formula==nil &&
+                    $0.recipe.artists.isEmpty && $0.recipe.style.isEmpty && $0.trial?.kept==true
+                })?.trial?.grade ?? prior:prior
+                let effect=FormulaEffect(reference:run.reference,model:s.naiModel,formula:source.id,change:step.label,
+                    styleDelta:grade.match-base.match,contentDelta:grade.structure-base.structure,kept:accepted)
+                store.state.formulaEffects=Array(([effect]+(store.state.formulaEffects ?? [])).prefix(1500))
+            }
             let before=old.recipe.artists
             let after=test.recipe.artists
             let affected=after.first { item in !before.contains(where:{$0.id==item.id && $0.weight==item.weight}) }
@@ -3840,6 +3940,11 @@ extension AgentEngine {
             let scene=try await labScene(original,s)
             try ensureRun(s)
             run=LabRun(reference:digest,goal:store.goal,controls:controls,scene:scene)
+            run.method=s.reproduction ?? .progressive
+            if let selected=store.preferredFormula,selected.model==s.naiModel {
+                run.priority=selected
+                store.preferredFormula=nil
+            }
             run.skipLearning=store.learning.skip
             if !extras.isEmpty {
                 let supplemental=try await LearningOrigin.capture(extras,model:s.naiModel,task:run.id)
@@ -3864,6 +3969,7 @@ extension AgentEngine {
             if run.pending==nil {
                 guard let proposal=try await labStep(&run,original,s) else {
                     run.status=run.frozen ? "本轮候选已试完 · 可手动调整":"没有新的有效内容修正 · 请校正内容词"
+                    if run.frozen && run.strategy == .exact { run.status="原方已测完 · 可查看结果或指定其他配方" }
                     break
                 }
                 run.pending=proposal
@@ -3874,7 +3980,18 @@ extension AgentEngine {
                 run.status="本批复盘预算不足 · 暂缓生图"
                 break
             }
-            let (test,image)=try await labRender(&run,s)
+            let test:TestImage
+            let image:UIImage
+            do { (test,image)=try await labRender(&run,s) }
+            catch {
+                if let item=run.pending?.recipe.formula,error.localizedDescription.contains("提示词超出接口长度") {
+                    run.oversized=item.id
+                    run.pending=nil
+                    run.status="提示词超过接口上限 · 请检查精简副本"
+                    store.checkpoint(run)
+                }
+                throw error
+            }
             try ensureRun(s)
             guard test.usableForAnalysis else {
                 run.pending=nil
@@ -3889,6 +4006,71 @@ extension AgentEngine {
         stage=run.status
         store.checkpoint(run)
         await store.flush()
+    }
+}
+
+
+extension AgentEngine {
+    private func auditStep(_ step:LabStep,run:LabRun,settings s:Settings,prompt:String)throws {
+        guard let source=step.recipe.formula else {
+            if step.kind=="formula" { throw StudioError("原方资料丢失，已停止提交") }
+            return
+        }
+        let error=StudioError("配方或请求与核准内容不一致，已阻止生图")
+        guard let original=run.sources.first(where:{$0.id==source.id}),original.intact,source.intact,
+              original.checksum==source.checksum,source.model==s.naiModel,run.scene==step.recipe.scene else { throw error }
+        if step.kind=="formula" {
+            let expected=[source.positive,run.scene].filter{!$0.isEmpty}.joined(separator:", ")
+            guard prompt==expected,step.recipe.negative==source.negative,step.recipe.access == .locked,
+                  step.recipe.artists.isEmpty else { throw error }
+        } else {
+            let proof=run.history.compactMap { store.labImage($0) }.contains { image in
+                image.trial?.kind=="formula" && image.recipe.formula?.id==source.id &&
+                image.usableForAnalysis && image.trial?.grade.valid==true
+            }
+            guard proof else { throw StudioError("尚未完成原方实测，不能先行拆改") }
+            if step.kind=="confirm" {
+                guard let best=store.labImage(run.best),best.prompt==prompt,best.negative==step.recipe.negative else { throw error }
+            } else {
+                guard run.mode(for:step.recipe) != .locked,let best=store.labImage(run.best) else { throw error }
+                let allowed=LabCompiler.choices(run,best:best.recipe,library:store.state.artists+run.options,precision:s.evo.mode)
+                guard allowed.contains(where:{$0.key==step.key}) else { throw error }
+            }
+        }
+        store.log("发送前核对",source.title+" · "+step.label+" · 正向 \(prompt.count) 字符 · 负向 \(step.recipe.negative.count) 字符")
+    }
+
+    private func includeTestedComponents(_ run:inout LabRun,settings s:Settings)throws {
+        guard let best=store.labImage(run.best),run.mode(for:best.recipe) != .locked else {return}
+        var keys=Set(run.options.map{PromptBuilder.artistKey($0.tag)})
+        var words=Set(run.words)
+        let weak=best.trial?.grade.weak ?? ""
+        let axis=LabGrade.axes.firstIndex(of:weak)
+        let tested=run.history.compactMap { store.labImage($0) }.filter { image in
+            guard image.trial?.kind=="formula",let grade=image.trial?.grade,grade.ready,let source=image.recipe.formula,
+                  source.id != best.recipe.formula?.id,run.protections?[source.id] != .locked else {return false}
+            if let axis,let old=best.trial?.grade { return grade.style[axis]>=old.style[axis] }
+            return true
+        }
+        for image in tested {
+            guard let formula=image.recipe.formula else {continue}
+            for tag in formula.names {
+                let key=PromptBuilder.artistKey(tag)
+                guard keys.insert(key).inserted else {continue}
+                let id=store.state.artists.first(where:{PromptBuilder.artistKey($0.tag)==key})?.id ?? UUID()
+                run.options.append(ArtistRecord(id:id,tag:tag,source:formula.source,evidence:formula.title+" · 整套实测，仅作补充线索",note:weak))
+            }
+            let parts=FormulaSyntax(formula.positive)
+            guard parts.balanced else {continue}
+            for raw in parts.parts {
+                let word=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                let core=StyleFilter.core(word)
+                if !core.isEmpty,!StyleFilter.quality.contains(core),FormulaSyntax.names(word).isEmpty,
+                   PaintTerm.all.contains(where:{$0.word==core}),words.insert(word).inserted {
+                    run.words.append(word)
+                }
+            }
+        }
     }
 }
 
