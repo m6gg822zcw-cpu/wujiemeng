@@ -35,7 +35,10 @@ struct FormulaSyntax {
             default:closers.append("::")
             }
         }
-        return closers.reversed().joined()
+        let suffix=closers.reversed().joined()
+        // A trailing date (e.g. year 2026) must not become another numeric opener.
+        if suffix.hasPrefix("::"),let end=value.last,end.isNumber || end=="." {return " "+suffix}
+        return suffix
     }
     static func names(_ value:String)->[String] {
         let raw=value as NSString

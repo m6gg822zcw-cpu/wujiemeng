@@ -5571,6 +5571,11 @@ final class SubjectPrompt51Tests:XCTestCase {
         XCTAssertEqual(replacement.style,web.scene)
         XCTAssertEqual(replacement.scene,"new room")
         XCTAssertEqual(FormulaSyntax.boundary("1.1::{red"),"}::")
+        for end in ["0.3::artist:one, year 2026","0.5::artist:one, 0.2::artist:two, year 2025"] {
+            let suffix=FormulaSyntax.boundary(end)
+            XCTAssertTrue(suffix.hasPrefix(" ::"))
+            XCTAssertEqual(FormulaSyntax.boundary(end+suffix),"")
+        }
         XCTAssertEqual(FormulaSyntax.boundary("{artist:one}, 0.5::[artist:two]::"),"")
     }
 }
