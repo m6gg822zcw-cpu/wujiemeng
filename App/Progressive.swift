@@ -114,7 +114,7 @@ struct LabGrade:Codable {
     func aligned(_ other:Self)->Bool {
         valid && other.valid && (content+style).map{$0<0} == (other.content+other.style).map{$0<0}
     }
-    func improves(_ previous:Self?,frozen:Bool,simplifying:Bool=false)->Bool {
+    func improves(_ previous:Self?,frozen:Bool,simplifying:Bool=false,compareLocally:Bool=false)->Bool {
         guard valid,!severe else { return false }
         guard let old=previous else { return true }
         guard aligned(old) else { return false }
@@ -122,7 +122,7 @@ struct LabGrade:Codable {
         guard ready,structure>=old.structure-3,zip(content,old.content).allSatisfy({$0.0 >= $0.1-8}) else { return false }
         guard zip(style,old.style).allSatisfy({ $0.1<90 || $0.0 >= $0.1-8 }) else {return false}
         if simplifying && match==old.match { return structure>=old.structure && (!old.passed || passed) }
-        return closer && match>old.match && (!old.passed || passed)
+        return (closer || compareLocally) && match>old.match && (!old.passed || passed)
     }
 }
 

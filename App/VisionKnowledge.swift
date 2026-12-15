@@ -51,17 +51,37 @@ struct PaintAtlas:Decodable {
         groups.first{$0.old==text}
     }
     var guide:String {groups.map(\.card).joined(separator:"\n")}
+    // A retrieval hint is never a license to inject an arbitrary token.
+    // Resolve only to known local records. These strings rank cards locally.
+    func lookup(visible:[String],observation:String,goal:String)->[String] {
+        let clean=goal.replacingOccurrences(of:#"(?:不要|去掉|避免|排除|拒绝|不想要|不需要|禁止|不喜欢|不要有)[^，,。；;\n、]*"#,with:" ",options:.regularExpression)
+        let english=clean.lowercased().replacingOccurrences(of:"_",with:" ")
+        let labels=Set(visible)
+        var ranked=[(Int,String)]()
+        for entry in words {
+            let name=entry.tag.replacingOccurrences(of:"_",with:" ")
+            var priority=0
+            if entry.zh.count>=2 && observation.contains(entry.zh) {priority=1}
+            if labels.contains(entry.zh) {priority=2}
+            if (entry.zh.count>=2 && clean.contains(entry.zh)) || (name.count>=4 && english.contains(name)) {priority=3}
+            if priority>0 {ranked.append((priority,name))}
+        }
+        ranked.sort {a,b in a.0==b.0 ? a.1<b.1:a.0>b.0}
+        var seen=Set<String>()
+        return Array(ranked.map{$0.1}.filter{seen.insert($0).inserted}.prefix(18))
+    }
     func shortlist(_ votes:[StyleVote],terms:[String],goal:String,limit:Int)->[Int] {
         var ids=[Int]()
         func add(_ id:Int) {if group(id) != nil && !ids.contains(id) {ids.append(id)}}
-        if let requested=named(goal) ?? groups.first(where:{goal.contains($0.name)}) {add(requested.id)}
+        let allowed=goal.replacingOccurrences(of:#"(?:不要|去掉|避免|排除|拒绝|不想要|不需要|禁止|不喜欢|不要有)[^，,。；;\n、]*"#,with:" ",options:.regularExpression)
+        if let requested=named(allowed) ?? groups.first(where:{allowed.contains($0.name)}) {add(requested.id)}
         for vote in votes.prefix(2) {add(vote.group)}
         if let id=ids.first,let top=group(id) {add(top.against)}
         for vote in votes {add(vote.group)}
         let intent=Set(terms)
         let ranked=groups.map { g -> (Int,Int) in
             var score=intent.intersection(g.clues).count*3
-            if goal.contains(g.parent) {score+=1}
+            if allowed.contains(g.parent) {score+=1}
             if let first=ids.first,group(first)?.parent==g.parent {score+=1}
             return (g.id,score)
         }.sorted { left,right in left.1==right.1 ? left.0<right.0:left.1>right.1 }
@@ -95,6 +115,7 @@ struct VisionFinding:Codable {
     var groups:[Int]
     var measurement:String
     var review:String=""
+    var retrieval:[String]?
     var ambiguous:Bool {
         guard let first=votes.first,first.confidence>=78 else {return true}
         return votes.count>1 && first.confidence-votes[1].confidence<12
@@ -105,6 +126,7 @@ struct VisionFinding:Codable {
             guard let g=PaintAtlas.shared.group(v.group) else {continue}
             lines.append("\(g.parent) › \(g.name) · 模型自评 \(v.confidence) · \(v.region) \(v.evidence) · 鉴别 \(v.against)")
         }
+        if let retrieval,!retrieval.isEmpty {lines.append("法典检索词 · "+retrieval.joined(separator:" / "))}
         if ambiguous {lines.append("分类证据有限，保留近邻对照")}
         if !review.isEmpty {lines.append(review)}
         return lines.filter{!$0.isEmpty}.joined(separator:"\n")

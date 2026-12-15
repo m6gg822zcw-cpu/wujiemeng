@@ -5227,6 +5227,9 @@ final class VisionFiveTests:XCTestCase {
         XCTAssertEqual(PaintAtlas.roster.count,14685)
         XCTAssertEqual(book.words.count,707)
         XCTAssertEqual(book.near.count,29)
+        XCTAssertTrue(book.lookup(visible:["逆光"],observation:"",goal:"").contains("backlighting"))
+        XCTAssertTrue(book.shortlist([],terms:[],goal:"避免逆光半厚涂",limit:2).isEmpty)
+        XCTAssertFalse(book.lookup(visible:["artist:fabricated"],observation:"",goal:"").contains("artist:fabricated"))
         XCTAssertEqual(book.named("柔光薄涂")?.id,17)
         XCTAssertEqual(book.named("冷灰低饱和风/柔光薄涂")?.id,32)
         XCTAssertEqual(book.named("锐利逆光通透")?.id,0)
@@ -5311,6 +5314,9 @@ final class VisionFiveTests:XCTestCase {
         let current=LabGrade(content:old.content,style:Array(repeating:85,count:12),severe:false,reason:"regression",fix:"",remove:"",closer:true)
         XCTAssertGreaterThan(current.match,old.match)
         XCTAssertFalse(current.improves(old,frozen:true))
+        let local=LabGrade(content:old.content,style:Array(repeating:91,count:12),severe:false,reason:"branch",fix:"",remove:"",closer:false)
+        XCTAssertFalse(local.improves(old,frozen:true))
+        XCTAssertTrue(local.improves(old,frozen:true,compareLocally:true))
     }
 }
 

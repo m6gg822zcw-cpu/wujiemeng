@@ -2288,6 +2288,7 @@ extension AgentEngine {
                             study.votes=StyleVote.parse(Data(raw[a...b].utf8))
                         }
                         study.groups=PaintAtlas.shared.shortlist(study.votes,terms:hints,goal:activeGoal,limit:mode.groupCount)
+                        study.retrieval=PaintAtlas.shared.lookup(visible:hints,observation:study.observation,goal:activeGoal)
                         if !study.groups.isEmpty {
                             if api.usage.remaining>reserve+1 {
                                 do {study=try await discriminate(study,photo,s)}
@@ -3845,7 +3846,7 @@ extension AgentEngine {
         guard let best else { throw StudioError("历史最佳图不可用，请选择仍保留的轮次") }
         if let id=run.pinned ?? run.workingID,let branch=run.branches?[id],run.strategy != .exact,
            run.protections?[id] != .locked,run.features.isEmpty,!branch.editsTried.isEmpty,
-           run.options.isEmpty && run.words.isEmpty,api.usage.remaining>3 {
+           run.options.isEmpty && run.words.isEmpty,best.trial?.grade.passed != true,api.usage.remaining>3 {
             // A manually chosen source skips the initial search. Reopen search only
             // after a real weight trial and only to populate editable alternatives.
             do {
@@ -4023,7 +4024,10 @@ extension AgentEngine {
                 record.editsTried.append(step.kind)
                 let gain=grade.match-parent.match
                 effectText=" · 同配方画风 \(gain >= 0 ? "+":"")\(gain)"
-                let improved=grade.improves(parent,frozen:true,simplifying:step.kind=="prune")
+                // "closer" compares to the global winner. A lower-scoring
+                // branch can still improve its own anchor without passing it.
+                let improved=grade.improves(parent,frozen:true,simplifying:step.kind=="prune",
+                                            compareLocally:record.anchor != old?.id)
                 record.stalled = (improved || accepted) ? 0:record.stalled+1
                 if improved || accepted {record.anchor=test.id}
                 if improved && !accepted {effectText+=" · 分支保留"}
@@ -4449,7 +4453,8 @@ extension AgentEngine {
             let entries:[VisionSource.Entry]
             if lane==1 {entries=examples}
             else {
-                entries=try await source.combinations(groups:study.groups,names:chosen,keywords:terms.map(\.search),
+                let keywords=Array(Set(terms.map(\.search)+(study.retrieval ?? [])))
+                entries=try await source.combinations(groups:study.groups,names:chosen,keywords:keywords,
                     model:s.naiModel,limit:mode == .maximum ? 16:batch,skip:Set(discoveredFormulas.map(\.positive)))
             }
             for start in stride(from:0,to:entries.count,by:batch) {
