@@ -96,6 +96,7 @@ enum Disk {
         }
     }
     @Published var extensions: [AnalysisExtension] = []
+    @Published var archivedModules=[AnalysisExtension]()
     @Published var state: SavedState
     private(set) var proofDigest:String?
     @Published private(set) var reference: UIImage?
@@ -147,6 +148,9 @@ enum Disk {
                 saved.upgradeLimits()
                 if let data=try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data,forKey:"studio.settings.v1") }
             }
+            if saved.followAspect==nil && saved.fixedOutputSize==nil && (saved.width != 1024 || saved.height != 1536) {
+                saved.fixedOutputSize=true
+            }
             saved.migrateOutputPolicy()
             if let encoded=try? JSONEncoder().encode(saved) { UserDefaults.standard.set(encoded,forKey:"studio.settings.v1") }
             settings = saved
@@ -188,19 +192,7 @@ enum Disk {
                 extensions = try await Task.detached(priority:.userInitiated) {
                     try JSONDecoder().decode([AnalysisExtension].self,from:Data(contentsOf:extensionFile))
                 }.value
-                // Migrate only an unchanged copy of the bundled 1.0 prompt.
-                let old="564bc20c5218db388b4fc68ecf3f702d711fc678d6f13cb3a0130da84712a3ca"
-                if let i=extensions.firstIndex(where:{ $0.kind == .skill && $0.name=="画风识别" &&
-                    $0.hooks == [.analysis,.review] && ModelCache.digest(Data($0.source.utf8))==old }),
-                   !extensions.contains(where:{ $0.identifier=="com.wujie.style-recognition" }),
-                   let path=Bundle.main.url(forResource:"ArtStyleRecognition",withExtension:"skill"),
-                   var newer=try? ExtensionImport.parse(Data(contentsOf:path),filename:path.lastPathComponent) {
-                    newer.id=extensions[i].id
-                    newer.enabled=extensions[i].enabled
-                    var updated=extensions
-                    updated[i]=newer
-                    try updateExtensions(updated)
-                }
+                try archiveNativeCopies()
             } catch { notice = "扩展库读取失败 · " + error.localizedDescription }
         }
         await learning.restore(settings)

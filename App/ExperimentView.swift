@@ -222,6 +222,11 @@ struct ExperimentPanel:View {
             }.preferredColorScheme(.dark)
         }
     }
+    private var resumeTitle:String {
+        if run.pending?.image != nil {return "继续复盘"}
+        if run.repair.waiting && run.pending==nil && !run.frozen {return "重新规划"}
+        return "继续实测"
+    }
     @ViewBuilder private var controls:some View {
         if !store.busy && !run.finished {
             if run.blocked {
@@ -237,7 +242,14 @@ struct ExperimentPanel:View {
                     }
             } else {
                 HStack {
-                    Button(run.pending?.image==nil ? "继续实测":"继续复盘"){agent.start(progressive:true,resume:true)}
+                    Button(resumeTitle) {
+                        if run.repair.waiting {
+                            var copy=run
+                            copy.prepareReplan()
+                            store.checkpoint(copy)
+                        }
+                        agent.start(progressive:true,resume:true)
+                    }
                         .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
                     if run.pending?.image==nil {
                         Button("手动调整"){manual=true}.buttonStyle(.bordered)
@@ -288,6 +300,9 @@ struct ExperimentPanel:View {
         next.current=test.id
         next.pending=nil
         next.scene=test.recipe.scene
+        next.activeSeed=test.seed
+        next.recovery=nil
+        next.contentProgress=report.grade.ready ? "已锁定构图":"待校准"
         next.frozen=report.grade.ready
         next.finished=false
         next.misses=0
@@ -306,6 +321,7 @@ struct ExperimentPanel:View {
                 Text("累计 \(run.tries) 次提交").font(.caption).foregroundStyle(.secondary)
             }
             strip
+            WorkflowProgress(agent:agent,run:run)
             Text(run.status).font(.subheadline.bold()).foregroundStyle(Theme.cyan)
             if !run.detail.isEmpty { Text(run.detail).font(.footnote).foregroundStyle(.secondary) }
             if !run.next.isEmpty { Text(run.next).font(.footnote).foregroundStyle(Theme.violet) }
@@ -355,7 +371,10 @@ private struct TrialEditor:View {
     var body:some View {
         NavigationStack {
             Form {
-                Section("固定的内容与参数") {
+                Section("当前编辑基底与参数") {
+                    if run.best != nil && run.current != run.best {
+                        Text("在历史最佳的内容词上修改，当前图的独有词不在此列。").font(.caption)
+                    }
                     Text(run.scene).textSelection(.enabled)
                     if let params=best?.recipe.parameters { Text(params.summary).font(.caption) }
                 }
@@ -403,6 +422,7 @@ private struct TrialEditor:View {
     private func queue(_ step:LabStep) {
         var copy=run
         copy.pending=step
+        copy.repair.waiting=false
         copy.next=step.label
         copy.status="已排入下一轮 · 点击继续实测"
         store.checkpoint(copy)

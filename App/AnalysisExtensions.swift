@@ -20,6 +20,7 @@ struct AnalysisExtension: Codable, Identifiable {
     var source: String
     var enabled = true
     var identifier: String?
+    var restoredCopy:Bool?
 }
 
 enum ExtensionImport {
@@ -167,9 +168,12 @@ enum ExtensionImport {
         try JSONEncoder().encode(items).write(to:Disk.root.appendingPathComponent("extensions-v1.json"),options:[.atomic,.completeFileProtection])
         extensions = items
     }
-    func extensionNotes(_ phase: ExtensionHook, goal: String, draft: [String:Any] = [:], native:Bool=false) async throws -> String {
+    func extensionNotes(_ phase: ExtensionHook, goal: String, draft: [String:Any] = [:]) async throws -> String {
+        for skipped in extensions where skipped.enabled && skipped.hooks.contains(phase) && NativeModules.includes(skipped) {
+            log("扩展跳过",phase.label+" · "+skipped.name+" 已内置")
+        }
         let active = extensions.filter { item in
-            item.enabled && item.hooks.contains(phase) && !(native && NativeModules.includes(item))
+            item.enabled && item.hooks.contains(phase) && !NativeModules.includes(item)
         }
         guard !active.isEmpty else { return "" }
         var input: [String:Any] = ["apiVersion":1,"phase":phase.rawValue,"goal":goal,"draft":draft,"targetNAI":settings.targetNAI,"reference":NSNull()]
@@ -193,3 +197,55 @@ enum ExtensionImport {
         return notes.joined(separator:"\n\n")
     }
 }
+
+// Fingerprint the actual entry file. A matching display name or ID is insufficient.
+enum NativeModules {
+    static func includes(_ item:AnalysisExtension)->Bool {
+        guard item.hooks == [.analysis,.review] else {return false}
+        let hash=ModelCache.digest(Data(item.source.utf8))
+        switch hash {
+        case "ac02b15c90416b88c6a3cb48e1ba755fc38a17c1f92bc554bf1532915cb74016":
+            return item.kind == .plugin && item.identifier==HuaPiLibrary.identifier
+        case "48d0654f29cda1915af618b4370ff4d840537df503afc7275c61580d32ec3b2a":
+            return item.kind == .skill && item.identifier==nil
+        case "e64a020fb83304e3518984f8066700ec81d941dd8789277f8c2c6f57446c9e46":
+            return item.kind == .skill && item.identifier=="com.wujie.style-recognition"
+        case "564bc20c5218db388b4fc68ecf3f702d711fc678d6f13cb3a0130da84712a3ca":
+            return item.kind == .skill && item.name=="画风识别" && item.identifier==nil
+        default: return false
+        }
+    }
+}
+
+@MainActor extension StudioStore {
+    // Commit the backup before changing the active list. A restart between the
+    // two writes repeats the migration without replacing earlier backups.
+    func archiveNativeCopies() throws {
+        let url=Disk.root.appendingPathComponent("extension-archive-42.json")
+        var archive=[AnalysisExtension]()
+        if FileManager.default.fileExists(atPath:url.path) {
+            archive=try JSONDecoder().decode([AnalysisExtension].self,from:Data(contentsOf:url))
+        }
+        archivedModules=archive
+        let old=extensions.filter{ $0.restoredCopy != true && NativeModules.includes($0) }
+        guard !old.isEmpty else {return}
+        for item in old where !archive.contains(where:{$0.id==item.id && $0.source==item.source}) { archive.append(item) }
+        try Disk.prepare()
+        try JSONEncoder().encode(archive).write(to:url,options:[.atomic,.completeFileProtection])
+        archivedModules=archive
+        try updateExtensions(extensions.filter{$0.restoredCopy==true || !NativeModules.includes($0)})
+        log("整合","已归档 \(old.count) 项内置原版，保留自定义扩展")
+    }
+
+    func restoreEditableCopy(_ item:AnalysisExtension) throws {
+        guard !busy else { throw StudioError("请等待当前任务结束") }
+        if extensions.contains(where:{$0.restoredCopy==true && $0.source==item.source}) { return }
+        var copy=item
+        copy.id=UUID()
+        copy.restoredCopy=true
+        copy.enabled=false
+        copy.name+=" · 副本"
+        try updateExtensions(extensions+[copy])
+    }
+}
+

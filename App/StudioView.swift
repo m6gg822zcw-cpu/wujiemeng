@@ -275,7 +275,8 @@ struct Workbench: View {
                     Text("出图尺寸").font(.subheadline)
                     Spacer()
                     Menu {
-                        Button("允许配方调整尺寸") { store.settings.fixedOutputSize=false }
+                        AspectChoice(store:store)
+                        Button("允许配方调整尺寸") { store.settings.fixedOutputSize=false;store.settings.followAspect=false }
                         Button("竖幅高清 · 1024 × 1536") { selectSize(1024,1536) }
                         Button("横幅高清 · 1536 × 1024") { selectSize(1536,1024) }
                         Button("方形高清 · 1280 × 1280") { selectSize(1280,1280) }
@@ -288,6 +289,7 @@ struct Workbench: View {
                     .accessibilityValue(Text(verbatim:generationDimensions))
                     .accessibilityIdentifier("generationSize").disabled(store.busy)
                 }
+                CanvasNotice(store:store)
                 PrecisionBar(store:store)
                 FormulaStrategyBar(store:store)
                 Button {
@@ -302,7 +304,7 @@ struct Workbench: View {
                     Button("新建试验") { agent.start(supplementaryReferences:extraImages,progressive:true) }
                 }
                 if store.reference != nil {
-                    Text("先画纯内容基准，构图通过后每轮只调一项。原图用于识图，NAI 只接收文字。").font(.caption).foregroundStyle(.secondary)
+                    Text("基准图与画风检索同步进行。先校正构图，再测完整配方并逐项调整。NAI 接收文字和生成参数。").font(.caption).foregroundStyle(.secondary)
                 }
                 if store.matchingLab==nil,agent.discoveryRevision == store.referenceRevision, !agent.styleReport.isEmpty {
                     DisclosureGroup {
@@ -402,13 +404,14 @@ struct Workbench: View {
                     extraSelection=[]
                     extraImages=[]
                     store.replaceReference(image)
+                    store.settings.matchAspect(image.size)
                 } catch { if !Task.isCancelled { store.notice = error.localizedDescription } }
             }
         }
     }
     private func selectSize(_ width:Int,_ height:Int) {
         var settings=store.settings
-        settings.width=width; settings.height=height; settings.fixedOutputSize=true
+        settings.width=width; settings.height=height; settings.fixedOutputSize=true;settings.followAspect=false
         store.settings=settings
     }
     private func stat(_ title: String, _ value: Int) -> some View {

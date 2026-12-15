@@ -145,12 +145,12 @@ struct SettingsPane: View {
                     HStack {
                         Text("宽度")
                         Spacer()
-                        TextField("832", value: $store.settings.width, format: .number).multilineTextAlignment(.trailing).keyboardType(.numberPad)
+                        TextField("832", value: Binding(get:{store.settings.width},set:{store.settings.width=$0;store.settings.fixedOutputSize=true}), format: .number).multilineTextAlignment(.trailing).keyboardType(.numberPad)
                     }
                     HStack {
                         Text("高度")
                         Spacer()
-                        TextField("1216", value: $store.settings.height, format: .number).multilineTextAlignment(.trailing).keyboardType(.numberPad)
+                        TextField("1216", value: Binding(get:{store.settings.height},set:{store.settings.height=$0;store.settings.fixedOutputSize=true}), format: .number).multilineTextAlignment(.trailing).keyboardType(.numberPad)
                     }
                     Stepper("步数 \(store.settings.steps)", value: $store.settings.steps, in: 1...50)
                     HStack {
@@ -187,6 +187,11 @@ struct SettingsPane: View {
                         ExtensionCenter(store:store)
                     }
                 }
+                if !store.archivedModules.isEmpty {
+                    Section("版本迁移") {
+                        NavigationLink("旧版归档 · \(store.archivedModules.count)") { LegacyArchive(store:store) }
+                    }
+                }
                 Section("追加工作要求") {
                     TextEditor(text: $store.settings.systemAddition).frame(minHeight: 100)
                 }
@@ -195,7 +200,7 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Link("NAI 官方接口文档", destination: URL(string: "https://image.novelai.net/docs/index.html")!)
                     Button("恢复 QuickTagCloud 法典地址") { store.settings.codexURL = Settings.atlas }
-                    Text("无间梦境 1.6.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
+                    Text("无间梦境 4.2.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .disabled(store.busy)

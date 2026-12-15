@@ -42,15 +42,20 @@ for name, kind in [("Assets.xcassets", "folder.assetcatalog"), ("PrivacyInfo.xcp
     app_refs.append(ref)
     resource_builds.append(build(name, ref))
 
+for name,kind in [("StyleArtists.tsv","text"),("StyleFeatures.json","text.json"),("NAICatalog.tsv","text"),("CatalogNotices.txt","text"),("../Extensions/huapi-distiller/library.json","text.json"),("../Extensions/huapi-distiller/NOTICE.txt","text")]:
+    ref=file(name,kind)
+    app_refs.append(ref)
+    resource_builds.append(build("app:"+name,ref))
+legacy_fixtures = []
 for folder, name in [("art-style-recognition", "ArtStyleRecognition.skill"), ("nai-artist-mix", "NAIArtistMix.skill"), ("huapi-distiller", "HuaPiDistiller.zip")]:
     skill_ref = file(f"../Extensions/{folder}/{name}", "file")
     app_refs.append(skill_ref)
-    resource_builds.append(build("app:" + name, skill_ref))
+    legacy_fixtures.append(build("test:" + name, skill_ref))
 
 test_ref = file("StudioTests.swift", "sourcecode.swift")
 ui_ref = file("LifecycleUITests.swift", "sourcecode.swift")
 test_refs = [test_ref,ui_ref]
-test_resources = []
+test_resources = legacy_fixtures.copy()
 for path in sorted((ROOT / "Tests").glob("*.zip")):
     ref = file(path.name, "archive.zip")
     test_refs.append(ref)

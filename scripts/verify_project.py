@@ -20,6 +20,13 @@ project = (ROOT / "WujieAtelier.xcodeproj/project.pbxproj").read_text()
 defined = set(re.findall(r"^\s*([A-F0-9]{24}) = \{", project, re.M))
 referenced = set(re.findall(r"\b[A-F0-9]{24}\b", project))
 check("All PBX object references resolve", referenced <= defined)
+app_resources=next(line for line in project.splitlines() if "isa = PBXResourcesBuildPhase;" in line and "FD57E9B16885BEBF76EEE08F" in line) if "FD57E9B16885BEBF76EEE08F" in project else ""
+def app_includes(resource):
+    ref=next(line.split()[0] for line in project.splitlines() if 'path = "'+resource+'"' in line)
+    build=next(line.split()[0] for line in project.splitlines() if 'fileRef = '+ref+';' in line)
+    return build in app_resources
+check("Native HuaPi data and notice",all(app_includes("../Extensions/huapi-distiller/"+x) for x in ["library.json","NOTICE.txt"]))
+check("Legacy module packages only used as test fixtures",not any(app_includes(x) for x in ["../Extensions/art-style-recognition/ArtStyleRecognition.skill","../Extensions/nai-artist-mix/NAIArtistMix.skill","../Extensions/huapi-distiller/HuaPiDistiller.zip"]))
 for f in sorted((ROOT / "App").glob("*.swift")):
     check("Source included: " + f.name, f'path = "{f.name}"' in project)
 for f in [ROOT / "App/Info.plist", ROOT / "App/PrivacyInfo.xcprivacy"]:

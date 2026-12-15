@@ -97,10 +97,14 @@ struct StudioDocumentPicker: UIViewControllerRepresentable {
                     try importData(data)
                     messages.append("已导入画师与配方")
                 case .module(let item):
+                    if NativeModules.includes(item) {
+                        messages.append("已由工坊内置，跳过重复安装 · "+item.name)
+                        continue
+                    }
                     if extensions.contains(where: { $0.kind == item.kind && $0.name == item.name && $0.hooks == item.hooks && $0.source == item.source }) {
                         messages.append("已安装 · " + item.name)
                     } else if let identifier = item.identifier, !identifier.isEmpty,
-                              let i = extensions.firstIndex(where: { $0.identifier == identifier && $0.kind == item.kind }) {
+                              let i = extensions.firstIndex(where: { $0.identifier == identifier && $0.kind == item.kind && $0.restoredCopy != true }) {
                         var updated = item
                         updated.id = extensions[i].id
                         updated.enabled = extensions[i].enabled

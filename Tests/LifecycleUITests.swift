@@ -14,14 +14,11 @@ final class LifecycleUITests: XCTestCase {
         let center = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "反推扩展")).firstMatch
         XCTAssertTrue(center.waitForExistence(timeout: 8), app.debugDescription)
         center.tap()
-        let legacy=app.descendants(matching:.any).matching(identifier:"legacyModules").firstMatch
-        XCTAssertTrue(legacy.waitForExistence(timeout:8))
-        legacy.tap()
-        let install = app.buttons["installStyleSkill"]
-        XCTAssertTrue(install.waitForExistence(timeout: 8))
-        install.tap()
-        let installed = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "已", "· 画风识别")).firstMatch
-        XCTAssertTrue(installed.waitForExistence(timeout: 12), app.debugDescription)
+        let entry=app.buttons["extensionImport"]
+        XCTAssertTrue(entry.waitForExistence(timeout:8))
+        for id in ["legacyModules","installStyleSkill","installArtistMix","nativeStylePlugin"] {
+            XCTAssertFalse(app.descendants(matching:.any).matching(identifier:id).firstMatch.exists)
+        }
         app.buttons["extensionImport"].tap()
         let cancel = app.navigationBars.buttons.matching(
             NSPredicate(format: "label IN %@", ["取消", "Cancel", "关闭", "Close"])
@@ -29,10 +26,11 @@ final class LifecycleUITests: XCTestCase {
         XCTAssertTrue(cancel.waitForExistence(timeout: 60), app.debugDescription)
         cancel.tap()
         XCTAssertTrue(cancel.waitForNonExistence(timeout: 15))
-        XCTAssertTrue(install.waitForExistence(timeout: 8))
-
-        app.buttons["installArtistMix"].tap()
-        let remove = app.buttons["删除NAI 画师串制作教程"]
+        XCTAssertTrue(entry.waitForExistence(timeout:8))
+        let example=app.buttons["加载示例插件"]
+        XCTAssertTrue(example.waitForExistence(timeout:8))
+        example.tap()
+        let remove=app.buttons["删除构图观察"]
         XCTAssertTrue(remove.waitForExistence(timeout: 8), app.debugDescription)
         remove.tap()
         let confirm = app.alerts["删除扩展？"]
@@ -42,7 +40,7 @@ final class LifecycleUITests: XCTestCase {
         remove.tap()
         confirm.buttons["删除"].tap()
         XCTAssertTrue(remove.waitForNonExistence(timeout: 6), app.debugDescription)
-        XCTAssertTrue(app.buttons["删除画风识别"].exists)
+        XCTAssertTrue(entry.exists)
     }
 
     @MainActor func testRelaunchNavigationAndBackground() throws {

@@ -48,6 +48,7 @@ struct Settings: Codable, Equatable {
     var tokenField = "max_tokens"
     var sendParallelToolParameter = false
     var fixedOutputSize: Bool?
+    var followAspect:Bool?
     var width = 1024
     var height = 1536
     var steps = 23

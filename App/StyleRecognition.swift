@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// Native pre-search plugin. Only catalogue entries below become outbound queries.
+// Native pre-search analysis. Only catalogue entries below become outbound queries.
 // Free text from a model, the reference or imported extensions never becomes a query here.
 enum StyleRecognitionPlugin {
     static let groups:[(String,[String])] = [
@@ -210,7 +210,7 @@ struct StylePluginControls:View {
             } else {
                 Text("使用已输入的画风词和已有标签，缺词时用通用关键词找样图。").font(.footnote).foregroundStyle(.secondary)
             }
-        } header: { Text("内置插件") }
+        } header: { Text("画风分析") }
     }
 }
 

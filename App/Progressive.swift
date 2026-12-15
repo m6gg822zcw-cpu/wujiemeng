@@ -5,6 +5,10 @@ struct LabRun:Codable {
     var id=UUID()
     var reference,goal,controls:String
     var scene:String
+    var recovery:RepairState?
+    var activeSeed:UInt32?
+    var styleProgress:String?
+    var contentProgress:String?
     var features=""
     var layers:StyleLayers?
     var formulas:[StyleFormula]?
@@ -58,6 +62,8 @@ struct LabStep:Codable {
     var label:String
     var kind:String
     var key:String
+    var sourceTrial:UUID?
+    var sourceKey:String?
     var sent=false
     var image:UUID?
     static func make(_ recipe:Recipe,_ label:String,_ kind:String,_ library:[ArtistRecord])throws->LabStep {
@@ -77,6 +83,7 @@ struct LabGrade:Codable {
     let fix:String
     let remove:String
     let closer:Bool
+    var alternatives:[ContentChange]? = nil
 
     // -1 means that the original has no such feature. A missing generated
     // subject must score zero, never opt a dimension out of the average.
@@ -178,7 +185,7 @@ enum LabCompiler {
     }
     static func base(_ run:LabRun,settings s:Settings)->Recipe {
         let params=GenerationParameters(width:s.width,height:s.height,steps:s.steps,scale:s.scale,
-                                        sampler:s.sampler,seed:s.seed,rescale:s.cfgRescale)
+                                        sampler:s.sampler,seed:run.activeSeed ?? s.seed,rescale:s.cfgRescale)
         return Recipe(id:run.id,name:"渐进复现 · "+String(run.scene.prefix(22)),artists:[],scene:run.scene,
                       style:"",negative:negative,analysis:"内容基准",parameters:params,targetImageModel:s.naiModel)
     }
@@ -249,17 +256,6 @@ enum LabCompiler {
     }
 }
 
-
-enum NativeModules {
-    static let packages:[AnalysisExtension]=[("HuaPiDistiller","zip"),("ArtStyleRecognition","skill"),("NAIArtistMix","skill")].compactMap { pair in
-        guard let url=Bundle.main.url(forResource:pair.0,withExtension:pair.1),
-              let data=try? Data(contentsOf:url) else { return nil }
-        return try? ExtensionImport.parse(data,filename:url.lastPathComponent)
-    }
-    static func includes(_ item:AnalysisExtension)->Bool {
-        packages.contains { $0.kind==item.kind && $0.source==item.source && $0.hooks==item.hooks && $0.identifier==item.identifier }
-    }
-}
 
 extension HuaPiLibrary {
     // The full preset remains inspectable. Only a shortlist and the original

@@ -758,7 +758,8 @@ final class ExtensionTests: XCTestCase {
         let previous = store.extensions
         defer { try? store.updateExtensions(previous) }
         try store.updateExtensions([])
-        try await store.enableHuaPi()
+        XCTAssertTrue(store.extensions.isEmpty)
+        XCTAssertNil(Bundle.main.url(forResource:"HuaPiDistiller",withExtension:"zip"))
         let engine = AgentEngine(store:store,browser:BrowserEngine())
         var s = Settings()
         s.naiModel = "nai-diffusion-4-5-curated"
@@ -772,7 +773,8 @@ final class ExtensionTests: XCTestCase {
         XCTAssertNotNil(library.evidence(for:"artist:ciloranko"))
         do { _ = try await engine.execute("save_artist",args:["tag":"artist:unlisted-local","source":"distiller"],settings:s); XCTFail("invented artist accepted") }
         catch {}
-        try store.updateExtensions([])
+        XCTAssertTrue(store.extensions.isEmpty)
+        s.useHuaPi=false
         do { _ = try await engine.execute("search_distiller",args:["query":"鬼灭"],settings:s); XCTFail("disabled tool ran") }
         catch {}
     }
@@ -798,14 +800,18 @@ final class ExtensionTests: XCTestCase {
 
 
     @MainActor func testArtistMixSkillAndSelectiveRemovalSurviveRelaunch() async throws {
-        let packed = try XCTUnwrap(Bundle.main.url(forResource: "NAIArtistMix", withExtension: "skill"))
+        let packed = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "NAIArtistMix", withExtension: "skill"))
         let store = StudioStore()
         await store.restore()
         let original = store.extensions
         defer { try? store.updateExtensions(original) }
         try store.updateExtensions([])
         let report = await store.importDocuments([packed], allowBackup: false)
-        let skill = try XCTUnwrap(store.extensions.first, report)
+        XCTAssertTrue(report.contains("已由工坊内置"),report)
+        XCTAssertTrue(store.extensions.isEmpty)
+        var skill=try ExtensionImport.parse(Data(contentsOf:packed),filename:packed.lastPathComponent)
+        skill.source+="\n这是用户自定义要求"
+        try store.updateExtensions([skill])
         XCTAssertEqual(skill.name, "NAI 画师串制作教程")
         XCTAssertEqual(skill.kind, .skill)
         XCTAssertEqual(skill.hooks, [.analysis, .review])
@@ -831,7 +837,7 @@ final class ExtensionTests: XCTestCase {
     }
 
     @MainActor func testBothDeliveredStyleFilesImportAndSurviveRelaunch() async throws {
-        let packed = try XCTUnwrap(Bundle.main.url(forResource: "ArtStyleRecognition", withExtension: "skill"))
+        let packed = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ArtStyleRecognition", withExtension: "skill"))
         let json = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ArtStyleRecognition", withExtension: "json"))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -859,8 +865,15 @@ final class ExtensionTests: XCTestCase {
         try store.updateExtensions([])
         let report = await store.importDocuments([folder.appendingPathComponent("missing.skill"), local, json], allowBackup: false)
         XCTAssertTrue(report.contains("missing.skill"), report)
-        XCTAssertTrue(report.contains("已导入 · 画风识别"), report)
-        XCTAssertTrue(report.contains("已安装 · 画风识别"), report)
+        XCTAssertTrue(report.contains("已由工坊内置"),report)
+        XCTAssertTrue(store.extensions.isEmpty)
+        var custom=try ExtensionImport.parse(Data(contentsOf:json),filename:json.lastPathComponent)
+        custom.source+="\n自定义配色要求"
+        let customFile=folder.appendingPathComponent("custom.json")
+        try JSONEncoder().encode(custom).write(to:customFile)
+        let imported=await store.importDocuments([customFile,customFile],allowBackup:false)
+        XCTAssertTrue(imported.contains("已导入 · 画风识别"),imported)
+        XCTAssertTrue(imported.contains("已安装 · 画风识别"),imported)
         XCTAssertEqual(store.extensions.count, 1)
         let restored = StudioStore()
         await restored.restore()
@@ -4510,8 +4523,10 @@ final class ProgressiveTests:XCTestCase {
         XCTAssertEqual(TrialMemory.hints([row,other],model:"5",feature:"线条",excluding:"c").count,1)
     }
     func testUnmodifiedBundledModulesOnlyAndLegacyState() throws {
-        XCTAssertEqual(NativeModules.packages.count,3)
-        for module in NativeModules.packages {
+        for (name,suffix) in [("HuaPiDistiller","zip"),("ArtStyleRecognition","skill"),("NAIArtistMix","skill")] {
+            XCTAssertNil(Bundle.main.url(forResource:name,withExtension:suffix))
+            let file=try XCTUnwrap(Bundle(for:Self.self).url(forResource:name,withExtension:suffix))
+            let module=try ExtensionImport.parse(Data(contentsOf:file),filename:file.lastPathComponent)
             XCTAssertTrue(NativeModules.includes(module))
             var custom=module
             custom.source+=" custom"
@@ -4854,6 +4869,179 @@ extension RecipeWorkflowTests {
         XCTAssertEqual(negative,[LabCompiler.negative,item.negative,item.negative])
         XCTAssertEqual(store.recipe?.formula?.positive,text)
         XCTAssertTrue(store.matchingLab?.finished==true,store.notice)
+    }
+}
+
+
+
+final class Upgrade42Tests:XCTestCase {
+    func testAutoFrameAndManualLock() {
+        var s=Settings()
+        s.matchAspect(CGSize(width:1600,height:1200))
+        XCTAssertGreaterThan(s.width,s.height)
+        XCTAssertEqual(s.width%64+s.height%64,0)
+        XCTAssertLessThanOrEqual(s.width*s.height,1536*1024)
+        XCTAssertFalse(s.aspectMismatch(CGSize(width:4,height:3)))
+        let chosen=s.width
+        s.fixedOutputSize=true
+        s.matchAspect(CGSize(width:1,height:2))
+        XCTAssertEqual(s.width,chosen)
+        XCTAssertTrue(s.aspectMismatch(CGSize(width:1,height:2)))
+    }
+    func testAtomicFixAndRejectedEdits() throws {
+        let base="blue jacket, indoors"
+        for bad in [ContentChange(),ContentChange(fix:["indoors"]),ContentChange(remove:["street"]),
+                    ContentChange(fix:["artist:abc"]),ContentChange(fix:["hat, camera"]),ContentChange(fix:["质量"])] {
+            XCTAssertThrowsError(try bad.apply(to:base,artists:[]))
+        }
+        let update=ContentChange(remove:["indoors"],fix:["outdoors","red umbrella"])
+        XCTAssertEqual(try update.apply(to:base,artists:[]),"blue jacket, outdoors, red umbrella")
+    }
+    func testCandidateIsBoundToItsGradedImage() throws {
+        let s=Settings()
+        let run=LabRun(reference:"a",goal:"",controls:"",scene:"blue jacket")
+        let draft=LabCompiler.base(run,settings:s)
+        let first=try LabStep.make(draft,"","baseline",[])
+        var sample=TestImage(file:"file",recipe:draft,prompt:draft.scene,negative:draft.negative,seed:s.seed,settings:s)
+        let grade=LabGrade(content:Array(repeating:55,count:7),style:Array(repeating:33,count:12),severe:true,reason:"test",fix:"",remove:"",closer:false)
+        sample.trial=TrialResult(run:run.id,label:"test",kind:"baseline",grade:grade,kept:false,key:first.key)
+        var other=sample
+        other.id=UUID()
+        var repair=RepairState()
+        repair.bind(sample,proposals:[ContentChange(fix:["indoors"]),ContentChange(fix:["red umbrella"])])
+        XCTAssertNil(repair.take(other,used:[],artists:[],library:[]))
+        let next=try XCTUnwrap(repair.take(sample,used:[],artists:[],library:[]))
+        XCTAssertEqual(next.sourceTrial,sample.id)
+        XCTAssertEqual(next.sourceKey,first.key)
+        repair.edits.insert(ContentChange(fix:["indoors"]),at:0)
+        let fresh=try XCTUnwrap(repair.take(sample,used:[next.key],artists:[],library:[]))
+        XCTAssertEqual(fresh.recipe.scene,"blue jacket, red umbrella")
+        XCTAssertNotEqual(fresh.key,next.key)
+    }
+    func testPreloadCannotOverwriteNewerProgress() throws {
+        var lab=LabRun(reference:"a",goal:"",controls:"c",scene:"first")
+        var snapshot=lab
+        snapshot.features="brush strokes"
+        snapshot.collect([try StyleFormula(title:"single",source:"test",model:Settings.full5,positive:"artist:one")])
+        lab.scene="corrected";lab.tries=3;lab.history=[UUID()];lab.keys=["abc"];lab.activeSeed=45
+        lab.mergeStyle(snapshot)
+        XCTAssertEqual(lab.scene,"corrected")
+        XCTAssertEqual(lab.sources.count,1)
+        XCTAssertEqual(lab.history.count,1)
+        XCTAssertEqual(lab.activeSeed,45)
+        snapshot.id=UUID();snapshot.features="unrelated"
+        lab.mergeStyle(snapshot)
+        XCTAssertEqual(lab.features,"brush strokes")
+        XCTAssertEqual(lab.keys,["abc"])
+    }
+    @MainActor func testMigrationIsReversibleAndCustomCopiesSurvive() async throws {
+        let store=StudioStore()
+        await store.restore()
+        let prior=store.extensions
+        let file=Disk.root.appendingPathComponent("extension-archive-42.json")
+        let previous=try? Data(contentsOf:file)
+        defer {
+            try? store.updateExtensions(prior)
+            if let previous {try? previous.write(to:file,options:.atomic)}
+            else {try? FileManager.default.removeItem(at:file)}
+        }
+        let url=try XCTUnwrap(Bundle(for:Self.self).url(forResource:"ArtStyleRecognition",withExtension:"skill"))
+        let original=try ExtensionImport.parse(Data(contentsOf:url),filename:url.lastPathComponent)
+        var edited=original
+        edited.id=UUID()
+        edited.source+="\nUser customization"
+        try store.updateExtensions([original,edited])
+        try store.archiveNativeCopies()
+        XCTAssertEqual(store.extensions.map(\.id),[edited.id])
+        XCTAssertTrue(store.archivedModules.contains{$0.id==original.id})
+        let count=store.archivedModules.count
+        try store.archiveNativeCopies()
+        XCTAssertEqual(store.archivedModules.count,count)
+        try store.restoreEditableCopy(original)
+        try store.archiveNativeCopies()
+        XCTAssertEqual(store.extensions.count,2)
+        XCTAssertEqual(store.extensions.last?.enabled,false)
+        let notes=try await store.extensionNotes(.analysis,goal:"fixture")
+        XCTAssertTrue(notes.contains("User customization"))
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testLowScoreAutomaticallyUsesBackupWithoutRepeatedGeneration() async throws {
+        try await recoveryFixture("backup")
+    }
+    @MainActor func testNoActionReplansAndRebuildsLayout() async throws {
+        try await recoveryFixture("replan")
+    }
+    @MainActor func testSeedRecoveryFreezesWinningSeedAndConfirmsIndependently() async throws {
+        try await recoveryFixture("seed")
+    }
+    @MainActor private func recoveryFixture(_ scenario:String) async throws {
+        let store=StudioStore()
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
+            for image in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(image.file))}
+        }
+        var s=Settings()
+        s.model="recover-test"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.reproduction = .exact
+        s.evo.webDiscovery=false
+        s.evo.publicSearch=false
+        s.useModelCache=false
+        s.maxImages=4
+        s.fixedOutputSize=true
+        store.settings=s
+        store.goal="fixture"
+        store.replaceReference(qualityFixture())
+        let text="artist:one, [artist:two], 1.63::mixed media::"
+        let item=try StyleFormula(title:"277",source:Settings.atlas,model:s.naiModel,positive:text,negative:"noise")
+        store.preferredFormula=item
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        var sent=[String](),seeds=[Int](),plans=0
+        MockProtocol.handler={req in
+            let body=try body41(req)
+            if req.url?.path.hasSuffix("generate-image")==true {
+                sent.append(try XCTUnwrap(body["input"] as? String))
+                let params=try XCTUnwrap(body["parameters"] as? [String:Any])
+                seeds.append(try XCTUnwrap(params["seed"] as? Int))
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let instruction=try XCTUnwrap(messages.first?["content"] as? String)
+            if instruction.contains("内容基准") {return try reply41(#"{"facts":["blue jacket"]}"#)}
+            if instruction.contains("内容修复规划") {
+                plans+=1
+                if scenario=="replan" && plans==2 {
+                    return try reply41(#"{"alternatives":[{"focus":"layout","remove":[],"fix":["indoors","red umbrella"]}]}"#)
+                }
+                return try reply41(#"{"alternatives":[{"remove":"missing","fix":"indoors"}]}"#)
+            }
+            let first=sent.count==1
+            var grade=LabGrade(content:Array(repeating:first ? 55:96,count:7),style:Array(repeating:sent.count<=2 ? 33:96,count:12),
+                severe:first,reason:"layout",fix:first ? "blue jacket":"",remove:"",closer:true)
+            if first && scenario=="backup" {
+                grade.alternatives=[ContentChange(remove:["absent"]),ContentChange(fix:["indoors"])]
+            }
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true)
+        for _ in 0..<500 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(agent.running)
+        let lab=try XCTUnwrap(store.matchingLab,store.notice)
+        let second=scenario=="seed" ? "blue jacket":scenario=="backup" ? "blue jacket, indoors":"blue jacket, indoors, red umbrella"
+        XCTAssertEqual(sent,["blue jacket",second,text+", "+second,text+", "+second],store.notice+" "+lab.status)
+        XCTAssertEqual(plans,scenario=="backup" ? 0:2)
+        let winner=scenario=="seed" ? 7961:42
+        XCTAssertEqual(seeds,[42,winner,winner,winner+104729])
+        XCTAssertTrue(lab.finished,store.notice+" "+lab.status)
+        XCTAssertEqual(lab.keys.count,4)
+        XCTAssertEqual(lab.history.count,4)
     }
 }
 

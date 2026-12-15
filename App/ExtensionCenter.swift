@@ -9,7 +9,6 @@ struct ExtensionCenter: View {
     }
     @State private var importMode: SelectionMode?
     @State private var working = false
-    @State private var legacy=false
     @State private var status = ""
     @State private var selected: AnalysisExtension?
     @State private var sample: URL?
@@ -19,18 +18,8 @@ struct ExtensionCenter: View {
             Section {
                 Button { importMode = .single } label: { Label("从文件导入",systemImage:"square.and.arrow.down") }.accessibilityIdentifier("extensionImport")
                 Button("批量导入文件") { importMode = .multiple }
-                Text("渐进反推已内置画皮资料、画法识别与画师配比。同一原版扩展只应用一次，自定义内容仍可导入。")
+                Text("只管理自行导入的扩展。画风识别、画师配比与画皮检索由工坊统一执行。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Button(legacy ? "收起兼容扩展":"兼容旧配方的可选扩展"){legacy.toggle()}.accessibilityIdentifier("legacyModules")
-                if legacy {
-                Button(store.huaPiExtension == nil ? "安装画皮 · 画风蒸馏器" : "更新画皮 · 使用内置版本") {
-                    installBundled("HuaPiDistiller", ext: "zip")
-                }
-                Button("安装或更新画风识别 2.0 · 组装阶段") { installBundled("ArtStyleRecognition") }
-                    .accessibilityIdentifier("installStyleSkill")
-                Button("安装 NAI 画师串制作教程") { installBundled("NAIArtistMix") }
-                    .accessibilityIdentifier("installArtistMix")
-                }
                 Text("预设支持 JSON、TXT，Skill 支持 SKILL.md 和 .skill 包，插件支持 JS 和带 manifest.json 的 ZIP。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if working { ProgressView("正在解析扩展…") }
@@ -56,7 +45,7 @@ struct ExtensionCenter: View {
                                 items[i].enabled = enabled
                                 save(items)
                             }
-                        })).labelsHidden().fixedSize()
+                        })).labelsHidden().fixedSize().disabled(NativeModules.includes(item))
                         Button(role: .destructive) { pendingDeletion = [item] } label: {
                             Image(systemName: "trash").frame(width: 44, height: 44)
                         }
@@ -71,14 +60,13 @@ struct ExtensionCenter: View {
                     save(items)
                 }
             }
-            StylePluginControls(store:store)
             Section("插件接口 v1") {
                 Text("analyze(input)").font(.body.monospaced())
                 Text("输入含 phase、goal、draft 和 reference。参考图含缩略图 dataURL 与 8 × 8 RGB 采样。返回文字或 JSON，供模型在指定阶段使用。")
                     .font(.footnote)
                 Button("加载示例插件") {
                     do { let item = try ExtensionImport.parse(Data(Self.demo.utf8), filename:"构图观察.js")
-                        save(store.extensions + [item]); status = "已加载构图观察示例" }
+                        if !store.extensions.contains(where:{$0.source==item.source}) {save(store.extensions + [item])}; status = "已加载构图观察示例" }
                     catch { status = error.localizedDescription }
                 }
                 if let sample { ShareLink("导出 JS 示例",item:sample) }
@@ -105,10 +93,7 @@ struct ExtensionCenter: View {
             catch { status = error.localizedDescription }
         }
         .sheet(item:$selected) { item in
-            NavigationStack {
-                ScrollView { Text(item.source).font(.footnote.monospaced()).textSelection(.enabled).padding() }
-                    .navigationTitle(item.name).toolbar { Button("完成") { selected = nil } }
-            }
+            UserExtensionEditor(store:store,item:item)
         }
         .sheet(item: $importMode) { mode in
             StudioDocumentPicker(multiple: mode == .multiple) { urls in
@@ -116,13 +101,6 @@ struct ExtensionCenter: View {
                 if !urls.isEmpty { Task { await accept(urls) } }
             }
         }
-    }
-    private func installBundled(_ name: String, ext: String = "skill") {
-        guard let url = Bundle.main.url(forResource: name, withExtension: ext) else {
-            status = "安装包中找不到这个 Skill"
-            return
-        }
-        Task { await accept([url]) }
     }
     private func save(_ items: [AnalysisExtension]) {
         do { try store.updateExtensions(items) }
@@ -144,3 +122,57 @@ struct ExtensionCenter: View {
     }
     """
 }
+
+struct LegacyArchive:View {
+    @ObservedObject var store:StudioStore
+    @State private var message=""
+    var body:some View {
+        List {
+            Text("旧版原件已保留，未参与执行。可恢复为关闭的可编辑副本。")
+            ForEach(store.archivedModules) { item in
+                DisclosureGroup(item.name) {
+                    Text(item.source).font(.caption.monospaced()).textSelection(.enabled)
+                    Button("恢复为自定义副本") {
+                        do {try store.restoreEditableCopy(item);message="已保留副本，请在反推扩展中编辑"}
+                        catch {message=error.localizedDescription}
+                    }.disabled(store.busy)
+                }
+            }
+            if !message.isEmpty { Text(message) }
+        }.navigationTitle("旧版归档")
+    }
+}
+
+private struct UserExtensionEditor:View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store:StudioStore
+    let item:AnalysisExtension
+    @State private var text=""
+    @State private var errorText=""
+    var body:some View {
+        NavigationStack {
+            VStack {
+                TextEditor(text:$text).font(.footnote.monospaced())
+                if !errorText.isEmpty {Text(errorText).font(.caption)}
+                HStack {
+                    ShareLink(item:text) {Label("导出文本",systemImage:"square.and.arrow.up")}
+                    Spacer()
+                    Button("保存修改") {save()}.disabled(store.busy || text==item.source)
+                }
+            }.padding().navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
+                .onAppear {text=item.source}.toolbar {Button("关闭"){dismiss()}}
+        }
+    }
+    private func save() {
+        var entries=store.extensions
+        guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              text.utf8.count<=ExtensionImport.byteLimit,let index=entries.firstIndex(where:{$0.id==item.id}) else {
+            errorText="请检查扩展内容和大小";return
+        }
+        entries[index].source=text
+        guard !NativeModules.includes(entries[index]) else {errorText="与内置原文相同，请修改后保存";return}
+        do { try store.updateExtensions(entries);dismiss() }
+        catch { errorText=error.localizedDescription }
+    }
+}
+

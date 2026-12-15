@@ -22,11 +22,10 @@ struct HuaPiLibrary: Decodable {
     let directions: [String:String]
     let negative, source, credit: String
     static let bundled = Result<HuaPiLibrary, Error> {
-        guard let url = Bundle.main.url(forResource: "HuaPiDistiller", withExtension: "zip") else {
-            throw StudioError("安装包内缺少画皮蒸馏器")
+        guard let url = Bundle.main.url(forResource:"library",withExtension:"json") else {
+            throw StudioError("安装包内缺少画皮资料")
         }
-        let files = try ZipContents.read(Data(contentsOf: url), limit: ExtensionImport.byteLimit) { $0 == "library.json" }
-        guard let data = files.first?.data else { throw StudioError("蒸馏资料缺失") }
+        let data=try Data(contentsOf:url)
         return try JSONDecoder().decode(HuaPiLibrary.self, from: data)
     }
 
@@ -41,24 +40,6 @@ struct HuaPiLibrary: Decodable {
             }
         }
         return nil
-    }
-}
-
-@MainActor extension StudioStore {
-    var huaPiExtension: AnalysisExtension? {
-        extensions.first { $0.kind == .plugin && $0.identifier == HuaPiLibrary.identifier }
-    }
-    func enableHuaPi() async throws {
-        if huaPiExtension == nil {
-            guard let url = Bundle.main.url(forResource: "HuaPiDistiller", withExtension: "zip") else { throw StudioError("缺少蒸馏器安装包") }
-            let result = await importDocuments([url], allowBackup: false)
-            guard huaPiExtension != nil else { throw StudioError(result) }
-        }
-        if let module = huaPiExtension, !module.enabled, let i = extensions.firstIndex(where: { $0.id == module.id }) {
-            var next = extensions
-            next[i].enabled = true
-            try updateExtensions(next)
-        }
     }
 }
 
@@ -148,3 +129,50 @@ struct HuaPiBrowser: View {
         dismiss()
     }
 }
+
+extension HuaPiLibrary {
+    func lookup(_ query:String,model:String)->[String:Any] {
+        func normalize(_ text:String)->String {
+            text.lowercased().replacingOccurrences(of:"artist:",with:"").split {
+                $0.isWhitespace || "_·：:、-,，;；".contains($0)
+            }.joined(separator:" ")
+        }
+        let target=normalize(query)
+        let words=target.split(separator:" ").filter{$0.count>1}.map(String.init)
+        func rank(_ fields:[String])->Int {
+            var score=0
+            for (index,field) in fields.enumerated() {
+                let value=normalize(field)
+                guard !value.isEmpty,!target.isEmpty else {continue}
+                let factor=index==0 ? 6:1
+                if value==target || (value.count>1 && target.contains(value)) {score+=12*factor}
+                for word in words where value.contains(word) {score+=min(12,word.count)*factor}
+            }
+            return score
+        }
+        var candidates=[(Preset,Int)]()
+        for row in recipes {
+            let score=rank([row.name,row.id,row.artistStr,row.posStr,row.group])
+            let title=normalize(row.name)
+            let explicit=target.count>1 && (title.contains(target) || target.contains(title) || target.contains(normalize(row.id)))
+            if score>0 || explicit { candidates.append((row,score+row.fit(model)*100+(explicit ? 10000:0))) }
+        }
+        candidates.sort { $0.1==$1.1 ? $0.0.id<$1.0.id:$0.1>$1.1 }
+        let results:[[String:Any]]=candidates.prefix(3).map { pair in
+            let row=pair.0
+            let labels=["跨版本或未标注，待测","上游标注通用","上游首选"]
+            let tags:[[String:Any]]=FusionNames.parse(row.artistStr).map{["tag":$0.tag,"weight":$0.weight]}
+            return ["id":row.id,"name":row.name,"modelMatch":labels[row.fit(model)],"artistString":row.artistStr,
+                    "artists":tags,"style":row.posStr,"negative":row.negStr,"parameters":row.paramsText]
+        }
+        var related=[(Artist,Int)]()
+        for row in artists {
+            let n=rank([row.tag,row.note,row.group])
+            if n>0 {related.append((row,n))}
+        }
+        related.sort{$0.1==$1.1 ? $0.0.id<$1.0.id:$0.1>$1.1}
+        let tags:[[String:Any]]=related.prefix(8).map{ ["tag":$0.0.tag,"group":$0.0.group,"note":$0.0.note] }
+        return ["source":source,"currentModel":model,"recipes":results,"artists":tags]
+    }
+}
+
