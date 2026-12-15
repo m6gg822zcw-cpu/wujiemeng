@@ -23,6 +23,9 @@ struct WorkflowProgress:View {
         VStack(alignment:.leading,spacing:9) {
             row(run.frozen ? "checkmark.circle.fill":"viewfinder","构图",composition,Theme.cyan)
             row("paintpalette","画风",discovery,Theme.violet)
+            if let bench=run.bench {
+                row("square.stack.3d.up","验证",bench.note,Theme.cyan)
+            }
             if !run.repair.trace.isEmpty {
                 DisclosureGroup("查看修正与跳过原因") {
                     ForEach(Array(run.repair.trace.indices.reversed()),id:\.self) { i in

@@ -200,7 +200,7 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Link("NAI 官方接口文档", destination: URL(string: "https://image.novelai.net/docs/index.html")!)
                     Button("恢复 QuickTagCloud 法典地址") { store.settings.codexURL = Settings.atlas }
-                    Text("无间梦境 5.1.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
+                    Text("无间梦境 5.2.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .disabled(store.busy)

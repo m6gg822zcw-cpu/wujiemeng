@@ -13,6 +13,7 @@ struct LabRun:Codable {
     var styleProgress:String?
     var contentProgress:String?
     var atlas:AtlasSearch?
+    var bench:StyleBench?
     var finding:VisionFinding?
     var branches:[String:RecipeBranch]?
     var workingID:String?
@@ -61,7 +62,7 @@ struct LabRun:Codable {
         let selected=s.labLimit ?? natural
         return selected<0 ? Int.max:max(1,selected)
     }
-    var blocked:Bool { pending?.sent == true && pending?.image == nil }
+    var blocked:Bool { (pending?.sent == true && pending?.image == nil) || bench?.blocked==true }
 }
 
 struct LabStep:Codable {

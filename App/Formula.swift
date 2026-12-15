@@ -232,12 +232,17 @@ extension LabRun {
             let sorted=live.sorted{(ranks[$0.id] ?? Int.max)<(ranks[$1.id] ?? Int.max)}
             eligible=sorted+eligible.filter{!nominated.contains($0.id)}
         }
+        let results=(s.benchPolicy.limit>0 && pinned==nil && strategy != .exact) ? bench:nil
+        if let results {
+            eligible=eligible.filter{!results.eliminated($0.id)}.sorted {results.rank($0.id)>results.rank($1.id)}
+        }
         let singles=eligible.filter { $0.kind == .solo }
         let enhanced=eligible.filter { $0.kind == .enhanced }
         let mixes=eligible.filter { !$0.kind.standalone }
         let rounds=s.evo.mode == .eco ? 1:s.evo.mode == .standard ? 2:4
         let pool=DiscoveryOrder.interleave([Array(singles.prefix(rounds)),Array(mixes.prefix(rounds)),Array(enhanced.prefix(rounds))])
-        return pool.compactMap { item in
+        let ordered=pool.sorted { (results?.rank($0.id) ?? 0) > (results?.rank($1.id) ?? 0) }
+        return ordered.compactMap { item in
             guard let step=try? item.step(self,s),!keys.contains(step.key) else { return nil }
             return step
         }

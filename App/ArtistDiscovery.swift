@@ -54,6 +54,7 @@ struct PaintTerm {
         .init("背景虚化","blurry_background",["虚化背景"])
     ]
     var atlasKeywords:[String] {
+        if AtlasQueryBook.descriptive(label) || AtlasQueryBook.descriptive(search) {return []}
         var seen=Set<String>()
         var phrases=[label,search]
         switch label {

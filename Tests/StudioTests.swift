@@ -5646,3 +5646,182 @@ extension RecipeWorkflowTests {
         print("SUBJECT_PLAIN_3_SHOTS_OK")
     }
 }
+
+final class StyleBench52Tests:XCTestCase {
+    func testMeasurementWordsNeverReachTheTwoBooks()throws {
+        let topics=PaintTerm.terms(["高对比","逆光","细腻厚涂","低饱和"])
+        XCTAssertTrue(try XCTUnwrap(topics.first(where:{$0.label=="高对比"})).atlasKeywords.isEmpty)
+        for model in [Settings.full5,"nai-diffusion-4-5-full"] {
+            let book=try XCTUnwrap(AtlasQueryBook.book(model))
+            let hints=["high_contrast","低对比","made up","high saturation"]
+            let solo=book.queries(soloLane:true,groups:[0],topics:topics,hints:hints,used:[],limit:3)
+            let mix=book.queries(soloLane:false,groups:[0],topics:topics,hints:hints,used:[],limit:3)
+            XCTAssertEqual(solo.count,3)
+            XCTAssertTrue(solo.allSatisfy{book.solo[0].contains($0)})
+            XCTAssertTrue(mix.contains("backlighting"))
+            XCTAssertTrue(mix.contains("smooth shading"))
+            XCTAssertFalse((solo+mix).contains(where:AtlasQueryBook.descriptive))
+            XCTAssertEqual(book.queries(soloLane:false,groups:[],topics:PaintTerm.terms(["高对比"]),hints:hints,used:[],limit:3),[])
+            let more=book.queries(soloLane:true,groups:[0],topics:topics,hints:hints,used:Set(solo),limit:3)
+            XCTAssertTrue(Set(more).isDisjoint(with:solo))
+            print("ATLAS_CONCRETE_QUERIES_OK",model,solo,mix)
+        }
+    }
+    func testLocalEvidenceRequiresARegionAndAnAlternative()throws {
+        let text=#"{"evidence":[{"axis":"光影","region":"肩缘","observation":"边缘亮而面内有阴影","alternative":"排除白色饰边"},{"axis":"光影","region":"肩缘","observation":"重复同一条","alternative":"排除白色饰边"},{"axis":"笔触","region":"","observation":"未指出位置","alternative":"区分色块"}]}"#
+        let rows=PaintEvidence.parse(Data(text.utf8))
+        XCTAssertEqual(rows.count,1)
+        XCTAssertEqual(rows.first?.region,"肩缘")
+        let bad=#"{"axes":[true,95,96,85,88,85,88],"verdict":"match","region":"面部","evidence":"柔和明暗过渡","contrast":"有别于平涂"}"#
+        XCTAssertNil(BenchGrade.decode(Data(bad.utf8)))
+        XCTAssertNil(BenchGrade.decode(Data(bad.replacingOccurrences(of:"true,95,96",with:"96,95,-1").utf8)))
+        XCTAssertEqual(BenchMode.adaptive.policy(.eco).limit,1)
+        XCTAssertEqual(BenchMode.adaptive.policy(.standard).limit,4)
+        XCTAssertEqual(BenchMode.adaptive.policy(.maximum).limit,10)
+        XCTAssertEqual(BenchMode.off.policy(.maximum).limit,0)
+    }
+    func testStagedTrialsUseOneSeedAndNeverSubstituteForContentProof()throws {
+        var s=Settings()
+        s.seed=717
+        let a=try StyleFormula(title:"solo",source:Settings.atlas,model:s.naiModel,positive:"artist:one")
+        let b=try StyleFormula(title:"mix",source:Settings.atlas,model:s.naiModel,positive:"artist:two, [artist:three, 0.8::mixed media::",negative:"[blur]")
+        let runKey=try LabRun.controls(s)
+        var run=LabRun(reference:"ref",goal:"逆光",controls:runKey,scene:"red coat")
+        run.activeSeed=128
+        run.collect([a,b])
+        var report=AtlasSearch(runID:run.id)
+        report.begin(AtlasRoute.allCases,groups:["逆光半厚涂"],refill:false)
+        report.record(a,route:.pageSolo,prior:false)
+        report.record(b,route:.indexMix,prior:false)
+        var board=StyleBench()
+        let policy=BenchMode.deep.policy(.maximum)
+        let grade=BenchGrade(axes:Array(repeating:91,count:7),verdict:.match,region:"发丝",evidence:"高光一致",contrast:"不同于色块")
+        var keys=Set<String>()
+        for index in 0..<10 {
+            var ticket=try XCTUnwrap(board.choose(run.sources,report:report,policy:policy,evidence:run.goal))
+            XCTAssertTrue(keys.insert(ticket.key).inserted)
+            XCTAssertEqual(ticket.source,index%2==0 ? a.id:b.id)
+            if index<2 {XCTAssertEqual(ticket.scene,.light)}
+            let draft=try run.benchRecipe(ticket,s)
+            XCTAssertEqual(draft.parameters?.seed,717)
+            XCTAssertEqual(draft.scene,ticket.scene.tags)
+            XCTAssertEqual(draft.style,index%2==0 ? a.positive:b.positive)
+            XCTAssertEqual(draft.negative,index%2==0 ? "":"[blur]")
+            XCTAssertNotEqual(draft.id,run.id)
+            ticket.sent=true
+            board.pending=ticket
+            XCTAssertTrue(board.blocked)
+            ticket.image=UUID()
+            board.pending=ticket
+            board=try JSONDecoder().decode(StyleBench.self,from:JSONEncoder().encode(board))
+            XCTAssertFalse(board.blocked)
+            board.finish(ticket,grade,"ok")
+            if index==0 {
+                XCTAssertNil(board.choose(run.sources,report:report,policy:policy,evidence:run.goal))
+                report.settle()
+            }
+        }
+        run.bench=board
+        XCTAssertNil(board.choose(run.sources,report:report,policy:policy,evidence:run.goal))
+        XCTAssertNil(run.best)
+        XCTAssertTrue(run.history.isEmpty)
+        XCTAssertFalse(run.finished)
+        XCTAssertEqual(board.spent,10)
+        run.pinned=b.id
+        XCTAssertFalse(run.canScreen)
+        run.pinned=nil
+        run.method = .exact
+        XCTAssertFalse(run.canScreen)
+        run.method = .fusion
+        run.refining=true
+        XCTAssertFalse(run.canScreen)
+        print("BENCH_TEN_BALANCED_CASES_OK")
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testParallelScreeningRejectsFalseMatchThenConfirmsOnOriginalScene()async throws {
+        let store=StudioStore()
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.useModelCache=false
+        s.evo.webDiscovery=true
+        s.maxImages=6
+        s.benchMode = .standard
+        s.seed=42
+        store.settings=s
+        store.goal="逆光"
+        store.currentRecipeID=nil
+        store.replaceReference(qualityFixture())
+        let digest=try XCTUnwrap(store.proofDigest)
+        let a=try StyleFormula(title:"solo",source:Settings.atlas,model:s.naiModel,positive:"artist:one")
+        let b=try StyleFormula(title:"277",source:Settings.atlas,model:s.naiModel,positive:"artist:two, [artist:three, 0.8::mixed media::",negative:"[noise]")
+        var run=LabRun(reference:digest,goal:store.goal,controls:try LabRun.controls(s),scene:"blue coat")
+        run.features="发丝轮廓与暗部塑形"
+        run.collect([a,b])
+        var report=AtlasSearch(runID:run.id)
+        report.begin(AtlasRoute.allCases,groups:["逆光半厚涂"],refill:false)
+        report.record(a,route:.pageSolo,prior:false)
+        report.record(b,route:.indexMix,prior:false)
+        report.settle()
+        run.atlas=report
+        store.checkpoint(run)
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        var sent=[String](),seeds=[Int](),reviews=0,probes=0
+        MockProtocol.handler={request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                let text=try XCTUnwrap(body["input"] as? String)
+                let p=try XCTUnwrap(body["parameters"] as? [String:Any])
+                sent.append(text)
+                seeds.append(try XCTUnwrap(p["seed"] as? Int))
+                if text.hasPrefix("artist:two") {XCTAssertEqual(p["negative_prompt"] as? String,"[noise]")}
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let instruction=messages.first?["content"] as? String ?? ""
+            if instruction.contains("跨主体画法测试") {
+                probes+=1
+                let items=try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
+                XCTAssertEqual(items.filter{$0["type"] as? String=="image_url"}.count,2)
+                if probes==1 {return try reply41(#"{"axes":[35,40,50,52,45,50,54],"verdict":"conflict","region":"肩缘","evidence":"阴影边界过硬","contrast":"肤色缺少过渡"}"#)}
+                return try reply41(#"{"axes":[90,92,90,91,89,92,93],"verdict":"match","region":"肩缘","evidence":"暗面连续塑形","contrast":"并非白色饰边"}"#)
+            }
+            XCTAssertTrue(instruction.contains("渐进实测复盘"))
+            reviews+=1
+            let grade=LabGrade(content:Array(repeating:94,count:7),style:Array(repeating:reviews==1 ? 55:95,count:12),severe:false,reason:"match",fix:"",remove:"",closer:true)
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let app=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),readKey:{_ in "fixture"})
+        defer { app.stop() }
+        app.start(progressive:true,resume:true)
+        for _ in 0..<460 where app.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(app.running)
+        let final=try XCTUnwrap(store.matchingLab,store.notice)
+        let board=try XCTUnwrap(final.bench,store.notice)
+        XCTAssertTrue(final.finished,store.notice+" "+final.status)
+        XCTAssertTrue(board.eliminated(a.id))
+        XCTAssertEqual(board.spent,3)
+        XCTAssertEqual(final.history.count,3)
+        XCTAssertEqual(final.scene,"blue coat")
+        XCTAssertEqual(store.labImage(final.best)?.recipe.formula?.id,b.id)
+        for item in board.results {
+            let shot=try XCTUnwrap(store.labImage(item.ticket.image))
+            XCTAssertTrue(shot.excludeFromLearning==true && shot.trial==nil && shot.origin==nil)
+            XCTAssertFalse(final.history.contains(shot.id))
+        }
+        let head=b.positive+"], "
+        XCTAssertEqual(sent,["blue coat",a.positive+", "+BenchScene.light.tags,head+BenchScene.light.tags,head+BenchScene.face.tags,head+"blue coat",head+"blue coat"])
+        XCTAssertEqual(seeds,[42,42,42,42,42,104771])
+        XCTAssertEqual(reviews,3)
+        XCTAssertEqual(probes,3)
+        print("BENCH_REAL_REQUEST_PATH_OK",sent.count,board.spent,final.history.count)
+    }
+}

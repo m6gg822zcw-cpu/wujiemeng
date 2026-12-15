@@ -38,6 +38,7 @@ struct Settings: Codable, Equatable {
     }
     var evolution: EvolutionOptions?
     var labLimit:Int?
+    var benchMode:BenchMode?
     var maxRounds = 0
     var maxImages = -1
     var maxTokens = 0

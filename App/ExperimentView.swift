@@ -23,6 +23,7 @@ struct PrecisionBar:View {
                 Spacer()
                 Button("每批上限 · "+cap){custom=true}
             }.font(.subheadline)
+            BenchSettings(store:store)
             Picker("复现精度",selection:Binding(get:{store.settings.evo.mode},set:{
                 store.settings.evo.mode=$0
                 store.settings.labLimit=nil
@@ -234,12 +235,26 @@ struct ExperimentPanel:View {
     @ViewBuilder private var controls:some View {
         if !store.busy && !run.finished {
             if run.blocked {
+                if run.bench?.blocked==true {
+                    Button("略过未确认的独立样图，继续原任务") {
+                        var next=run
+                        if let ticket=next.bench?.pending {
+                            next.bench?.finish(ticket,nil,"上次结果未确认，已跳过")
+                            store.checkpoint(next)
+                            agent.start(progressive:true,resume:true)
+                        }
+                    }
+                }
                 Button("核对上次请求并决定是否重试"){retry=true}
                     .confirmationDialog("上次生图可能已扣费。确认再次提交同一张？",isPresented:$retry) {
                         Button("确认重新提交") {
                             var next=run
-                            if let key=next.pending?.key { next.keys.remove(key) }
-                            next.pending?.sent=false
+                            if next.bench?.blocked==true {
+                                next.bench?.pending?.sent=false
+                            } else {
+                                if let key=next.pending?.key { next.keys.remove(key) }
+                                next.pending?.sent=false
+                            }
                             store.checkpoint(next)
                             agent.start(progressive:true,resume:true)
                         }
@@ -329,6 +344,7 @@ struct ExperimentPanel:View {
             }
             strip
             WorkflowProgress(agent:agent,run:run)
+            if let board=run.bench {BenchDetails(store:store,run:run,board:board)}
             Text(run.status).font(.subheadline.bold()).foregroundStyle(Theme.cyan)
             if !run.detail.isEmpty { Text(run.detail).font(.footnote).foregroundStyle(.secondary) }
             if !run.next.isEmpty { Text(run.next).font(.footnote).foregroundStyle(Theme.violet) }

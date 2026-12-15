@@ -1287,7 +1287,14 @@ extension BrowserEngine {
             try Task.checkCancellation()
             var seen=Set<String>(),seenViews=Set<String>(),lane=[ArtistLead]()
             var matched=false
-            let queries=styleAliases ? [t.search,t.label] : [t.search]
+            if AtlasQueryBook.descriptive(t.search) || AtlasQueryBook.descriptive(t.label) {
+                scan.notices.append("对比度和饱和度仅用于图像评分，请选择具体技法或已收录的画师")
+                continue
+            }
+            let queries:[String]
+            if styleAliases,let index=AtlasQueryBook.book(model) {
+                queries=index.verified([t],hints:[])
+            } else {queries=styleAliases ? [t.search,t.label] : [t.search]}
             var tried=Set<String>()
             for keyword in queries where tried.insert(keyword).inserted {
                 do {

@@ -178,7 +178,9 @@ struct StudioView: View {
         HStack {
             ProgressView().tint(Theme.cyan)
             VStack(alignment: .leading, spacing: 2) {
-                if let report=agent.atlasReport,agent.progressive,report.active {
+                if !agent.benchPrompt.isEmpty {
+                    Text(agent.benchPrompt).font(.caption).lineLimit(2)
+                } else if let report=agent.atlasReport,agent.progressive,report.active {
                     Button {showAtlas=true} label:{
                         Text(report.headline).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.middle)
                     }.accessibilityIdentifier("atlas-live-status")
@@ -190,7 +192,8 @@ struct StudioView: View {
                 Button("查看网页") { store.tab = 1 }.buttonStyle(.bordered)
             }
             if let token=agent.awaitingGeneration {
-                if agent.awaitingStudy { Button("跳过") { agent.skipStudy(token) } }
+                if !agent.benchPrompt.isEmpty { Button("跳过验证") { agent.declineBench(token) } }
+                else if agent.awaitingStudy { Button("跳过") { agent.skipStudy(token) } }
                 Button(agent.awaitingStudy ? "确认空跑":"确认测一张") { agent.confirmGeneration(token) }
                     .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
             }
