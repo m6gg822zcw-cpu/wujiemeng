@@ -182,7 +182,7 @@ enum Disk {
         let file = Disk.root.appendingPathComponent("reference.jpg")
         if FileManager.default.fileExists(atPath: file.path) {
             let pair = await Task.detached(priority: .userInitiated) {
-                (ImageLoader.load(file,limit:1536),(try? Data(contentsOf:file)).map(ModelCache.digest))
+                (ImageLoader.load(file,limit:3072),(try? Data(contentsOf:file)).map(ModelCache.digest))
             }.value
             proofDigest=pair.1
             reference=pair.0

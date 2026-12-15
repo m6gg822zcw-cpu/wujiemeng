@@ -42,7 +42,7 @@ for name, kind in [("Assets.xcassets", "folder.assetcatalog"), ("PrivacyInfo.xcp
     app_refs.append(ref)
     resource_builds.append(build(name, ref))
 
-for name,kind in [("StyleArtists.tsv","text"),("StyleFeatures.json","text.json"),("NAICatalog.tsv","text"),("CatalogNotices.txt","text"),("../Extensions/huapi-distiller/library.json","text.json"),("../Extensions/huapi-distiller/NOTICE.txt","text")]:
+for name,kind in [("VisionAtlas.json","text.json"),("VisionRoster.tsv","text"),("StyleArtists.tsv","text"),("StyleFeatures.json","text.json"),("NAICatalog.tsv","text"),("CatalogNotices.txt","text"),("../Extensions/huapi-distiller/library.json","text.json"),("../Extensions/huapi-distiller/NOTICE.txt","text")]:
     ref=file(name,kind)
     app_refs.append(ref)
     resource_builds.append(build("app:"+name,ref))

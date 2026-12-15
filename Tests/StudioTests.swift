@@ -5217,3 +5217,162 @@ extension RecipeWorkflowTests {
         XCTAssertThrowsError(try store.checkedContinuation(optimizing:true))
     }
 }
+
+final class VisionFiveTests:XCTestCase {
+    func testAtlasSnapshotAndLegacyNames() throws {
+        let book=PaintAtlas.shared
+        XCTAssertEqual(book.groups.count,40)
+        XCTAssertEqual(Set(book.groups.map(\.parent)).count,10)
+        XCTAssertEqual(book.groups.reduce(0){$0+$1.samples},30124)
+        XCTAssertEqual(PaintAtlas.roster.count,14685)
+        XCTAssertEqual(book.words.count,707)
+        XCTAssertEqual(book.near.count,29)
+        XCTAssertEqual(book.named("柔光薄涂")?.id,17)
+        XCTAssertEqual(book.named("冷灰低饱和风/柔光薄涂")?.id,32)
+        XCTAssertEqual(book.named("锐利逆光通透")?.id,0)
+        XCTAssertFalse(StyleRecognitionPlugin.requested("逆光半厚涂").contains{$0.label=="半写实"})
+        for group in book.groups {
+            XCTAssertNotNil(group.alternative)
+            XCTAssertEqual(PaintAtlas.members[group.id]?.count,group.count)
+            XCTAssertTrue(group.reps.allSatisfy {i in PaintAtlas.roster.indices.contains(i) && PaintAtlas.roster[i].group==group.id})
+        }
+        XCTAssertEqual(VisionSource.book(Settings.full5),"artist_nai5_personal")
+        XCTAssertEqual(VisionSource.book("nai-diffusion-4-5-full"),"artist_nai45_personal")
+        XCTAssertNil(VisionSource.book("nai-diffusion-4-full"))
+    }
+
+    func testObservationsAndConfusers()throws {
+        let raw=Data(#"{"votes":[{"group":0,"confidence":84,"region":"发梢","evidence":"暗面有连续体积变化","against":"非发内高光"},{"group":42,"confidence":90,"region":"脸","evidence":"未知候选","against":"无证据"},{"group":1,"confidence":true}]}"#.utf8)
+        let results=StyleVote.parse(raw)
+        XCTAssertEqual(results.map(\.group),[0])
+        XCTAssertEqual(PaintAtlas.shared.shortlist(results,terms:[],goal:"",limit:2),[0,9])
+        let words=StyleRecognitionPlugin.decode(#"{"features":[{"term":"侧光","confidence":80},{"term":"轮廓光","confidence":80},{"term":"逆光","confidence":89}]}"#)
+        XCTAssertEqual(words.count,3)
+        XCTAssertFalse(VisionInstructions.observe.contains("逆光半厚涂"))
+        var s=Settings()
+        let first=VisionExam.key(s)
+        s.model="different"
+        XCTAssertNotEqual(first,VisionExam.key(s))
+    }
+
+    func testProbeBoundsAndViews()throws {
+        let raw=Data(#"{"tools":[{"name":"url","x":0,"y":0,"w":1,"h":1,"region":"url"},{"name":"inspect_region","region":"坏","x":-1,"y":0,"w":1,"h":1},{"name":"inspect_region","region":"原图","x":0.7,"y":0.5,"w":0.6,"h":1}]}"#.utf8)
+        let boxes=ProbeBox.requests(raw,limit:6)
+        XCTAssertEqual(boxes.count,6)
+        let box=try XCTUnwrap(boxes.first)
+        XCTAssertEqual(box.region,"原图")
+        XCTAssertEqual(box.w,0.3,accuracy:0.001)
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        let image=UIGraphicsImageRenderer(size:CGSize(width:120,height:96),format:format).image {ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x:0,y:0,width:120,height:96))
+        }
+        XCTAssertNotNil(box.crop(image))
+        let r=VisionProbe.inspect(image)
+        XCTAssertNotNil(r.gray)
+        XCTAssertNotNil(r.edges)
+        XCTAssertTrue(r.reading.contains("强边 0%"))
+    }
+
+    func testBranchWeightsAuxiliaryAndAmbiguousOriginal()throws {
+        let s=Settings()
+        var run=LabRun(reference:"proof",goal:"",controls:"",scene:"cherry")
+        let aux=ArtistRecord(tag:"artist:wj_beta",source:Settings.atlas,evidence:"test",note:"light")
+        run.options=[aux]
+        run.words=["backlighting"]
+        for text in ["artist:wj_alpha","artist:wj_alpha, 0.7::artist:wj_second::, mixed media","artist:wj_alpha, [artist:wj_second, 1.3::mixed media::"] {
+            let f=try StyleFormula(title:"fixture",source:Settings.atlas,model:s.naiModel,positive:text,negative:"blur")
+            let draft=f.original(run,s)
+            let options=LabCompiler.choices(run,best:draft,library:[aux],precision:.maximum)
+            var branch=RecipeBranch(anchor:UUID())
+            for kind in ["weight","technique","artist"] {
+                let first=try XCTUnwrap(branch.edits(options,weak:"光影").first)
+                XCTAssertEqual(first.kind,kind)
+                let prompt=try PromptBuilder.build(first.recipe,library:[aux])
+                XCTAssertTrue(prompt.contains("wj_alpha"))
+                if kind=="artist" {XCTAssertTrue(prompt.contains("0.25::artist:wj"))}
+                if text.contains("[") {XCTAssertTrue(prompt.contains("[artist:wj_second, 1.3::mixed media::"))}
+                XCTAssertEqual(first.recipe.formula?.positive,text)
+                XCTAssertEqual(first.recipe.negative,"blur")
+                branch.editsTried.append(kind)
+            }
+            run.workingID=f.id
+            run.branches=[f.id:branch]
+            let restored=try JSONDecoder().decode(LabRun.self,from:JSONEncoder().encode(run))
+            XCTAssertEqual(restored.branches?[f.id]?.anchor,branch.anchor)
+            XCTAssertEqual(restored.workingID,f.id)
+        }
+    }
+    func testStrongAxisProtection() {
+        var a=Array(repeating:72,count:12)
+        a[0]=96
+        let old=LabGrade(content:Array(repeating:96,count:7),style:a,severe:false,reason:"prior",fix:"",remove:"",closer:true)
+        let current=LabGrade(content:old.content,style:Array(repeating:85,count:12),severe:false,reason:"regression",fix:"",remove:"",closer:true)
+        XCTAssertGreaterThan(current.match,old.match)
+        XCTAssertFalse(current.improves(old,frozen:true))
+    }
+}
+
+
+extension RecipeWorkflowTests {
+    @MainActor func testWeakOriginalGetsItsOwnAdjustmentBeforeSwitch() async throws {
+        let store=StudioStore()
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.reproduction = .progressive
+        s.evo.webDiscovery=false
+        s.evo.publicSearch=false
+        s.useModelCache=false
+        s.maxImages=4
+        store.settings=s
+        store.goal="277"
+        store.replaceReference(qualityFixture())
+        let text="{artist:one}, 0.5::artist:two::, {{jima}}, 1.63::mixed media::, masterpiece, no text"
+        let item=try StyleFormula(title:"277",source:Settings.atlas,model:s.naiModel,positive:text,negative:"noise, blur")
+        store.preferredFormula=item
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        var sent=[String](),negative=[String]()
+        MockProtocol.handler={request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                sent.append(try XCTUnwrap(body["input"] as? String))
+                let p=try XCTUnwrap(body["parameters"] as? [String:Any])
+                negative.append(try XCTUnwrap(p["negative_prompt"] as? String))
+                return (200,png)
+            }
+            XCTAssertNil(body["max_tokens"])
+            XCTAssertNil(body["max_completion_tokens"])
+            if sent.isEmpty {return try reply41(#"{"facts":["blue jacket"]}"#)}
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            if (messages.first?["content"] as? String)?.contains("单变量试验")==true {
+                return try reply41(#"{"index":0,"reason":"weight"}"#)
+            }
+            let grade=LabGrade(content:Array(repeating:96,count:7),style:Array(repeating:sent.count==1 ? 68:sent.count==2 ? 59:96,count:12),severe:false,reason:"match",fix:"",remove:"",closer:true)
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true)
+        for _ in 0..<300 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(sent.count,4,store.notice)
+        guard sent.count==4 else {return}
+        XCTAssertEqual(sent[1],text+", blue jacket")
+        XCTAssertNotEqual(sent[1],sent[2])
+        XCTAssertTrue(sent[2].contains("artist:one"))
+        XCTAssertTrue(sent[2].contains("artist:two"))
+        XCTAssertEqual(sent[2],sent[3])
+        XCTAssertEqual(negative,[LabCompiler.negative,item.negative,item.negative,item.negative])
+        XCTAssertEqual(store.recipe?.formula?.positive,text)
+        XCTAssertTrue(store.matchingLab?.finished==true,store.notice)
+    }
+}

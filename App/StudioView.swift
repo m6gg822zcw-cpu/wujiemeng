@@ -229,6 +229,7 @@ struct Workbench: View {
     @State private var extraImages=[UIImage]()
     @State private var restart=false
     @State private var photoProblem:String?
+    @State private var visionOpen=false
     @State private var headerOnScreen=true
     private var hasExperiment:Bool {
         store.matchingLab != nil || (store.recipe != nil && store.selectedLab != nil)
@@ -261,6 +262,8 @@ struct Workbench: View {
                         Text(photoProblem ?? "参考图已就绪").foregroundStyle(photoProblem == nil ? Theme.cyan:.orange)
                         Spacer(); Button("移除") { store.replaceReference(nil); selection=nil;extraSelection=[];extraImages=[] }.disabled(store.busy)
                     }.font(.caption)
+                    Button {visionOpen=true} label:{Label("查看原图细节与画法",systemImage:"viewfinder")}.font(.subheadline)
+                        .sheet(isPresented:$visionOpen){VisionCenter(store:store,agent:agent)}
                     PhotosPicker(selection:$extraSelection,maxSelectionCount:3,selectionBehavior:.ordered,matching:.images) {
                         Label(extraImages.isEmpty ? "补充画风参考（可选）":"辅助参考 \(extraImages.count) 张 · 仅用于画法分析",systemImage:"photo.stack")
                             .font(.caption)
@@ -401,7 +404,7 @@ struct Workbench: View {
                     guard let data = try await item.loadTransferable(type: Data.self),
                           data.count <= 32 * 1024 * 1024,
                           let image = await Task.detached(priority: .userInitiated, operation: {
-                              ImageLoader.load(data, limit: 1536)
+                              ImageLoader.load(data, limit: 3072)
                           }).value else {
                         throw StudioError("无法读取图片，或图片超过 32MB")
                     }

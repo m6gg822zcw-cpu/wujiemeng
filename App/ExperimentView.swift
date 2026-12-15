@@ -56,7 +56,7 @@ struct SourceLibrary:View {
     @ObservedObject var store:StudioStore
     @ObservedObject var agent:AgentEngine
     enum Destination:Int,Identifiable {
-        case index,huapi,dan,settings,inference
+        case index,huapi,dan,settings,inference,vision
         var id:Int { rawValue }
     }
     @State private var destination:Destination?
@@ -64,6 +64,9 @@ struct SourceLibrary:View {
         VStack(alignment:.leading,spacing:12) {
             DreamHeading(title:"资料库",detail:"按画法查找")
             Text("画法与画师").font(.headline)
+            DreamEntry(title:"视觉研习",symbol:"viewfinder",value:"画法档案与模型盲测") {
+                destination = .vision
+            }.accessibilityIdentifier("vision-center")
             DreamEntry(title:"双库检索",symbol:"magnifyingglass",value:"技法、画师与作品量") {
                 destination = .index
             }.accessibilityIdentifier("library-index")
@@ -93,6 +96,7 @@ struct SourceLibrary:View {
             }
         case .huapi: HuaPiBrowser(store:store,agent:agent)
         case .dan: DanSheet(store:store)
+        case .vision: VisionCenter(store:store,agent:agent)
         case .inference: InferenceResultView(agent:agent,store:store)
         case .settings:
             NavigationStack {
@@ -296,6 +300,8 @@ struct ExperimentPanel:View {
     }
     private func restore(_ test:TestImage,_ report:TrialResult) {
         var next=run
+        next.workingID=nil
+        next.branches=nil
         next.best=test.id
         next.current=test.id
         next.pending=nil
@@ -328,6 +334,12 @@ struct ExperimentPanel:View {
             if !run.next.isEmpty { Text(run.next).font(.footnote).foregroundStyle(Theme.violet) }
             controls
             FormulaTrialSummary(store:store,run:run)
+            if let id=run.workingID,let branch=run.branches?[id],let source=run.sources.first(where:{$0.id==id}) {
+                Text("当前配方 · "+source.title+" · 微调 \(branch.editsTried.count) 次").font(.caption)
+                if let current,current.review.contains("同配方画风") {
+                    Text(current.review).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             if let grade=current?.trial?.grade {
                 DisclosureGroup("本轮逐项评分") {
                     scoreRows(LabGrade.contentAxes,grade.content)

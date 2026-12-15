@@ -63,6 +63,16 @@ final class LifecycleUITests: XCTestCase {
                     XCTAssertTrue(app.staticTexts["学习中心"].waitForExistence(timeout:8))
                     app.buttons["source-6"].tap()
                     XCTAssertTrue(app.buttons["library-index"].waitForExistence(timeout:8))
+                    if round==0 {
+                        let vision=app.buttons["vision-center"]
+                        XCTAssertTrue(vision.waitForExistence(timeout:8))
+                        vision.tap()
+                        XCTAssertTrue(app.buttons["画法档案"].waitForExistence(timeout:8))
+                        app.buttons["画法档案"].tap()
+                        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout:8))
+                        app.buttons["完成"].firstMatch.tap()
+                        XCTAssertTrue(vision.waitForExistence(timeout:8))
+                    }
                 }
                 XCTAssertEqual(app.state, .runningForeground)
             }

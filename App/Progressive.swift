@@ -12,6 +12,9 @@ struct LabRun:Codable {
     var activeSeed:UInt32?
     var styleProgress:String?
     var contentProgress:String?
+    var finding:VisionFinding?
+    var branches:[String:RecipeBranch]?
+    var workingID:String?
     var features=""
     var layers:StyleLayers?
     var formulas:[StyleFormula]?
@@ -117,6 +120,7 @@ struct LabGrade:Codable {
         guard aligned(old) else { return false }
         if !frozen { return ready || (closer && structure>old.structure) }
         guard ready,structure>=old.structure-3,zip(content,old.content).allSatisfy({$0.0 >= $0.1-8}) else { return false }
+        guard zip(style,old.style).allSatisfy({ $0.1<90 || $0.0 >= $0.1-8 }) else {return false}
         if simplifying && match==old.match { return structure>=old.structure && (!old.passed || passed) }
         return closer && match>old.match && (!old.passed || passed)
     }
@@ -194,6 +198,7 @@ enum LabCompiler {
     }
     static func choices(_ run:LabRun,best:Recipe,library:[ArtistRecord],precision:Exploration)->[LabStep] {
         if run.strategy == .exact || run.mode(for:best) == .locked { return [] }
+        let protectedTail=best.formula != nil && !FormulaSyntax(best.style).balanced
         var result=[LabStep](),seen=run.keys
         func include(_ value:Recipe,_ name:String,_ kind:String) {
             var draft=value
@@ -215,6 +220,23 @@ enum LabCompiler {
         }
         if let source=best.formula,run.mode(for:best) == .partial,run.openParts?[source.id] != nil { return result }
         let styles=split(best.style)
+        if protectedTail {
+            // Keep the ambiguous source byte-for-byte. Add only independent
+            // prefixes on the authorized copy, never inside an open bracket.
+            for term in run.words where !styles.contains(term) && FormulaSyntax(term).balanced {
+                var draft=best
+                draft.style=term+", "+best.style
+                include(draft,"前置技法 · "+term,"technique")
+            }
+            let existing=Set(FormulaSyntax.names(best.style).map(PromptBuilder.artistKey))
+            for item in run.options.prefix(12) where !existing.contains(PromptBuilder.artistKey(item.tag)) {
+                guard let tag=try? PromptBuilder.validTag(item.tag),tag.hasPrefix("artist:"),FormulaSyntax(tag).balanced else {continue}
+                var draft=best
+                draft.style="0.25::"+tag+"::, "+best.style
+                include(draft,"前置辅助 · "+tag,"artist")
+            }
+            return result
+        }
         for term in run.words where !styles.contains(term) {
             var draft=best
             draft.style=best.style.isEmpty ? term:best.style+", "+term
@@ -227,13 +249,13 @@ enum LabCompiler {
         if !fresh.isEmpty {
             for row in fresh.prefix(24) {
                 var draft=best
-                draft.artists.append(ArtistWeight(id:row.id,weight:firstArtist ? 1.0:0.55,source:row.source,role:firstArtist ? "核心":"辅助"))
+                draft.artists.append(ArtistWeight(id:row.id,weight:firstArtist ? 1.0:(best.formula == nil ? 0.55:0.25),source:row.source,role:firstArtist ? "核心":"辅助"))
                 include(draft,(firstArtist ? "主画师 · ":"辅画师 · ")+row.tag,"artist")
             }
         }
         for (i,item) in best.artists.enumerated() where !run.locked.contains(item.id) {
             guard let record=library.first(where:{$0.id==item.id}) else { continue }
-            for shift in (precision == .maximum ? [0.1,-0.1,0.05,-0.05]:[0.15,-0.15]) {
+            for shift in (precision == .maximum ? [0.05,-0.05,0.1,-0.1]:[0.1,-0.1]) {
                 var draft=best
                 let weight=((item.weight+shift)*100).rounded()/100
                 guard (0.15...1.8).contains(weight) else { continue }
@@ -409,6 +431,7 @@ extension StudioStore {
         var run=LabRun(id:draft.id,reference:digest,goal:goal,controls:controls,scene:best.recipe.scene)
         run.rememberInputs(settings)
         run.method=settings.reproduction ?? .progressive
+        run.workingID=nil
         run.best=best.id
         run.current=best.id
         run.baseline=rows.first(where:{$0.trial?.kind=="baseline"})?.id
@@ -480,7 +503,7 @@ extension StudioStore {
                 if next.frozen && styled && next.mode(for:best.recipe) == .locked {
                     throw StudioError("原方已锁定，请先在配方保护级别选择局部解锁。")
                 }
-                next.refining=next.frozen && styled && next.priority==nil && (next.pinned==nil || next.pinned==best.recipe.formula?.id)
+                next.refining=next.frozen && styled && next.priority==nil && (next.workingID==nil || next.workingID==best.recipe.formula?.id) && (next.pinned==nil || next.pinned==best.recipe.formula?.id)
                 next.current=best.id
                 next.scene=best.recipe.scene
                 next.activeSeed=best.seed
@@ -496,3 +519,28 @@ extension StudioStore {
         return next
     }
 }
+
+// An unsuccessful original still gets its own controlled trials. Its anchor
+// never replaces the global winner unless the normal comparison passes.
+struct RecipeBranch:Codable {
+    var anchor:UUID
+    var editsTried=[String]()
+    var stalled=0
+    func keepExploring(_ mode:Exploration)->Bool {
+        let window=mode == .eco ? 3:mode == .standard ? 6:12
+        return stalled<window && editsTried.count<window*3
+    }
+    func edits(_ choices:[LabStep],weak:String)->[LabStep] {
+        let sequence=["weight","technique","artist"]
+        for kind in sequence where !editsTried.contains(kind) {
+            let matches=choices.filter{$0.kind==kind}
+            if !matches.isEmpty {return matches}
+        }
+        let safe=choices.filter{sequence.contains($0.kind)}
+        if stalled<3 {return safe}
+        let broader=choices.filter{$0.kind=="swap" || $0.kind=="prune"}
+        if !broader.isEmpty && stalled%3==0 {return broader}
+        return safe.isEmpty ? broader:safe
+    }
+}
+

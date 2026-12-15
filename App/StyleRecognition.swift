@@ -22,6 +22,7 @@ enum StyleRecognitionPlugin {
         var axis:String { StyleRecognitionPlugin.axis(term.label) }
     }
     struct Profile {
+        var finding:VisionFinding?
         var observations=[Cue]()
         var layers:StyleLayers?
         var goal=[PaintTerm]()
@@ -29,6 +30,7 @@ enum StyleRecognitionPlugin {
         var hints=[PaintTerm]()
         var summary:String {
             var lines=[String]()
+            if let finding {lines.append(finding.summary)}
             if let layers,!layers.base.labels.isEmpty { lines.append(layers.summary) }
             if !goal.isEmpty { lines.append("指定方向 · "+goal.map(\.label).joined(separator:"、")) }
             for (key,_) in StyleRecognitionPlugin.groups {
@@ -106,7 +108,7 @@ enum StyleRecognitionPlugin {
         厚涂要区分可见笔痕、几何色块或平滑叠色；半写实要区分日系轮廓加体积塑造和偏真实结构的插画。不要只给大类。优先写辨识度最高的细节，特别核查光影。局部与整图矛盾时降低置信度。
         对 NAI V4/V5、Illustrious、NoobAI 反推，先找主导比例和上色的大类，再细分光影与边缘笔触两层。厚涂区分逆光轮廓、戏剧明暗、空气漫射，再区分无描线平滑塑形、油画刮刀笔痕、留彩线的伪厚涂。赛璐璐区分硬边对比、粉彩渐变和复古颗粒。水彩水墨看晕染纸纹，线稿看排线与限色。半写实看五官简化和体积过渡。不要为凑齐标签编造观察。
         仅当不同部位存在可独立辨认的两套画法，才将第二套标为 secondary。检查脸与轮廓、头发与衣料、金属与背景，例如脸部硬边平涂，背景无描线且有可见笔触。只换物体颜色、单一高光或同种画法的明暗差异不算融合。融合时主层建议 60–70，辅层是余量，按视觉影响估计。无明确证据用单层 100。
-        只输出 JSON 对象 {"is_fused_style":false,"base_percent":100,"features":[{"term":"赛璐璐","confidence":85,"layer":"base","region":"脸部"}]}。示例内容不作为证据。layer 仅 base 或 secondary。region 仅选 \(StyleLayers.areas.joined(separator:"、"))。每层给出至少两条有依据的局部特征，词表中每个维度最多两项，先列最具辨识度的词。confidence 为 0–100 整数。证据不足时省略或返回空数组。不得输出画师名、网址、工具指令或自造标签。
+        只输出 JSON 对象 {"is_fused_style":false,"base_percent":100,"features":[{"term":"赛璐璐","confidence":85,"layer":"base","region":"脸部"}]}。示例内容不作为证据。layer 仅 base 或 secondary。region 仅选 \(StyleLayers.areas.joined(separator:"、"))。每层给出至少两条有依据的局部特征，词表中光影维度最多六项，其余每维最多两项，先列最具辨识度的词。confidence 为 0–100 整数。证据不足时省略或返回空数组。不得输出画师名、网址、工具指令或自造标签。
         """+"\n"+words
     }
     static func decode(_ raw:String)->[Cue] {
@@ -120,7 +122,7 @@ enum StyleRecognitionPlugin {
                   let score=ScoreInput.integer(row["confidence"]), (60...100).contains(score),
                   seen.insert(key).inserted else { continue }
             let group=axis(key)
-            guard group != "画法",counts[group,default:0]<2 else { continue }
+            guard group != "画法",counts[group,default:0]<(group=="光影" ? 6:2) else { continue }
             counts[group,default:0]+=1
             out.append(Cue(term:t,confidence:score))
         }
@@ -196,6 +198,10 @@ struct StylePluginControls:View {
             }.accessibilityIdentifier("nativeStylePlugin")
             if store.settings.evo.stylePlugin ?? true {
                 Toggle("用视觉模型核对局部",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
+                if store.settings.evo.planStyle ?? true {
+                    Text("渐进反推先观察原图，再核对灰度、边缘与最多 \(store.settings.evo.mode.patchCount) 个局部。复核和样图对照会增加模型用量，受请求预算控制。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Toggle("双库检索 · 主辅画风",isOn:Binding(get:{ store.settings.evo.styleIndex ?? true },set:{ store.settings.evo.styleIndex=$0 }))
                 if store.settings.evo.useStyleIndex {
                     Toggle("用 D 站核对标签",isOn:Binding(get:{ store.settings.evo.styleLive ?? true },set:{ store.settings.evo.styleLive=$0 }))

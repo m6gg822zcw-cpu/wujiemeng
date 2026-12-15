@@ -221,11 +221,14 @@ extension StyleFormula {
     static func adjustments(_ run:LabRun,_ best:Recipe,precision:Exploration)->[(Recipe,String,String)] {
         guard let source=best.formula,run.mode(for:best) != .locked else { return [] }
         let layout=FormulaSyntax(best.style)
-        guard layout.balanced else { return [] }
+        // For a dangling bracket, only a separately closed leading field
+        // may be reweighted. Never repair or reinterpret the unknown tail.
+        if !layout.balanced && layout.parts.count<2 {return []}
         var results=[(Recipe,String,String)]()
         let allowed=run.openParts?[source.id]
         let pattern=try? NSRegularExpression(pattern:#"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))::"#)
         for (i,field) in layout.parts.enumerated() {
+            if !layout.balanced && (i>0 || !FormulaSyntax(field).balanced || field.contains("，") || best.style.contains("，")) {continue}
             let label=field.trimmingCharacters(in:.whitespacesAndNewlines)
             guard !label.isEmpty,label.count<1800 else { continue }
             if let allowed,run.mode(for:best) == .partial,!allowed.contains(label) { continue }
@@ -249,6 +252,7 @@ extension StyleFormula {
                 draft.style=changed.joined(separator:",")
                 results.append((draft,"调权 · "+name+" → "+printed,"weight"))
             }
+            if !layout.balanced {continue}
             if layout.parts.count>1 {
                 var changed=layout.parts
                 changed.remove(at:i)

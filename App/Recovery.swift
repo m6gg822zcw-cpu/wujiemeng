@@ -124,6 +124,7 @@ extension LabRun {
         guard found.id==id,found.reference==reference,found.controls==controls else { return }
         // Do not replace the current checkpoint with a pre-render snapshot.
         collect(found.sources)
+        finding=found.finding ?? finding
         features=found.features
         layers=found.layers
         options=found.options

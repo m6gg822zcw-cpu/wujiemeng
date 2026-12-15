@@ -11,7 +11,7 @@ struct PaintTerm {
     static let all:[PaintTerm]=[
         .init("厚涂","painting_(medium)",["厚塗","厚塗り","painterly"]),
         .init("赛璐璐","cel_shading",["赛璐","セル塗り","cel shaded"]),
-        .init("半写实","semi-realistic",["半厚涂","semi realistic"]),
+        .init("半写实","semi-realistic",["semi realistic"]),
         .init("水彩","watercolor_(medium)",["水彩画"]),
         .init("油画","oil_painting_(medium)"),.init("水墨","ink_(medium)",["水墨画"]),
         .init("线稿","lineart",["线条","line art"]),.init("细线","thin_lineart",["细腻线","细描"]),

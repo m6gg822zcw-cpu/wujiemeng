@@ -217,6 +217,8 @@ private struct FormulaCandidateView:View {
         next.misses=0
         next.next=item.title
         if let shot {
+            next.workingID=nil
+            next.branches=nil
             next.best=shot.id
             next.current=shot.id
             next.activeSeed=shot.seed
