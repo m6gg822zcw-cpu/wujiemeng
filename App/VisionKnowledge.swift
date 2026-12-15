@@ -79,13 +79,20 @@ struct PaintAtlas:Decodable {
         if let id=ids.first,let top=group(id) {add(top.against)}
         for vote in votes {add(vote.group)}
         let intent=Set(terms)
-        let ranked=groups.map { g -> (Int,Int) in
-            var score=intent.intersection(g.clues).count*3
-            if allowed.contains(g.parent) {score+=1}
-            if let first=ids.first,group(first)?.parent==g.parent {score+=1}
-            return (g.id,score)
-        }.sorted { left,right in left.1==right.1 ? left.0<right.0:left.1>right.1 }
-        for (id,score) in ranked where score>0 {add(id)}
+        var ranked:[(id:Int,score:Int)]=[]
+        let primaryParent=ids.first.flatMap { group($0)?.parent }
+        for g in groups {
+            var points=0
+            for clue in g.clues where intent.contains(clue) {points+=3}
+            if allowed.contains(g.parent) {points+=1}
+            if primaryParent==g.parent {points+=1}
+            if points>0 {ranked.append((g.id,points))}
+        }
+        ranked.sort { left,right in
+            if left.score==right.score {return left.id<right.id}
+            return left.score>right.score
+        }
+        for row in ranked {add(row.id)}
         return Array(ids.prefix(limit))
     }
 }
