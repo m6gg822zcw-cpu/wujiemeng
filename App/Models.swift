@@ -101,8 +101,8 @@ struct Recipe: Codable, Identifiable {
 
 extension Recipe {
     func withSceneTags(_ tags: String) -> Recipe {
-        var copy = self
-        copy.scene = artists.isEmpty && formula==nil ? [scene, tags].filter { !$0.isEmpty }.joined(separator: ", ") : tags
+        var copy = separatingLegacyStyle
+        copy.scene = SubjectTags.plain(tags)
         return copy
     }
 }
@@ -182,15 +182,30 @@ struct SavedState: Codable {
 }
 
 enum PromptBuilder {
+    struct Parts {
+        var positive:String
+        var subject:String
+        var negative:String
+        var prompt:String { [positive,subject].filter { !$0.isEmpty }.joined(separator:", ") }
+    }
     static func build(_ recipe: Recipe, library: [ArtistRecord]) throws -> String {
-        let weighted = try artistString(recipe, library: library)
+        try parts(recipe,library:library).prompt
+    }
+    static func parts(_ source:Recipe,library:[ArtistRecord])throws->Parts {
+        let recipe=try source.forSending()
+        let weighted=try artistString(recipe,library:library)
+        var layers:[String]
         if let formula=recipe.formula {
             try formula.validate(recipe,added:weighted)
-            return [recipe.style,weighted,recipe.scene].filter{!$0.isEmpty}.joined(separator:", ")
+            layers=[recipe.style,weighted]
+        } else {
+            layers=[weighted,recipe.style.trimmingCharacters(in:.whitespacesAndNewlines)]
         }
-        return ([weighted, recipe.style, recipe.scene])
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }.joined(separator: ", ")
+        var positive=layers.filter { !$0.isEmpty }.joined(separator:", ")
+        if !recipe.scene.isEmpty && !positive.isEmpty {
+            positive += FormulaSyntax.boundary(positive)
+        }
+        return Parts(positive:positive,subject:recipe.scene,negative:recipe.negative)
     }
     static func artistString(_ recipe: Recipe, library: [ArtistRecord]) throws -> String {
         var ids = Set<UUID>()

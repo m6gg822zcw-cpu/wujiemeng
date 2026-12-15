@@ -20,6 +20,23 @@ struct FormulaSyntax {
     let parts:[String]
     let balanced:Bool
     static let namePattern=try! NSRegularExpression(pattern:#"(?i)(?:^|[\s,\[{}，:])artist:\s*([^,\n，:{}\[\]]+)"#)
+    // Close unfinished emphasis in the outgoing copy before appending a plain subject.
+    // Original wording, checksum and saved artist weights stay untouched.
+    private static let markers=try! NSRegularExpression(pattern:#"(?<![\p{L}\p{N}_.])[-+]?(?:\d+(?:\.\d*)?|\.\d+)::|::|[\[\]{}]"#)
+    static func boundary(_ value:String)->String {
+        var closers=[String]()
+        let raw=value as NSString
+        for match in markers.matches(in:value,range:NSRange(location:0,length:raw.length)) {
+            let mark=raw.substring(with:match.range)
+            switch mark {
+            case "[":closers.append("]")
+            case "{":closers.append("}")
+            case "]","}","::":if closers.last==mark {closers.removeLast()}
+            default:closers.append("::")
+            }
+        }
+        return closers.reversed().joined()
+    }
     static func names(_ value:String)->[String] {
         let raw=value as NSString
         var result=[String](),seen=Set<String>()

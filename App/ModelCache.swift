@@ -40,7 +40,7 @@ enum ModelCacheUse: String {
         let clean = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !clean.isEmpty, clean.allSatisfy({ !$0.lowercased().contains("artist:") }),
               clean.joined().count <= 8000 else { throw StudioError("模型返回的画面 TAG 无效") }
-        return clean.joined(separator: ", ")
+        return try SubjectTags.required(clean.joined(separator: ", "))
     }
 }
 

@@ -169,7 +169,7 @@ enum LabCompiler {
     static func facts(_ input:String,artists:Set<String> = [])->[String] {
         var seen=Set<String>()
         let db=StyleDatabase.shared
-        return split(input).compactMap { raw -> String? in
+        return split(SubjectTags.plain(input)).compactMap { raw -> String? in
             let key=StyleFilter.core(raw)
             guard raw.range(of:#"^[a-zA-Z0-9 _'\-]{1,56}$"#,options:.regularExpression) != nil,
                   !banned.contains(key),!artists.contains(key),db.artists[key]==nil,!FusionNames.known.contains(PromptBuilder.artistKey(key)),

@@ -80,7 +80,8 @@ struct LearningShot: Codable, Equatable {
         let ordered = LearnedArtist.resolve(recipe.artists,library:library)
         var result = Self(test_id:test.id,recipe_id:recipe.id,reference_group:origin.group,
                           target_nai_model:test.settings.naiModel,controls_hash:nil,artists:ordered)
-        guard !ordered.isEmpty, origin.model == test.settings.naiModel, test.settings.seed == test.seed,
+        guard recipe.scene==SubjectTags.plain(recipe.scene),
+              !ordered.isEmpty, origin.model == test.settings.naiModel, test.settings.seed == test.seed,
               let prefix = try? PromptBuilder.artistString(recipe,library:library),
               (try? PromptBuilder.build(recipe, library:library)) == test.prompt,
               test.prompt.hasPrefix(prefix + ", "), !recipe.scene.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return result }

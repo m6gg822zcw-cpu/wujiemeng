@@ -528,7 +528,7 @@ final class RecipeWorkflowTests: XCTestCase {
         let recipe = Recipe(name: "conversion test", artists: [ArtistWeight(id: artist.id, weight: 1.2)], scene: "old scene", style: "watercolor", negative: "blurry", analysis: "", parameters: params)
         try settingsStore.addRecipe(recipe)
         let zip = try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: "deflated", withExtension: "zip")))
-        let arguments = try JSONSerialization.data(withJSONObject: ["tags":["night","snow"]])
+        let arguments = try JSONSerialization.data(withJSONObject: ["tags":["{{night}}","1.5::snow::"]])
         let call: [String:Any] = ["id":"t1", "type":"function", "function":["name":"apply_scene_tags","arguments":String(decoding:arguments,as:UTF8.self)]]
         let reply = try JSONSerialization.data(withJSONObject: ["choices":[["message":["role":"assistant","tool_calls":[call]]]]])
         MockProtocol.requests = 0
@@ -5522,3 +5522,122 @@ extension AtlasTests {
     }
 }
 
+
+final class SubjectPrompt51Tests:XCTestCase {
+    func testNeutralSceneInEveryPromptField()throws {
+        let style="1.20::artist:one::, [artist:two], {{mixed media}}"
+        let negative="0.85::blur::, [noise]"
+        let raw="1.5::2people, {{blue coat}}, [red scarf]::, (holding hands:1.25), -0.8::rain::, <lora:bad:1>, masterpiece"
+        let facts="2people, blue coat, red scarf, holding hands, rain"
+        XCTAssertEqual(SubjectTags.plain(raw),facts)
+        XCTAssertEqual(SubjectTags.plain(facts),facts)
+        XCTAssertEqual(try ModelCacheUse.cleanTags([raw]),facts)
+        XCTAssertEqual(SubjectTags.plain("【2boys】，(white shirt:0.7), [1dog], 3/4 view, -1.2::snow::"),"2boys, white shirt, 1dog, 3/4 view, snow")
+        XCTAssertThrowsError(try ModelCacheUse.cleanTags(["{{}}","masterpiece"]))
+        XCTAssertThrowsError(try ModelCacheUse.cleanTags(["artist:one","rain"]))
+        XCTAssertTrue(LabCompiler.facts("{blue jacket}, 0.8::red umbrella::").contains("blue jacket"))
+        for model in [Settings.full5,"nai-diffusion-4-5-full"] {
+            var s=Settings()
+            s.naiModel=model
+            let src=try StyleFormula(title:"sample",source:Settings.atlas,model:model,positive:style,negative:negative)
+            var recipe=src.styleOnly(s)
+            recipe.scene=raw
+            let parts=try PromptBuilder.parts(recipe,library:[])
+            XCTAssertEqual(parts.positive,style)
+            XCTAssertEqual(parts.subject,facts)
+            XCTAssertEqual(parts.negative,negative)
+            let body=try NAIRequest.payload(prompt:parts.prompt,negative:parts.negative,settings:s)
+            XCTAssertEqual(body["input"] as? String,style+", "+facts)
+            let p=try XCTUnwrap(body["parameters"] as? [String:Any])
+            XCTAssertEqual(p["negative_prompt"] as? String,negative)
+            for (key,value) in [("v4_prompt",style+", "+facts),("v4_negative_prompt",negative)] {
+                let node=try XCTUnwrap(p[key] as? [String:Any])
+                let caption=try XCTUnwrap(node["caption"] as? [String:Any])
+                XCTAssertEqual(caption["base_caption"] as? String,value)
+            }
+            XCTAssertEqual(recipe.scene,raw)
+            XCTAssertTrue(src.intact)
+        }
+    }
+    func testReplacementAndUnclosedStyleScope()throws {
+        let old=Recipe(name:"old",artists:[],scene:"sitting, old room",style:"",negative:"",analysis:"")
+        let next=old.withSceneTags("{{standing}}, 0.9::bridge::")
+        XCTAssertEqual(try PromptBuilder.build(next,library:[]),"standing, bridge")
+        var web=old
+        web.analysis="网页画师串"
+        web.scene="artist:one, [artist:two, 0.8::mixed media::"
+        let replacement=web.withSceneTags("[new room]")
+        XCTAssertEqual(try PromptBuilder.build(replacement,library:[]),web.scene+"], new room")
+        XCTAssertEqual(replacement.style,web.scene)
+        XCTAssertEqual(replacement.scene,"new room")
+        XCTAssertEqual(FormulaSyntax.boundary("1.1::{red"),"}::")
+        XCTAssertEqual(FormulaSyntax.boundary("{artist:one}, 0.5::[artist:two]::"),"")
+    }
+}
+
+extension RecipeWorkflowTests {
+    @MainActor func testDifferentSubjectsSendIndependentShotsAndOnlyNewImageForReview()async throws {
+        let store=StudioStore()
+        let prior=store.settings,selection=store.currentRecipeID
+        defer {
+            MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+            store.settings=prior
+            store.currentRecipeID=selection
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.apiBase="https://vision.example.org"
+        s.useModelCache=false
+        store.settings=s
+        store.replaceReference(qualityFixture(flat:true))
+        let style="1.20::artist:one::, [artist:two], 1.63::mixed media::"
+        let negative="-1.1::noise::, blur"
+        let formula=try StyleFormula(title:"test",source:Settings.atlas,model:s.naiModel,positive:style,negative:negative)
+        let draft=formula.styleOnly(s).withSceneTags("old room")
+        try store.addRecipe(draft)
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        var sent=[String](),reviews=0
+        MockProtocol.handler={ request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                let text=try XCTUnwrap(body["input"] as? String)
+                let p=try XCTUnwrap(body["parameters"] as? [String:Any])
+                XCTAssertEqual(p["negative_prompt"] as? String,negative)
+                let v4=try XCTUnwrap(p["v4_prompt"] as? [String:Any])
+                let caption=try XCTUnwrap(v4["caption"] as? [String:Any])
+                XCTAssertEqual(caption["base_caption"] as? String,text)
+                XCTAssertEqual(p["n_samples"] as? Int,1)
+                sent.append(text)
+                return (200,png)
+            }
+            reviews+=1
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let items=try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
+            XCTAssertEqual(items.filter{ $0["type"] as? String == "image_url" }.count,1)
+            return try reply41(#"{"status":"uncertain","detail":"手指遮挡"}"#)
+        }
+        let app=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:sessionForRecipeTests()),readKey:{_ in "fixture"})
+        defer { app.stop() }
+        for (index,trial) in SubjectTrial.cases.enumerated() {
+            app.manualTest(trial:trial,inspect:index==0)
+            for _ in 0..<160 where app.running { try await Task.sleep(for:.milliseconds(50)) }
+            XCTAssertFalse(app.running)
+            let test=try XCTUnwrap(store.state.images.first,store.notice)
+            XCTAssertEqual(test.recipe.parentID,draft.id)
+            XCTAssertEqual(test.excludeFromLearning,true)
+            XCTAssertNil(test.origin)
+            XCTAssertNil(test.trial)
+            XCTAssertNil(test.qualityHold)
+            XCTAssertEqual(test.recipe.scene,trial.text)
+            XCTAssertEqual(store.recipe?.scene,"old room")
+            XCTAssertEqual(store.currentRecipeID,draft.id)
+            if index==0 { XCTAssertTrue(test.review.contains("需人工核对"),test.review) }
+        }
+        XCTAssertEqual(sent,SubjectTrial.cases.map { style+", "+$0.text })
+        XCTAssertEqual(reviews,1)
+        XCTAssertEqual(store.state.recipes.count,1)
+        print("SUBJECT_PLAIN_3_SHOTS_OK")
+    }
+}

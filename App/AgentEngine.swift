@@ -1274,7 +1274,7 @@ import Combine
                     guard words.range(of:#"(?i)artist\s*[:_]"#,options:.regularExpression)==nil else { throw StudioError("画师只可放在 artists 列表") }
                 }
             }
-            var recipe = Recipe(name: try text("name"), artists: artists, scene: try text("scene"),
+            var recipe = Recipe(name: try text("name"), artists: artists, scene: try SubjectTags.required(text("scene")),
                                 style: args["style"] as? String ?? "", negative: args["negative"] as? String ?? "",
                                 analysis: args["analysis"] as? String ?? "")
             recipe.targetImageModel = s.naiModel
@@ -1404,14 +1404,15 @@ import Combine
         }
     }
 
-    private func generate(recipe: Recipe, settings base: Settings, manual: Bool = false, frozen:TestImage? = nil, compareReference:Bool=true,labKey:String?=nil) async throws -> (TestImage, UIImage) {
+    private func generate(recipe sourceRecipe: Recipe, settings base: Settings, manual: Bool = false, frozen:TestImage? = nil, compareReference:Bool=true,labKey:String?=nil,independent:Bool=false) async throws -> (TestImage, UIImage) {
+        let recipe=try sourceRecipe.forSending()
         let s = (base.automaticParameters ?? true) ? try recipe.parameters?.applying(to: base) ?? base : base
         let prompt = try PromptBuilder.build(recipe, library: store.state.artists)
         if let source=recipe.formula,source.model != s.naiModel { throw StudioError("请切换到原方对应的底模再测图") }
         let revision = store.referenceRevision
-        let tracking=base.evo.track && !store.learning.skip
+        let tracking = !independent && base.evo.track && !store.learning.skip
         let pairRequested=compareReference && frozen==nil && store.reference != nil
-        let needsPair=pairRequested || proving || tracking || base.visualChoice != nil || base.inference?.compares == true || base.inference?.preferences.enabled == true
+        let needsPair = !independent && (pairRequested || proving || tracking || base.visualChoice != nil || base.inference?.compares == true || base.inference?.preferences.enabled == true)
         var origin = frozen?.origin ?? (needsPair ? store.learning.origin : nil)
         if tracking,origin==nil,let ref=store.reference {
             origin=try await LearningOrigin.capture([ref],model:s.naiModel,task:UUID())
@@ -1451,6 +1452,10 @@ import Combine
         var test = TestImage(file: name, recipe: recipe, prompt: prompt, negative: recipe.negative, seed: s.seed, settings: s)
         let quality=await Task.detached(priority:.userInitiated) { QualityCheck.scan(image) }.value
         test.qualityChecked=true
+        if independent {
+            test.excludeFromLearning=true
+            test.review="换主体测试 · 独立样图，不与旧参考图评分"
+        }
         if let labKey,store.state.lab?.id==recipe.id,store.state.lab?.pending?.key==labKey {
             store.state.lab?.pending?.image=test.id
             store.state.lab?.current=test.id
@@ -1478,7 +1483,7 @@ import Combine
         store.state.images.insert(test, at: 0)
         store.save()
         await store.flush()
-        if labKey != nil { return (test,image) }
+        if labKey != nil || independent { return (test,image) }
         if frozen == nil, let mode=base.visualChoice ?? ((proving || pairRequested) ? VisualChoice(base,secondary:false):nil) {
             test.styleTags=labels
             if let original, revision==store.referenceRevision {
@@ -1747,7 +1752,7 @@ import Combine
         guard !key.isEmpty else { throw StudioError("请在设置填写模型 API Key") }
         let notes = try await store.extensionNotes(.tags,goal:description,draft:["配方":store.prompt])
         let messages: [[String: Any]] = [
-            ["role":"system", "content":"目标生图模型：\(settings.naiLabel)（\(settings.naiModel)）。把用户的画面描述转换为英文 NAI TAG。保留人数、动作、服装、方位与环境。仅提交画面 TAG，画师和画风由配方提供。调用 apply_scene_tags。"],
+            ["role":"system", "content":"目标生图模型：\(settings.naiLabel)（\(settings.naiModel)）。把用户的画面描述转换为英文 NAI TAG。保留人数、动作、服装、方位与环境。仅提交不带权重的绘画主体 TAG。禁用数字权重、括号、质量词、负面词和模型指令。画师和画风由配方提供。调用 apply_scene_tags。"],
             ["role":"user", "content":notes.isEmpty ? description : description + "\n\n用户启用的 TAG 扩展\n" + notes]
         ]
         let schema: [String: Any] = ["type":"object", "properties":["tags":["type":"array","items":["type":"string"]]], "required":["tags"]]
@@ -1760,7 +1765,31 @@ import Combine
         return try ModelCacheUse.cleanTags(tags)
     }
 
-    func manualTest(description: String = "") {
+    private func inspectTrial(_ sample:SubjectTrial,shot:TestImage,image:UIImage,settings:Settings) async throws {
+        stage="检查结构 · "+sample.title
+        var message="换主体测试 · "
+        do {
+            let raw=try await labVision("""
+            只审查本次生成图。按主体清单逐项核对，区分结构异常与构图偏差。检查人数、左右、关节、手指、腿脚分离、手持物归属，静物检查数量、穿插、遮挡。不可见或遮挡不等于缺失，看不清写不确定。禁止调整画师、打风格分或声称已看见遮住的细节。仅输出 JSON {"status":"ok|defect|uncertain","detail":"中文，指出区域、可见证据及与要求不同之处"}。
+            """,shot.recipe.scene+"\n重点："+sample.check,[image],settings)
+            struct Report:Decodable { let status:String;let detail:String }
+            let report=try JSONDecoder().decode(Report.self,from:raw)
+            let states=["ok":"未发现明显结构异常","defect":"疑似结构异常","uncertain":"需人工核对"]
+            guard let verdict=states[report.status],!report.detail.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+                throw StudioError("检查结果无法确认")
+            }
+            message += verdict+"\n"+String(report.detail.prefix(600))
+        } catch is CancellationError { throw CancellationError() }
+        catch { message += "新图已保存，结构检查未完成。"+error.localizedDescription }
+        try ensureRun(settings)
+        guard let i=store.state.images.firstIndex(where:{$0.id==shot.id}) else { return }
+        store.state.images[i].review=message
+        store.log("结构检查",message)
+        store.save()
+        await store.flush()
+    }
+
+    func manualTest(description: String = "",trial:SubjectTrial?=nil,inspect:Bool=false) {
         guard !running, !store.busy, let recipe = store.recipe else { return }
         running = true
         store.busy = true
@@ -1768,6 +1797,7 @@ import Combine
         attempts = 1
         api.usage.reset(budget:store.settings.evo.budget)
         let revision=store.referenceRevision
+        if trial != nil { runRevision=revision }
         stage = "正在调用 NAI · 单张测图"
         let settings = store.settings
         task = Task {
@@ -1776,9 +1806,8 @@ import Combine
                 // A text-only scene request must not depend on an unrelated restored reference.
                 let pluginReadsImage = !description.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
                     store.extensions.contains { $0.enabled && $0.kind == .plugin && $0.hooks.contains(.tags) }
-                let compareReference=description.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
-                let usesReference = compareReference || pluginReadsImage || settings.visualChoice != nil ||
-                    settings.inference?.compares == true || settings.inference?.preferences.enabled == true
+                let compareReference=trial==nil && description.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+                let usesReference = compareReference || (trial==nil && pluginReadsImage)
                 if usesReference, let reference=store.reference {
                     try await QualityCheck.validate([reference])
                     guard revision==store.referenceRevision else { throw CancellationError() }
@@ -1786,7 +1815,13 @@ import Combine
                 }
                 guard revision==store.referenceRevision else { throw CancellationError() }
                 var shot = recipe
-                if !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let trial {
+                    shot=recipe.withSceneTags(try SubjectTags.required(trial.text))
+                    shot.id=UUID()
+                    shot.parentID=recipe.id
+                    shot.name=trial.title+" · "+recipe.name
+                    stage="换主体测试 · "+trial.title
+                } else if !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     stage = "正在将描述转换为 TAG"
                     let tags = try await sceneTags(for: description, settings: settings)
                     try Task.checkCancellation()
@@ -1796,9 +1831,15 @@ import Combine
                     stage = "正在用当前配方生图"
                 }
                 guard revision == store.referenceRevision else { throw CancellationError() }
-                let (test, _) = try await generate(recipe: shot, settings: settings, manual: true, compareReference:compareReference)
+                let (test, image) = try await generate(recipe:shot,settings:settings,manual:true,compareReference:compareReference,independent:!compareReference)
                 if store.tab != 5 { store.tab = 3 }
                 if test.qualityHold != nil { stage="测图已保留 · 未通过质检"; return }
+                if let trial,inspect { try await inspectTrial(trial,shot:test,image:image,settings:settings) }
+                if !compareReference {
+                    stage="换主体测图已保存"
+                    store.log("换主体测试","已保存到画廊，seed \(test.seed)。原配方和优化进度已保留。")
+                    return
+                }
                 stage = "测图完成"
                 store.log("测图", "单张测试已保存，seed \(test.seed)。可开始下一轮让模型查看并优化。")
             } catch is CancellationError { stage = "测图已停止；请求可能已计费" }
@@ -1909,7 +1950,7 @@ import Combine
     在已取得同条件历史最佳时从最佳配方调整，不得沿用退步版本。
     若有 search_style_database，先读已自动查回的双库结果。细分技法或画师拼写不确定、局部缺候选时，必须先分词调用此工具。已命中名录只证明有出处，主动核对样图，禁止凭印象编造画师或技法。法典独占模式只选法典。NAI 与 Illustrious / NoobAI 底模不同，Works 和名录排名不作权重。
     先区分主风格的造型与上色，再确定局部辅画法的区域、笔触与光影。仅有一套画法时不硬凑。融合时用主层 60–70%、辅层 30–40% 描述贡献，不能直接当 NAI 权重。按证据优先选择 1–3 个有样图依据的主辅锚点，其余按用户融合模式补充。初次可从核心 1.10、局部辅助 0.85 起试，服从锁定、实测和用户设置。analysis 写清分工及融合位置。
-    使用合理数字权重。scene 是英文主体/人数/服装/动作/场景 TAG，style 只放有依据的英文画法和光影 TAG，不放 best quality、masterpiece、expert shading 等通用质量词，不把这些词转入 scene。
+    数字权重只用于画师和画法。scene 只放英文主体/人数/服装/动作/场景 TAG，禁止权重、括号、模型指令和质量词，style 只放有依据的英文画法和光影 TAG，不放 best quality、masterpiece、expert shading 等通用质量词，不把这些词转入 scene。
     negative 是英文负面 TAG。主体事实以用户要求为准，不随风格匹配改变。
     analysis 只保存画面观察结论、配方选择依据与待验证点，不输出隐藏推理过程。
     参考图任务中，提交有效草案后由应用按授权安排生图、对比和换画师，不要提前调用 finish 或宣称定稿。无参考图只能提交草案。

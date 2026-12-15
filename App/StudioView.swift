@@ -347,6 +347,8 @@ struct Workbench: View {
                     }.disabled(store.busy || loadingPhoto)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("用当前配方画新场景").font(.headline)
+                        SubjectTrialPanel(store:store,agent:agent,recipe:current)
+                        Text("绘画主体不加权，保留画师、画法和负面词的原有权重。").font(.caption).foregroundStyle(.secondary)
                         TextField("描述人物、动作和场景", text: $sceneDescription, axis: .vertical)
                             .textFieldStyle(.roundedBorder).lineLimit(2...6)
                         Button("描述转 TAG 并生一张图") { agent.manualTest(description: sceneDescription) }
@@ -610,7 +612,7 @@ struct BrowserPane: View {
                                     Text(mix).font(.caption.monospaced()).textSelection(.enabled)
                                     Button("另存为配方") {
                                         do {
-                                            try store.addRecipe(Recipe(name: browser.title, artists: [], scene: mix, style: "", negative: "", analysis:"网页画师串", originalPage:sourceURL))
+                                            try store.addRecipe(Recipe(name: browser.title, artists: [], scene: "", style: mix, negative: "", analysis:"网页画师串", originalPage:sourceURL))
                                             showExtract = false
                                             store.tab = 2
                                         } catch { extractionError = error.localizedDescription }
@@ -876,17 +878,22 @@ struct RecipeEditor: View {
                         }
                     }
                 }.disabled(draft.formula != nil && draft.access != .full)
-                Section("画面 TAG") { TextEditor(text: $draft.scene).frame(minHeight: 90) }
-                Section("风格与质量 TAG") { TextEditor(text: $draft.style).frame(minHeight: 70) }.disabled(draft.formula != nil && draft.access != .full)
+                Section("正面 · 风格与质量 TAG") { TextEditor(text: $draft.style).frame(minHeight: 70) }.disabled(draft.formula != nil && draft.access != .full)
+                Section("绘画主体 · 不加权") {
+                    TextEditor(text: $draft.scene).frame(minHeight: 90)
+                    if draft.scene != SubjectTags.plain(draft.scene) {
+                        Text("实际主体 · "+SubjectTags.plain(draft.scene)).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Section("负面提示词") { TextEditor(text: $draft.negative).frame(minHeight: 90) }.disabled(draft.formula != nil && draft.access != .full)
                 Section("观察与选择依据") { TextEditor(text: $draft.analysis).frame(minHeight: 70) }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
-            }.navigationTitle("编辑配方")
+            }.navigationTitle("编辑配方").onAppear { draft=draft.separatingLegacyStyle }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
-                            do { if draft.access == .full {try draft.authorize(store.state.artists)};try store.updateRecipe(draft); dismiss() }
+                            do { if draft.access == .full {try draft.authorize(store.state.artists)};try store.updateRecipe(draft.forSending()); dismiss() }
                             catch { self.error = error.localizedDescription }
                         }
                     }
