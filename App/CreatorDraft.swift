@@ -42,7 +42,10 @@ struct CreatorDraft:Codable,Equatable {
         }
         var rounded=Decimal()
         NSDecimalRound(&rounded,&decimal,2,.plain)
-        return NSDecimalNumber(decimal:rounded).doubleValue
+        // Decimal.doubleValue may land on the adjacent binary value.
+        // Normalize via exact integral hundredths for saved controls and comparisons.
+        let ticks=NSDecimalNumber(decimal:rounded).multiplying(byPowerOf10:2).intValue
+        return Double(ticks)/100
     }
 
     mutating func add(_ tag:String,weight:Double=1,source:String="")throws {

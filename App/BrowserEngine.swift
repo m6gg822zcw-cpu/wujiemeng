@@ -1234,6 +1234,18 @@ extension BrowserEngine {
         """)
     }
 
+    private func setAtlasQuery(_ keyword:String) async throws {
+        let ok=try await javascript("""
+        if(location.hostname!=='novelai.quicktagcloud.com')return false;
+        const e=document.querySelector('#search');
+        if(!(e instanceof HTMLInputElement)||!['text','search'].includes(e.type))return false;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,term);
+        for(const event of ['input','change'])e.dispatchEvent(new Event(event,{bubbles:true}));
+        return true;
+        """,arguments:["term":keyword])
+        guard ok as? Bool==true else { throw StudioError("法典搜索框暂不可读") }
+    }
+
     // Both visual selection and regular discovery submit the site's own input.
     // An unchanged, unconfirmed list is never used for a newly entered word.
     @discardableResult
@@ -1251,19 +1263,34 @@ extension BrowserEngine {
         await pointer.point(in:webView,at:"#search,#mobileSearchBtn",action:action,dwell:true)
         try Task.checkCancellation()
         guard generation==before.epoch else { throw CancellationError() }
-        let ok=try await javascript("""
-        if(location.hostname!=='novelai.quicktagcloud.com')return false;
-        const e=document.querySelector('#search');
-        if(!(e instanceof HTMLInputElement)||!['text','search'].includes(e.type))return false;
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,term);
-        for(const event of ['input','change'])e.dispatchEvent(new Event(event,{bubbles:true}));
-        return true;
-        """,arguments:["term":keyword])
-        guard ok as? Bool==true else { throw StudioError("法典搜索框暂不可读") }
+        try await setAtlasQuery(keyword)
         try begin(.search(keyword),before:before)
         let stage=keyword.isEmpty ? "恢复法典分册":"等待“"+keyword+"”检索结果"
         let maxWait=min(readinessTimeout,usesNode ? .seconds(12) : .seconds(8))
-        let result=try await waitForPage(pendingContent,stage:stage,deadline:.now+maxWait)
+        let epoch=generation
+        let expectation=pendingContent
+        let start=ContinuousClock.now
+        let limit=start+readinessTimeout
+        let result:PageMoment
+        do {
+            result=try await waitForPage(expectation,stage:stage,deadline:start+maxWait)
+        } catch let timeout as PageReadTimeout {
+            // A proxied page can finish binding the search input after it
+            // displayed the first cards. Never extend a user-set deadline or
+            // treat entering the same text twice as proof of fresh results.
+            guard usesNode,!keyword.isEmpty,ContinuousClock.now<limit else {throw timeout}
+            let current=try await moment(term:keyword)
+            guard epoch==generation,current.epoch==epoch,current.document==before.document,
+                  current.quick,!current.detail,current.book==before.book,current.scope==before.scope,
+                  current.query==keyword || current.query.isEmpty,
+                  webView.url?.host=="novelai.quicktagcloud.com" else {throw timeout}
+            if !current.busy && (current.query.isEmpty ||
+                (current.render==before.render && current.content==before.content)) {
+                try await setAtlasQuery(keyword)
+            }
+            guard generation==epoch else {throw CancellationError()}
+            result=try await waitForPage(expectation,stage:stage,deadline:limit)
+        }
         pendingContent=PageExpectation()
         guard result.quick,!result.detail,result.query==keyword,
               before.scope != "codex" || (result.scope=="codex" && result.book==before.book),
@@ -1281,7 +1308,13 @@ extension BrowserEngine {
         let options = try await javascript("return Array.from(document.querySelector('#codexSelect')?.options||[]).filter(o=>!o.disabled).map(o=>o.textContent.trim());")
         let book = ArtistPool.preferredBook(options as? [String] ?? [],model:model)
         if let book,book != initial.book { try await selectCodex(book) }
-        if styleAliases,book != nil { try await useArtistBookScope() }
+        // For known artist names on a node, stay in the matching model's
+        // book instead of waiting for every remote book to finish indexing.
+        let localNames=usesNode && !topics.isEmpty && topics.allSatisfy { term in
+            let key=PromptBuilder.artistKey(term.search).replacingOccurrences(of:" ",with:"_")
+            return StyleDatabase.shared.artists[key] != nil
+        }
+        if book != nil && (styleAliases || localNames) { try await useArtistBookScope() }
         var keys=Set<String>()
         var streams=[[ArtistLead]]()
         for t in topics {
