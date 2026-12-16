@@ -13,11 +13,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ios-ipa-${{ github.ref }}-${{ github.event_name }}-${{ inputs.runner || 'macos-15' }}
+  group: ios-ipa-${{ github.ref }}-${{ github.event_name }}-${{ inputs.runner || (startsWith(github.event.head_commit.message, '[macos-26]') && 'macos-26') || 'macos-15' }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || (startsWith(github.event.head_commit.message, '[macos-26]') && 'macos-26') || 'macos-15' }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
