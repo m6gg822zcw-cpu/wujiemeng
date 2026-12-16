@@ -225,6 +225,7 @@ struct InferenceResultView: View {
                                     let artists = try store.pipelineArtists(r)
                                     var draft = Recipe(name:"服务器反推", artists:artists, scene:plan.scene, style:"", negative:"", analysis:plan.note)
                                     draft.targetImageModel = r.target_nai_model
+                                    try draft.prepareAutoNegative(store.settings,library:store.state.artists)
                                     try store.addRecipe(draft)
                                     status = "已保存，可在配方中调权重或测图"
                                 } catch { status = error.localizedDescription }

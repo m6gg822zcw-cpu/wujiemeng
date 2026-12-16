@@ -343,6 +343,7 @@ struct Workbench: View {
                 if agent.discoveryRevision == store.referenceRevision, !agent.discoverySummary.isEmpty {
                     Text(agent.discoverySummary).font(.footnote).textSelection(.enabled)
                 }
+                NegativeWorkbenchEntry(store:store)
                 Divider()
                 DisclosureGroup("高级设置与资料来源") {
                     ArtistModePicker(store:store)

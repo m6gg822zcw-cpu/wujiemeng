@@ -52,6 +52,7 @@ struct LabRun:Codable {
     var reviewNotes=""
     var testedSeed=Set<String>()
     var skipLearning=false
+    var negativeAttempts:Int?
 
     static func controls(_ s:Settings)throws->String {
         let request=try NAIRequest.payload(prompt:"test",negative:"",settings:s)
@@ -78,6 +79,8 @@ struct LabStep:Codable {
     var confirmationTarget:UUID?
     var sourceTrial:UUID?
     var sourceKey:String?
+    var negativeEdit:NegativeEdit?
+    var explicitRetry:Bool?
     var sent=false
     var image:UUID?
     static func make(_ recipe:Recipe,_ label:String,_ kind:String,_ library:[ArtistRecord])throws->LabStep {
@@ -98,6 +101,7 @@ struct LabGrade:Codable {
     let remove:String
     let closer:Bool
     var alternatives:[ContentChange]? = nil
+    var defects:[NegativeIssue]?
 
     // -1 means that the original has no such feature. A missing generated
     // subject must score zero, never opt a dimension out of the average.
@@ -141,6 +145,7 @@ struct TrialResult:Codable {
     var kept:Bool
     var confirmation:UUID?
     var key:String
+    var negativeEdit:NegativeEdit?
 }
 
 // Learning is scoped by model, feature and source image. A rerun of the
@@ -165,7 +170,7 @@ struct TrialMemory:Codable {
 }
 
 enum LabCompiler {
-    static let negative="watermark, signature, jpeg artifacts"
+    static let negative=NegativeEngine.baseline(profile:.standard,positive:"")
     static let banned:Set<String>=Set(PaintTerm.all.map { StyleFilter.core($0.word) })
         .union(StyleFilter.quality).union(["anime","manga","3d","cg","game_cg","digital_art","illustration","realism","photorealistic","realistic","rendered","painterly","sketch","monochrome","solo_artist","highly_detailed","detailed","cinematic","ultra_detailed","sharp_focus","film_grain","flat_color","high_contrast","shading","hdr","4k","8k","line_art","backlit","glow","depth_of_field","bokeh","gradient","artwork"])
     static func split(_ input:String)->[String] {
@@ -202,7 +207,7 @@ enum LabCompiler {
         let params=GenerationParameters(width:s.width,height:s.height,steps:s.steps,scale:s.scale,
                                         sampler:s.sampler,seed:run.activeSeed ?? s.seed,rescale:s.cfgRescale)
         return Recipe(id:run.id,name:"渐进复现 · "+String(run.scene.prefix(22)),artists:[],scene:run.scene,
-                      style:"",negative:negative,analysis:"内容基准",parameters:params,targetImageModel:s.naiModel)
+                      style:"",negative:NegativeEngine.baseline(profile:s.ucProfile,positive:run.scene),analysis:"内容基准",parameters:params,targetImageModel:s.naiModel)
     }
     static func choices(_ run:LabRun,best:Recipe,library:[ArtistRecord],precision:Exploration)->[LabStep] {
         if run.strategy == .exact || run.mode(for:best) == .locked { return [] }
@@ -211,6 +216,7 @@ enum LabCompiler {
         func include(_ value:Recipe,_ name:String,_ kind:String) {
             var draft=value
             draft.analysis=name
+            guard !NegativeExperiment.newConflict(negative:best.negative,from:best.style,to:draft.style) else {return}
             if draft.formula != nil {
                 draft.access=run.mode(for:best)
                 do { try draft.authorize(library) } catch { return }
@@ -450,6 +456,7 @@ extension StudioStore {
         run.activeSeed=best.seed
         run.history=rows.map(\.id)
         run.tries=rows.count
+        run.negativeAttempts=rows.filter{$0.trial?.kind=="negative"}.count
         run.keys=Set(rows.compactMap{$0.trial?.key})
         run.testedSeed=Set(rows.compactMap{$0.trial?.confirmation==nil ? nil:$0.trial?.key})
         run.frozen=trial.grade.ready
@@ -583,6 +590,7 @@ extension LabRun {
         mark(current,"当前轮次")
         mark(baseline,"基准图")
         mark(pending?.sourceTrial,"调整依据")
+        mark(pending?.negativeEdit?.anchor,"负面词对照原图")
         mark(highestSingle,"单图最高分")
         mark(pending?.confirmationTarget,"复测首图")
         mark(best,"历史最佳")
@@ -648,7 +656,7 @@ extension SavedState {
             let affected=task.protectedImages().keys.contains(where:ids.contains)
             if task.blocked && affected {throw StudioError(task.shortTaskName+" 有结果未知的请求，请先核对。")}
             let lostBest=removed(task.best)
-            let lostTarget=removed(task.pending?.confirmationTarget)
+            let lostTarget=removed(task.pending?.confirmationTarget) || removed(task.pending?.negativeEdit?.anchor)
             let lostPending=removed(task.pending?.image)
             let lostBench=removed(task.bench?.pending?.image)
             if (lostBest || lostTarget) && ((task.pending?.image != nil && !lostPending) || (task.bench?.pending?.image != nil && !lostBench)) {
@@ -697,5 +705,6 @@ extension SavedState {
             if lab?.id==task.id {lab=task}
             else {parkedLabs?[task.id.uuidString]=task}
         }
+        negativeEffects?.removeAll {ids.contains($0.id) || ids.contains($0.edit.anchor)}
     }
 }

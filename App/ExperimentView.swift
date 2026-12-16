@@ -51,7 +51,7 @@ struct PrecisionBar:View {
                         Text("快速档也可进行原图观察、局部分类和疑难复核。关闭局部核对可省去这三步。内容解析、选图和测图复盘另计。跨主体测图包含在本批张数内。").font(.footnote)
                         Text("任务结束后，操作记录会分列主模型、协作模型、NAI 提交和缓存命中次数。").font(.footnote).foregroundStyle(.secondary)
                     }
-                    Toggle("本机记录画师调试效果",isOn:$store.settings.evo.track)
+                    Toggle("本机记录画师与负面词调试效果",isOn:$store.settings.evo.track)
                     Text("至少两张不同原图的同类试验才会用于新任务。已排除学习的任务不会写入。").font(.caption)
                 }.navigationTitle("精度与用量")
                     .toolbar { Button("完成"){custom=false} }
@@ -131,6 +131,7 @@ private struct LocalTrialHistory:View {
     @ObservedObject var store:StudioStore
     @State private var confirmClear=false
     private var history:[TrialMemory] { store.state.localTrials ?? [] }
+    private var negativeCount:Int {store.state.negativeEffects?.count ?? 0}
     private func row(_ item:TrialMemory)->some View {
         let status:String=item.accepted ? "保留":"回退"
         return VStack(alignment:.leading) {
@@ -142,18 +143,20 @@ private struct LocalTrialHistory:View {
         Binding(get:{store.settings.evo.track},set:{store.settings.evo.track=$0})
     }
     var body:some View {
-        DisclosureGroup("本机单项试验 · \(history.count) 条") {
+        DisclosureGroup("本机单项试验 · \(history.count + negativeCount + (store.state.formulaEffects?.count ?? 0)) 条") {
             VStack(alignment:.leading,spacing:10) {
-                Toggle("记录画师调试效果",isOn:tracking).disabled(store.busy)
+                Toggle("记录画师与负面词调试效果",isOn:tracking).disabled(store.busy)
                 ForEach(0..<min(30,history.count),id:\.self) { index in
                     if history.indices.contains(index) { row(history[index]) }
                 }
                 FormulaHistory(rows:store.state.formulaEffects ?? [])
+                Text("负面词对照 \(negativeCount) 条 · 同底模、画法、画师和原负面词下，至少两张不同原图结果一致才调整顺序，三张及以上全部倒退时跳过该词。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button("清除本机单项记录",role:.destructive){confirmClear=true}.disabled(store.busy)
             }.padding(.vertical,8)
         }
         .confirmationDialog("清除所有本机单项试验记录？",isPresented:$confirmClear) {
-            Button("清除",role:.destructive){store.state.localTrials=nil;store.state.formulaEffects=nil;store.save()}
+            Button("清除",role:.destructive){store.state.localTrials=nil;store.state.formulaEffects=nil;store.state.negativeEffects=nil;store.save()}
         }
     }
 }
@@ -276,6 +279,7 @@ struct ExperimentPanel:View {
                             } else {
                                 if let key=next.pending?.key { next.keys.remove(key) }
                                 next.pending?.sent=false
+                                next.pending?.explicitRetry=true
                             }
                             store.checkpoint(next)
                             agent.start(progressive:true,resume:true)
@@ -468,6 +472,12 @@ private struct TrialEditor:View {
                                     throw StudioError("请检查原词并填写一项有效英文内容标签")
                                 }
                                 var recipe=LabCompiler.base(run,settings:store.settings)
+                                if let base=store.labImage(run.best ?? run.current) {
+                                    recipe.negative=base.negative
+                                    guard !NegativeExperiment.newConflict(negative:base.negative,from:base.prompt,to:text) else {
+                                        throw StudioError("新内容与已有负面词冲突，请更换内容词")
+                                    }
+                                }
                                 recipe.scene=text
                                 let step=try LabStep.make(recipe,"手动修正 · "+remove+" → "+add,"content",store.state.artists)
                                 guard !run.keys.contains(step.key) else { throw StudioError("本轮已试过相同内容") }

@@ -64,6 +64,8 @@ extension LabGrade {
         guard var object=try JSONSerialization.jsonObject(with:data) as? [String:Any] else {
             throw StudioError("请返回结构化评分")
         }
+        let raw=object.removeValue(forKey:"defects") as? [Any]
+        let defects=NegativeEngine.decode(raw)
         let primary=ContentChange(object)
         var edits=ContentChange.read(object.removeValue(forKey:"alternatives"))
         if !primary.fix.isEmpty || !primary.remove.isEmpty {edits.insert(primary,at:0)}
@@ -72,6 +74,9 @@ extension LabGrade {
         let bytes=try JSONSerialization.data(withJSONObject:object)
         var grade=try JSONDecoder().decode(Self.self,from:bytes)
         grade.alternatives=edits
+        // Only an explicit empty list certifies the absence of issues.
+        // A missing or partially malformed list leaves ordinary scoring valid.
+        grade.defects=raw?.count==defects.count ? defects:nil
         return grade
     }
     var repairs:[ContentChange] {
@@ -107,6 +112,9 @@ struct RepairState:Codable {
             do {
                 var draft=test.recipe
                 draft.scene=try edit.apply(to:draft.scene,artists:artists)
+                guard !NegativeExperiment.newConflict(negative:draft.negative,from:test.prompt,to:draft.scene) else {
+                    throw StudioError("新内容与已测负面词冲突")
+                }
                 var step=try LabStep.make(draft,"内容修正 · "+edit.label,"content",library)
                 guard !used.contains(step.key) else {throw StudioError("相同内容、负向和种子已提交")}
                 step.sourceTrial=test.id

@@ -335,8 +335,46 @@ extension EvolutionOptions {
     }
 }
 
+extension Recipe {
+    // Called once on a fresh auto draft, before review or persistence. Never run
+    // at send time: matching shots, imports and manual edits keep their exact UC.
+    mutating func prepareAutoNegative(_ settings:Settings,library:[ArtistRecord],preserving prior:Recipe?=nil)throws {
+        guard formula==nil,access != .locked,originalPage==nil else { return }
+        if let prior { negative=prior.negative;return }
+        let positive=try PromptBuilder.build(self,library:library)
+        let profile=settings.ucProfile
+        if !negative.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            guard profile.enabled else { return }
+            guard negative.utf8.count<=8192 else { throw StudioError("负面词过长，请精简后重新组装") }
+            // Treat a weighted group atomically so discarding a conflict can
+            // never extend that group's weight to the next tag.
+            let parsed=FormulaSyntax(negative)
+            guard parsed.balanced else { throw StudioError("负面词分组不完整，请闭合权重或留空使用本机配置") }
+            let local=Set(profile.rules.filter { !$0.enabled || $0.locked }.map { StyleFilter.core($0.tag) })
+            negative=parsed.parts.filter { group in
+                let fields=LabCompiler.split(group)
+                return !fields.isEmpty && fields.allSatisfy { raw in
+                    let tag=StyleFilter.core(raw)
+                    return tag.hasPrefix("artist:") || (!local.contains(tag) && !NegativeEngine.conflicts(tag,positive:positive))
+                }
+            }.joined(separator:",").trimmingCharacters(in:.whitespacesAndNewlines)
+            if !negative.isEmpty {
+                // Respect a specific model proposal under the stock preset.
+                // A customized rule list also supplies the user's base terms.
+                if profile.rules != NegativeProfile.standard.rules {
+                    for rule in NegativeEngine.baseRules(profile:profile,positive:positive) {
+                        negative=NegativeEngine.appending(rule:rule,to:negative)
+                    }
+                }
+                return
+            }
+        }
+        negative=NegativeEngine.baseline(profile:profile,positive:positive)
+    }
+}
+
 struct SoloRequest {
-    let tag,prompt,key:String
+    let tag,prompt,negative,key:String
     let settings:Settings
     init(_ artist:String,index:Int,base:Settings) throws {
         guard (0..<3).contains(index),let tag=FusionNames.clean(artist) else { throw StudioError("单画师标签无效") }
@@ -345,7 +383,8 @@ struct SoloRequest {
         cfg.seed=base.seed &+ UInt32(index)
         settings=cfg
         prompt="1.00::"+tag+"::, 1girl, solo, portrait, simple background"
-        let payload=try NAIRequest.payload(prompt:prompt,negative:"",settings:cfg)
+        negative=NegativeEngine.baseline(profile:cfg.ucProfile,positive:prompt)
+        let payload=try NAIRequest.payload(prompt:prompt,negative:negative,settings:cfg)
         let data=try JSONSerialization.data(withJSONObject:payload,options:[.sortedKeys])
         key=ModelCache.digest(Data(cfg.naiBase.utf8)+data)
     }

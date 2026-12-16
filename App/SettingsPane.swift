@@ -77,6 +77,9 @@ struct SettingsPane: View {
                 } header: { Text("主模型 · 检索与组装") }.disabled(testing)
 
                 Section("检索与学习") {
+                    NavigationLink { NegativeManager(store:store) } label: {
+                        Label("负面词管理",systemImage:"slider.horizontal.3")
+                    }
                     NavigationLink { DanSearchView(store:store) } label: {
                         Label("D 站画师与 TAG",systemImage:"photo.stack")
                     }
@@ -225,7 +228,7 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Link("NAI 官方接口文档", destination: URL(string: "https://image.novelai.net/docs/index.html")!)
                     Button("恢复 QuickTagCloud 法典地址") { store.settings.codexURL = Settings.atlas }
-                    Text("无间梦境 5.3.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
+                    Text("无间梦境 5.4.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .disabled(store.busy)

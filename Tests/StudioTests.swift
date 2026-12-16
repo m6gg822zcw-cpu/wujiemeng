@@ -6657,3 +6657,415 @@ extension StudioTests {
         XCTAssertEqual(state.lab?.keys,["test"])
     }
 }
+
+extension StudioTests {
+    func testNegativeRuleBoundaries54() throws {
+        let standard=NegativeProfile.standard
+        try NegativeEngine.validate(standard)
+        XCTAssertEqual(Set(standard.rules.map(\.group)),Set(NegativeGroup.allCases))
+        XCTAssertEqual(try JSONDecoder().decode(NegativeProfile.self,from:JSONEncoder().encode(standard)),standard)
+        let base=NegativeEngine.baseline(profile:standard,positive:"1.20::artist:signature, [watermark]::")
+        XCTAssertEqual(base,"lowres, low quality, jpeg artifacts, signature")
+        var custom=standard
+        let index=try XCTUnwrap(custom.rules.firstIndex(where:{$0.issue=="extra_fingers"}))
+        custom.rules[index].locked=true
+        let issue=NegativeIssue(code:"extra_fingers",evidence:"左手六指")
+        XCTAssertTrue(NegativeEngine.baseline(profile:custom,positive:"solo").contains("1.15::extra fingers::"))
+        XCTAssertFalse(NegativeEngine.baseline(profile:custom,positive:"no_humans").contains("fingers"))
+        XCTAssertTrue(NegativeEngine.candidates(for:[issue],profile:custom,positive:"solo",existing:"").isEmpty)
+        custom=standard
+        custom.autoTune=false
+        XCTAssertTrue(NegativeEngine.candidates(for:[issue],profile:custom,positive:"solo",existing:"").isEmpty)
+        custom.enabled=false
+        XCTAssertEqual(NegativeEngine.baseline(profile:custom,positive:""),"watermark, signature, jpeg artifacts")
+    }
+
+    func testNegativeIssuesAndNAIConflicts54() throws {
+        let raw:[Any]=[1,["code":"bad_hands","evidence":""],["code":"unknown","evidence":"任意输入"],
+                       ["code":"extra_fingers","evidence":"右手比原图多一指","tag":"arbitrary"],
+                       ["code":"extra_fingers","evidence":"另一份重复证据"],
+                       ["code":"lineart","evidence":"外套只剩轮廓线"],["code":"blur","evidence":"没有证据::"]]
+        let issues=NegativeEngine.decode(raw)
+        XCTAssertEqual(issues.map(\.code),["extra_fingers","lineart"])
+        let original="  1.20::noise, [lowres]::, {signature}  "
+        let positive="artist:test, 1.30::{blue eyes}, [LINE_ART]::, person"
+        let choices=NegativeEngine.candidates(for:issues,profile:.standard,positive:positive,existing:original)
+        XCTAssertEqual(choices.map(\.tag),["extra fingers"])
+        let term=try XCTUnwrap(choices.first)
+        XCTAssertEqual(NegativeEngine.appending(rule:term,to:original),original+", 1.15::extra fingers::")
+        for uc in ["1.20::noise, [Extra_Fingers]::","(extra fingers:1.20)","1.25::unfinished, group","[open"] {
+            XCTAssertEqual(NegativeEngine.appending(rule:term,to:uc),uc)
+            XCTAssertTrue(NegativeEngine.candidates(for:issues,profile:.standard,positive:positive,existing:uc).isEmpty)
+        }
+        XCTAssertTrue(NegativeEngine.conflicts("harsh_shadows",positive:"[high contrast]"))
+        XCTAssertTrue(NegativeEngine.conflicts("photorealistic",positive:"semi-realistic"))
+        XCTAssertTrue(NegativeEngine.conflicts("plastic skin",positive:"porcelain doll"))
+        XCTAssertFalse(NegativeEngine.conflicts("text",positive:"cloth texture"))
+    }
+
+    func testNegativeProfileRejectsInvalidImports54() {
+        func invalid(_ rule:NegativeRule) {
+            XCTAssertThrowsError(try NegativeEngine.validate(NegativeProfile(rules:[rule])))
+            XCTAssertEqual(NegativeEngine.appending(rule:rule,to:"prior"),"prior")
+        }
+        for tag in ["a,b","1.20::tag::","[hand]","artist:test","a\nword","BREAK",String(repeating:"a",count:65)] {
+            invalid(NegativeRule(tag:tag,group:.quality))
+        }
+        invalid(NegativeRule(tag:"watermark",group:.quality,weight:.nan))
+        invalid(NegativeRule(tag:"watermark",group:.quality,weight:1.81))
+        invalid(NegativeRule(tag:"watermark",group:.quality,issue:"unlisted"))
+        var p=NegativeProfile.standard
+        p.rules.append(NegativeRule(tag:"Low_Quality",group:.defect))
+        XCTAssertThrowsError(try NegativeEngine.validate(p))
+        p=NegativeProfile.standard
+        p.maxTests=4
+        XCTAssertThrowsError(try NegativeEngine.validate(p))
+    }
+}
+
+extension StudioTests {
+    @MainActor func testAutomaticDraftNegativeBeforeReviewAndNoSendTimeRewrite54() async throws {
+        let store=StudioStore()
+        let selected=store.currentRecipeID
+        defer { store.currentRecipeID=selected }
+        let record=try store.addArtist(tag:"artist:studio_control",source:"https://example.org/a",evidence:"fixture",note:"")
+        let agent=AgentEngine(store:store,browser:BrowserEngine())
+        var s=Settings()
+        s.automaticParameters=false
+        s.ucProfile=NegativeProfile(rules:[
+            NegativeRule(tag:"watermark",group:.quality,weight:1.15,locked:true),
+            NegativeRule(tag:"signature",group:.quality,enabled:false),
+            NegativeRule(tag:"blue eyes",group:.defect,locked:true)
+        ])
+        var args:[String:Any]=["name":"draft","scene":"1.35::blue eyes::, solo",
+            "artists":[["id":record.id.uuidString,"weight":1.05] as [String:Any]]]
+        let result=try await agent.execute("assemble_recipe",args:args,settings:s)
+        XCTAssertEqual(result.payload["negative"] as? String,"1.15::watermark::")
+        let first=try XCTUnwrap(store.recipe)
+        XCTAssertEqual(first.scene,"blue eyes, solo")
+        args["negative"]="1.25::blue_eyes, rain::, signature, watermark, [noise]"
+        _=try await agent.execute("assemble_recipe",args:args,settings:s)
+        var second=try XCTUnwrap(store.recipe)
+        XCTAssertEqual(second.negative,"[noise], 1.15::watermark::")
+        second.negative=""
+        try store.updateRecipe(second)
+        XCTAssertEqual(try PromptBuilder.parts(second,library:store.state.artists).negative,"")
+        var copy=first
+        try copy.prepareAutoNegative(s,library:store.state.artists,preserving:second)
+        XCTAssertEqual(copy.negative,"")
+        let source=try StyleFormula(title:"literal",source:Settings.atlas,model:s.naiModel,positive:"artist:studio_control",negative:"signature")
+        var literal=source.styleOnly(s)
+        try literal.prepareAutoNegative(s,library:[])
+        XCTAssertEqual(literal.negative,source.negative)
+    }
+
+    func testSoloRequestKeyUsesEffectiveNegative54() throws {
+        var s=Settings()
+        s.ucProfile=NegativeProfile(rules:[NegativeRule(tag:"watermark",group:.quality)])
+        let a=try SoloRequest("artist:studio_control",index:1,base:s)
+        s.ucProfile.rules[0].weight=1.15
+        let b=try SoloRequest("artist:studio_control",index:1,base:s)
+        XCTAssertEqual(a.prompt,b.prompt)
+        XCTAssertEqual(a.settings.seed,b.settings.seed)
+        XCTAssertEqual(a.negative,"watermark")
+        XCTAssertEqual(b.negative,"1.15::watermark::")
+        XCTAssertNotEqual(a.key,b.key)
+        s.ucProfile.rules[0].reason="同一请求，备注变化"
+        XCTAssertEqual(b.key,try SoloRequest("artist:studio_control",index:1,base:s).key)
+    }
+}
+
+extension StudioTests {
+    func testNegativeLearning54RequiresControlledPairsAndIndependentReferences() throws {
+        var settings=Settings()
+        settings.evo.track=true
+        var run=LabRun(reference:"first",goal:"",controls:try LabRun.controls(settings),scene:"woman reading")
+        let artist=ArtistRecord(tag:"artist:sample",source:"",evidence:"",note:"")
+        let base=Recipe(name:"base",artists:[ArtistWeight(id:artist.id,weight:1)],scene:run.scene,
+                        style:"watercolor",negative:"watermark",analysis:"")
+        let issue=NegativeIssue(code:"extra_fingers",evidence:"右手出现第六指")
+        let rule=NegativeRule(tag:"extra fingers",group:.anatomy,weight:1.1,issue:issue.code)
+        let other=NegativeRule(tag:"extra arms",group:.anatomy,issue:"extra_arms")
+        var prior=LabGrade(content:Array(repeating:95,count:7),style:Array(repeating:77,count:12),
+                           severe:false,reason:"原图",fix:"",remove:"",closer:true)
+        prior.defects=[issue]
+        let better=LabGrade(content:prior.content,style:Array(repeating:82,count:12),
+                            severe:false,reason:"改善",fix:"",remove:"",closer:true)
+        let prompt=try PromptBuilder.build(base,library:[artist])
+        var a=TestImage(file:"a",recipe:base,prompt:prompt,negative:base.negative,seed:settings.seed,settings:settings)
+        a.proofReference=run.reference
+        a.qualityChecked=true
+        a.trial=TrialResult(run:run.id,label:"A",kind:"formula",grade:prior,kept:true,key:"a")
+        let edit=NegativeEdit(anchor:a.id,rule:rule,issue:issue)
+        var b=a
+        b.id=UUID()
+        b.negative=NegativeEngine.appending(rule:rule,to:a.negative)
+        b.recipe.negative=b.negative
+        b.trial=TrialResult(run:run.id,label:"B",kind:"negative",grade:better,kept:true,key:"b",negativeEdit:edit)
+
+        func record(_ image:TestImage)->SavedState {
+            var state=SavedState()
+            state.images=[image,a]
+            NegativeLearning.record(edit,image:image,prior:prior,run:run,library:[artist],state:&state)
+            return state
+        }
+        var drift=b
+        drift.settings.steps+=1
+        XCTAssertNil(record(drift).negativeEffects)
+        drift=b
+        drift.excludeFromLearning=true
+        XCTAssertNil(record(drift).negativeEffects)
+        var state=record(b)
+        let row=try XCTUnwrap(state.negativeEffects?.first)
+        XCTAssertEqual(row.styleDelta,5)
+        XCTAssertEqual(row.contentDelta,0)
+        var second=row
+        second.reference="second"
+        var candidate=base
+        candidate.scene="man writing"
+        var options=[other,rule]
+        func rank(_ rows:[NegativeEffect])->[NegativeRule] {
+            NegativeLearning.ranked(options,history:rows,run:run,recipe:candidate,settings:settings,library:[artist])
+        }
+        XCTAssertEqual(rank([row,second]),options)
+        run.reference="third"
+        XCTAssertEqual(rank([row,row]),options)
+        XCTAssertEqual(rank([row,second]),[rule,other])
+        candidate.artists[0].weight=1.2
+        XCTAssertEqual(rank([row,second]),options)
+        candidate=base
+        candidate.style="pencil"
+        XCTAssertEqual(rank([row,second]),options)
+        candidate=base
+        settings.naiModel="nai-diffusion-4-5-full"
+        XCTAssertEqual(rank([row,second]),options)
+        settings.naiModel=Settings.full5
+        options[1].weight=1.2
+        XCTAssertEqual(rank([row,second]),options)
+        options=[rule,other]
+        var harm=row
+        harm.kept=false
+        harm.styleDelta = -4
+        let failures=["a","b","c"].map { ref -> NegativeEffect in
+            var copy=harm
+            copy.reference=ref
+            return copy
+        }
+        XCTAssertEqual(rank(Array(failures.prefix(2))),[other,rule])
+        XCTAssertEqual(rank(failures),[other])
+        run.skipLearning=true
+        XCTAssertEqual(rank(failures),options)
+        var deleted=state
+        try deleted.detachLabImages([b.id])
+        XCTAssertEqual(deleted.negativeEffects?.count,0)
+        try state.detachLabImages([a.id])
+        XCTAssertEqual(state.negativeEffects?.count,0)
+    }
+}
+
+extension StudioTests {
+    @MainActor func testNegative54KeepsOnlyMatchedImprovementThenConfirms() async throws {
+        try await negativeRun54(improves:true)
+    }
+    @MainActor func testNegative54RevertsWorseTrialBeforeNextStyleEdit() async throws {
+        try await negativeRun54(improves:false)
+    }
+    @MainActor func testNegative54HonorsSharedImageBudgetAndOriginalLock() async throws {
+        try await negativeRun54(improves:false,limit:2)
+        try await negativeRun54(improves:false,exact:true)
+    }
+
+    @MainActor private func negativeRun54(improves:Bool,limit:Int=4,exact:Bool=false) async throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior
+            store.goal=goal
+            store.currentRecipeID=selection
+            MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.useModelCache=false
+        s.evo.webDiscovery=false
+        s.evo.publicSearch=false
+        s.evo.track=improves
+        s.benchMode = .off
+        s.seed=73
+        s.maxImages=limit
+        s.ucProfile.maxTests=1
+        s.reproduction=exact ? .exact:.progressive
+        store.settings=s
+        store.goal="核对原方与手部结构"
+        store.currentRecipeID=nil
+        let reference=qualityFixture()
+        store.replaceReference(reference)
+        let scene="one adult woman, blue coat, open hand"
+        let positive="1.30::artist:one::, [artist:two]"
+        let negative="1.05::noise,  blurry::, [signature]"
+        let source=try StyleFormula(title:"样本",source:Settings.atlas,model:s.naiModel,positive:positive,negative:negative)
+        var run=LabRun(reference:try XCTUnwrap(store.proofDigest),goal:store.goal,controls:try LabRun.controls(s),scene:scene)
+        run.method=s.reproduction
+        run.features="清晰轮廓与块面上色"
+        run.collect([source])
+        store.checkpoint(run)
+        let png=try XCTUnwrap(reference.pngData())
+        let scores=improves ? [60,80,92,91]:[60,80,70,70]
+        let issue=NegativeIssue(code:"extra_fingers",evidence:"实测图右手比原图多一指")
+        var shots=[(prompt:String,negative:String,seed:Int,control:Data)](),reviews=0
+        MockProtocol.handler={request in
+            var body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                var params=try XCTUnwrap(body["parameters"] as? [String:Any])
+                let uc=try XCTUnwrap(params.removeValue(forKey:"negative_prompt") as? String)
+                var v4=try XCTUnwrap(params["v4_negative_prompt"] as? [String:Any])
+                var caption=try XCTUnwrap(v4["caption"] as? [String:Any])
+                XCTAssertEqual(caption.removeValue(forKey:"base_caption") as? String,uc)
+                v4["caption"]=caption
+                params["v4_negative_prompt"]=v4
+                body["parameters"]=params
+                let control=try JSONSerialization.data(withJSONObject:body,options:[.sortedKeys])
+                let prompt=try XCTUnwrap(body["input"] as? String)
+                let seed=try XCTUnwrap(params["seed"] as? Int)
+                shots.append((prompt,uc,seed,control))
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let instruction=messages.first?["content"] as? String ?? ""
+            if instruction.contains("选择下一步单变量试验") {
+                XCTAssertEqual(reviews,3)
+                return try reply41(#"{"index":0,"reason":"调节笔触"}"#)
+            }
+            guard instruction.contains("渐进实测复盘"),scores.indices.contains(reviews) else {
+                XCTFail("未预期的请求")
+                return try reply41("{}")
+            }
+            var grade=LabGrade(content:Array(repeating:94,count:7),style:Array(repeating:scores[reviews],count:12),
+                               severe:false,reason:"fixture",fix:"",remove:"",closer:reviews<2 || improves)
+            grade.defects=reviews==1 ? [issue]:[]
+            reviews+=1
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),
+                              api:APIClient(session:URLSession(configuration:config)),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true,resume:true)
+        for _ in 0..<450 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(agent.running)
+        store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+        let result=try XCTUnwrap(store.matchingLab,store.notice)
+        let images=result.history.compactMap {store.labImage($0)}
+        let expected=exact ? 2:limit
+        XCTAssertEqual(shots.count,expected,store.notice+" "+result.status)
+        XCTAssertEqual(images.count,expected)
+        XCTAssertEqual(reviews,expected)
+        guard shots.count==expected,images.count==expected else {return}
+        XCTAssertEqual(images[1].trial?.kind,"formula")
+        XCTAssertEqual(shots[1].prompt,positive+", "+scene)
+        XCTAssertEqual(shots[1].negative,negative)
+        XCTAssertEqual(images[1].trial?.grade.defects?.first,issue)
+        XCTAssertEqual(result.sources.first?.checksum,source.checksum)
+        XCTAssertEqual(result.sources.first?.negative,negative)
+        if expected==2 {
+            XCTAssertEqual(result.best,images[1].id)
+            XCTAssertFalse(result.finished)
+            return
+        }
+        let edit=try XCTUnwrap(images[2].trial?.negativeEdit)
+        XCTAssertEqual(edit.anchor,images[1].id)
+        XCTAssertEqual(edit.issue,issue)
+        XCTAssertEqual(edit.rule.tag,"extra fingers")
+        XCTAssertEqual(images[2].trial?.kind,"negative")
+        XCTAssertEqual(images[2].trial?.kept,improves)
+        XCTAssertEqual(images[2].recipe.formula?.negative,negative)
+        XCTAssertEqual(shots[1].control,shots[2].control)
+        XCTAssertEqual(shots[2].negative,negative+", "+NegativeEngine.formatted(edit.rule))
+        XCTAssertEqual(result.best,images[improves ? 2:1].id)
+        XCTAssertEqual(result.finished,improves)
+        let winner=try XCTUnwrap(store.state.recipes.first{$0.id==run.id})
+        XCTAssertEqual(winner.negative,improves ? shots[2].negative:negative)
+        XCTAssertEqual(shots[3].negative,winner.negative)
+        if improves {
+            XCTAssertEqual(images[3].trial?.kind,"confirm")
+            XCTAssertEqual(images[2].trial?.confirmation,images[3].id)
+            XCTAssertNotEqual(shots[3].seed,shots[2].seed)
+            XCTAssertEqual(shots[3].prompt,shots[2].prompt)
+            XCTAssertEqual(store.state.negativeEffects?.first?.id,images[2].id)
+        } else {
+            XCTAssertNotEqual(images[3].trial?.kind,"negative")
+            XCTAssertEqual(result.branches?[source.id]?.anchor,images[1].id)
+            XCTAssertTrue((store.state.negativeEffects ?? []).isEmpty)
+        }
+    }
+}
+
+extension StudioTests {
+    func testControl54NeedsExplicitResolutionAndNoRegression() throws {
+        let defect=NegativeIssue(code:"extra_fingers",evidence:"右手出现六指")
+        let old=LabGrade(content:Array(repeating:91,count:7),style:Array(repeating:78,count:12),severe:false,
+                         reason:"手部异常",fix:"",remove:"",closer:true,defects:[defect])
+        func judge(_ issues:Any?,_ structure:Int=91,_ score:Int=82)throws->Bool {
+            let data:[String:Any]=["content":Array(repeating:structure,count:7),"style":Array(repeating:score,count:12),
+                                   "severe":false,"closer":true,"reason":"测试","fix":"","remove":""]
+            var report=data
+            if let issues {report["defects"]=issues}
+            let next=try LabGrade.decodeReview(JSONSerialization.data(withJSONObject:report))
+            return NegativeExperiment.improves(next,over:old,issue:defect,frozen:true)
+        }
+        XCTAssertFalse(try judge(nil))
+        XCTAssertFalse(try judge("ok"))
+        XCTAssertFalse(try judge([["code":"bad_code"]]))
+        XCTAssertFalse(try judge([["code":defect.code,"evidence":defect.evidence]]))
+        XCTAssertFalse(try judge([],90,94))
+        XCTAssertFalse(try judge([],91,78))
+        XCTAssertTrue(try judge([]))
+        XCTAssertTrue(try judge([],94,78))
+    }
+
+    func testControl54ProtectsPendingSourceAndLaterStyleChanges() throws {
+        var settings=Settings()
+        let run=LabRun(reference:"sample",goal:"goal",controls:try LabRun.controls(settings),scene:"open palm")
+        let issue=NegativeIssue(code:"extra_fingers",evidence:"右手多指")
+        let grade=LabGrade(content:Array(repeating:92,count:7),style:Array(repeating:80,count:12),
+                           severe:false,reason:"手部异常",fix:"",remove:"",closer:true,defects:[issue])
+        let recipe=LabCompiler.base(run,settings:settings)
+        let first=try LabStep.make(recipe,"base","baseline",[])
+        var base=TestImage(file:"test",recipe:recipe,prompt:recipe.scene,negative:recipe.negative,seed:settings.seed,settings:settings)
+        base.qualityChecked=true
+        base.proofReference=run.reference
+        base.comparisonKey=FusionReview.key(base,reference:run.reference)
+        base.trial=TrialResult(run:run.id,label:first.label,kind:first.kind,grade:grade,kept:true,key:first.key)
+        var current=run
+        current.frozen=true
+        current.best=base.id
+        current.history=[base.id]
+        current.keys.insert(first.key)
+        func plan()->LabStep? {NegativeExperiment.plan(current,anchor:base,settings:settings,library:[],learning:[])}
+        let trial=try XCTUnwrap(plan())
+        current.pending=trial
+        current.best=nil
+        let saved=try JSONDecoder().decode(LabRun.self,from:JSONEncoder().encode(current))
+        XCTAssertEqual(saved.pending?.negativeEdit?.anchor,base.id)
+        XCTAssertNotNil(saved.protectedImages()[base.id])
+        current.best=base.id
+        current.pending=nil
+        current.keys.insert(trial.key)
+        XCTAssertNil(plan())
+        current.keys.remove(trial.key)
+        current.negativeAttempts=2
+        XCTAssertNil(plan())
+        current.negativeAttempts=nil
+        settings.ucProfile.autoTune=false
+        XCTAssertNil(plan())
+        settings.ucProfile.autoTune=true
+        base.settings.scale=5.5
+        XCTAssertNil(plan())
+        XCTAssertTrue(NegativeExperiment.newConflict(negative:"1.10::lineart::",from:"",to:"[line_art]"))
+        XCTAssertFalse(NegativeExperiment.newConflict(negative:"lineart",from:"lineart",to:"lineart, soft light"))
+    }
+}

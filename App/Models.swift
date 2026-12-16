@@ -40,6 +40,7 @@ struct Settings: Codable, Equatable {
     }
     var evolution: EvolutionOptions?
     var labLimit:Int?
+    var negativeProfile:NegativeProfile?
     var benchMode:BenchMode?
     var maxRounds = 0
     var maxImages = -1
@@ -196,6 +197,7 @@ struct SavedState: Codable {
     var parkedLabs:[String:LabRun]?
     var localTrials:[TrialMemory]?
     var formulaEffects:[FormulaEffect]?
+    var negativeEffects:[NegativeEffect]?
     var generationReceipts:[GenerationReceipt]?
 }
 
