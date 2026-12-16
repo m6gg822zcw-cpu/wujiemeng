@@ -5940,7 +5940,7 @@ extension StudioTests {
         config.protocolClasses=[MockProtocol.self]
         let saved=try ImageLoader.saveGenerated(XCTUnwrap(qualityFixture().pngData()))
         defer {try? FileManager.default.removeItem(at:Disk.imageURL(saved.0))}
-        for mode in [BenchMode.short,.standard,.deep] {
+        for mode in [BenchMode.short,.standard,.deep,.off] {
             var s=Settings()
             s.model="fixture";s.naiBase="https://images.example.org";s.automatedTests=true;s.useModelCache=false
             s.benchMode=mode;s.evo.webDiscovery=true;s.maxImages=0;s.evo.budget=1
@@ -5951,7 +5951,7 @@ extension StudioTests {
             let source=try StyleFormula(title:"solo",source:Settings.atlas,model:s.naiModel,positive:"artist:one")
             run.collect([source])
             var board=StyleBench()
-            let count=s.benchPolicy.limit
+            let count=max(1,s.benchPolicy.limit)
             for _ in 1..<count {
                 var prior=BenchTicket(source:source.id,scene:.body)
                 prior.sent=true;prior.image=UUID();board.pending=prior
@@ -5972,7 +5972,7 @@ extension StudioTests {
             }
             let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),readKey:{_ in "fixture"})
             defer {agent.stop()}
-            agent.start(progressive:true,resume:true)
+            agent.start(progressive:true,resume:true,reviewOnly:mode == .off)
             for _ in 0..<150 where agent.running {try await Task.sleep(for:.milliseconds(50))}
             XCTAssertFalse(agent.running)
             XCTAssertEqual(reviews,1,store.notice)
@@ -6595,6 +6595,8 @@ extension StudioTests {
         XCTAssertEqual(LearningRules.planningTags(raw,weak:"线条").first,"bold_line")
         XCTAssertEqual(LearningRules.planningTags(["厚涂"],weak:"光影"),["painterly"])
         XCTAssertTrue(LearningRules.planningTags(["人物站位"],weak:"配色").isEmpty)
+        let focused=LearningRules.planningTags(raw+["细线","柔边","柔光"],weak:"线条")
+        XCTAssertEqual(focused,["fine_line","bold_line","soft_edge","soft_light"])
     }
 
     @MainActor func testExtension53FairLimitsAndOptOut() async throws {
@@ -6630,5 +6632,28 @@ extension StudioTests {
         let bytes=try XCTUnwrap(Data(base64Encoded:String(url.dropFirst("data:image/jpeg;base64,".count))))
         XCTAssertEqual(UIImage(data:bytes)?.cgImage?.width,40)
         XCTAssertEqual(UIImage(data:bytes)?.cgImage?.height,20)
+    }
+}
+
+extension StudioTests {
+    func testProtectRunnerUpFirstFrameWhileSecondIsWaiting() throws {
+        var task=LabRun(reference:"example",goal:"hold",controls:"s",scene:"blue jacket")
+        let first=UUID(),second=UUID()
+        task.best=UUID()
+        task.highestSingle=first
+        task.history=[first]
+        var step=LabStep(recipe:LabCompiler.base(task,settings:Settings()),label:"confirm",kind:"confirm",key:"test")
+        step.sent=true
+        step.confirmationTarget=first
+        step.image=second
+        task.pending=step
+        var state=SavedState(lab:task)
+        XCTAssertEqual(state.deletionImpact([first,second]).protected,[first,second])
+        XCTAssertThrowsError(try state.detachLabImages([first]))
+        try state.detachLabImages([first,second])
+        XCTAssertNil(state.lab?.pending)
+        XCTAssertNil(state.lab?.highestSingle)
+        XCTAssertEqual(state.lab?.best,task.best)
+        XCTAssertEqual(state.lab?.keys,["test"])
     }
 }

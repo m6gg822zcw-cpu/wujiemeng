@@ -208,7 +208,12 @@ enum LearningRules {
             "笔触":["painterly","watercolor","soft_edge"]]
         let tags=normalize(values)
         guard let preferred=groups[weak] else { return tags }
-        return tags.filter{preferred.contains($0)}+tags.filter{!preferred.contains($0)}
+        let focus=tags.filter{preferred.contains($0)}
+        guard !focus.isEmpty else {return tags}
+        // The server treats tags as a set. Bound auto-derived context so the
+        // current axis affects retrieval even when many other tags are present.
+        let background=tags.filter{!preferred.contains($0)}
+        return Array((focus+background).prefix(4))
     }
     static func normalize(_ values: [String]) -> [String] {
         let tags = Set(values.map { value in

@@ -583,6 +583,8 @@ extension LabRun {
         mark(current,"当前轮次")
         mark(baseline,"基准图")
         mark(pending?.sourceTrial,"调整依据")
+        mark(highestSingle,"单图最高分")
+        mark(pending?.confirmationTarget,"复测首图")
         mark(best,"历史最佳")
         mark(pending?.image,"待复盘图")
         mark(bench?.pending?.image,"独立待评图")
@@ -646,9 +648,10 @@ extension SavedState {
             let affected=task.protectedImages().keys.contains(where:ids.contains)
             if task.blocked && affected {throw StudioError(task.shortTaskName+" 有结果未知的请求，请先核对。")}
             let lostBest=removed(task.best)
+            let lostTarget=removed(task.pending?.confirmationTarget)
             let lostPending=removed(task.pending?.image)
             let lostBench=removed(task.bench?.pending?.image)
-            if lostBest && ((task.pending?.image != nil && !lostPending) || (task.bench?.pending?.image != nil && !lostBench)) {
+            if (lostBest || lostTarget) && ((task.pending?.image != nil && !lostPending) || (task.bench?.pending?.image != nil && !lostBench)) {
                 throw StudioError(task.shortTaskName+" 仍有待评图，请先完成复盘或一并选择。")
             }
             task.history.removeAll(where:ids.contains)
@@ -670,13 +673,14 @@ extension SavedState {
                 }
                 task.bench=board
             }
-            if lostPending || ((lostBest || removed(task.pending?.sourceTrial)) && task.pending?.sent != true) {
+            if lostPending || ((lostBest || lostTarget || removed(task.pending?.sourceTrial)) && task.pending?.sent != true) {
                 if let step=task.pending,step.sent {task.keys.insert(step.key)}
                 task.pending=nil
                 task.next=""
                 task.status="已取消本轮 · 保留提交记录"
             }
             if lostBest {task.best=nil}
+            if removed(task.highestSingle) {task.highestSingle=nil}
             if removed(task.current) {task.current=task.best ?? task.history.last}
             if lostBest || ((lostPending || affected) && task.best==nil && task.current==nil && !task.hasSavedReview && task.tries>0) {
                 task.needsRollback=true

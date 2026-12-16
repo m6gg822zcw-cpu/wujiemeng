@@ -4543,9 +4543,9 @@ extension AgentEngine {
             run.bench=StyleBench()
         }
         let inbox=StyleBuffer()
-        if s.benchPolicy.limit==0,run.bench?.pending != nil,run.bench?.blocked != true {
+        if s.benchPolicy.limit==0,run.bench?.pending?.sent==false,run.bench?.pending?.image==nil {
             if let ticket=run.bench?.pending {
-                run.bench?.finish(ticket,nil,"独立验证已关闭，保留已生成样图")
+                run.bench?.finish(ticket,nil,"独立验证已关闭，取消未提交的验证")
             }
         }
         store.checkpoint(run)
@@ -4559,7 +4559,7 @@ extension AgentEngine {
         var merged=false
         while !run.finished {
             try ensureRun(s)
-            if run.bench?.pending?.image != nil && s.benchPolicy.limit>0 {
+            if run.bench?.pending?.image != nil {
                 // Resume a paid image before allocating ANY more NAI slots,
                 // even if the image budget has since dropped to zero.
                 guard api.usage.remaining>0 else {
@@ -5178,8 +5178,8 @@ extension AgentEngine {
         let policy=s.benchPolicy
         var board=run.bench ?? StyleBench()
         let finishing=board.pending?.image != nil
-        guard policy.limit>0,!board.blocked,
-              finishing || (run.canScreen && AtlasRoute.allowed(s) && !board.paused) else {return false}
+        guard !board.blocked,
+              finishing || (policy.limit>0 && run.canScreen && AtlasRoute.allowed(s) && !board.paused) else {return false}
         let reserve=early ? 3:2
         if !finishing && (s.sharedImageCap-attempts<=reserve || api.usage.remaining<=reserve) {
             board.note="余量留给原图实测与复测"
