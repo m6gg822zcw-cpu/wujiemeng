@@ -74,7 +74,7 @@ struct SettingsPane: View {
                         }
                     }
                     if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
-                } header: { Text("主模型 · 检索与组装") }.disabled(testing)
+                } header: { Text("主模型 · 视觉决策与组装") }.disabled(testing)
 
                 Section("检索与学习") {
                     NavigationLink { NegativeManager(store:store) } label: {
@@ -146,13 +146,14 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("网关允许模型自动测图", isOn: $draft.automated).disabled(officialNAI)
                     Text(officialNAI
-                         ? "官方直连时，在任务栏逐张确认测图。每次都会对比参考图，未达标会自动补搜替代画师。"
+                         ? "官方直连时，在任务栏逐张确认测图。自主决策会根据每次对比结果选择下一步。"
                          : "仅适用于提供 NAI generate-image 协议并允许自动化的网关。开启后可自动测图并产生费用，默认不限次数，可随时停止。")
                         .font(.caption).foregroundStyle(.secondary)
                     Text(store.settings.limitDescription).font(.footnote)
                 } header: { Text("NAI 生图连接") }
 
                 Section("法典与操作") {
+                    NavigationLink("模型自主决策设置") { DirectorSettings(store:store) }
                     TextField("法典网址", text: $store.settings.codexURL)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     NavigationLink("画风进化与调用预算") { EvolutionView(store:store,learning:store.learning) }
@@ -170,6 +171,7 @@ struct SettingsPane: View {
                         get: { store.settings.automaticParameters ?? true },
                         set: { store.settings.automaticParameters = $0 }
                     ))
+                    DirectorSizeLock(store:store)
                     HStack {
                         Text("宽度")
                         Spacer()
@@ -199,6 +201,9 @@ struct SettingsPane: View {
                         Text("DPM++ 2M SDE").tag("k_dpmpp_2m_sde")
                         Text("DPM++ 2S Ancestral").tag("k_dpmpp_2s_ancestral")
                     }
+                    Picker("噪声调度",selection:Binding(get:{store.settings.noiseSchedule ?? GenerationParameters.defaultNoise},set:{store.settings.noiseSchedule=$0})) {
+                        ForEach(GenerationParameters.noiseSchedules,id:\.self) { name in Text(verbatim:name).tag(name) }
+                    }
                     HStack {
                         Text("Seed")
                         Spacer()
@@ -207,7 +212,7 @@ struct SettingsPane: View {
                             Image(systemName: "dice")
                         }.accessibilityLabel("随机 Seed")
                     }
-                    Text("开启后使用配方保存的模型参数。旧配方或关闭时，使用这里的参数。")
+                    Text("允许调参时，模型可根据实测结果更改参数并随配方保存。手动填写宽高会锁定尺寸。网关不支持所选噪声调度时，可改回 karras。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("扩展") {
@@ -228,7 +233,7 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Link("NAI 官方接口文档", destination: URL(string: "https://image.novelai.net/docs/index.html")!)
                     Button("恢复 QuickTagCloud 法典地址") { store.settings.codexURL = Settings.atlas }
-                    Text("无间梦境 5.5.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
+                    Text("无间梦境 6.0.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .disabled(store.busy)

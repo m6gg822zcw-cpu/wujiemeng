@@ -53,7 +53,7 @@ struct AtlasPanel:View {
                     Button("查看网页"){store.tab=1}
                 }
                 Spacer()
-                if !store.busy && run.pending==nil && AtlasRoute.allowed(store.settings) {
+                if !run.usesDirector && !store.busy && run.pending==nil && AtlasRoute.allowed(store.settings) {
                     Button("补搜法典"){confirm=true}.accessibilityIdentifier("atlas-search-more")
                 }
             }.font(.subheadline.weight(.medium)).foregroundStyle(Theme.cyan)

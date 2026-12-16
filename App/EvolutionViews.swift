@@ -7,6 +7,13 @@ struct EvolutionView:View {
     private var mode:Exploration { store.settings.evo.mode }
     var body:some View {
         Form {
+            if store.newDirector {
+                Section("渐进复现 · 自主决策") {
+                    NavigationLink("决策设置") { DirectorSettings(store:store) }
+                    Text("模型按实测差异决定是否查法典。下方固定选人、自动检索和空跑策略仅用于原流程。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             Section("画师选择模式") {
                 ArtistModePicker(store:store)
                 Text(store.settings.evo.selection.note).font(.footnote).foregroundStyle(.secondary)
@@ -16,7 +23,7 @@ struct EvolutionView:View {
             DiscoveryControls(store:store)
             StudyControls(store:store)
             Section("多源画师检索") {
-                Text("渐进反推按画法自动搜索法典网页，同时载入同代原生分册。分别比较单画师和画风组，合并原方后复核。视觉请求计入预算，可在工坊查看检索明细。").font(.footnote).foregroundStyle(.secondary)
+                Text(store.newDirector ? "法典来源开关决定模型能否调用检索。自动检索与单画师定稿条件仅用于原流程。":"渐进反推按画法自动搜索法典网页，同时载入同代原生分册。分别比较单画师和画风组，合并原方后复核。视觉请求计入预算，可在工坊查看检索明细。").font(.footnote).foregroundStyle(.secondary)
                 if !store.settings.evo.atlasOnly {
                 Toggle("自动查法典和社区画师串",isOn:Binding(get:{ store.settings.evo.webDiscovery ?? true },set:{ store.settings.evo.webDiscovery=$0 }))
                 }
@@ -83,7 +90,7 @@ struct EvolutionView:View {
     }
 }
 
-private struct LimitField:View {
+struct LimitField:View {
     let title:String
     @Binding var value:Int
     let unlimited:Int

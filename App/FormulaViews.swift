@@ -90,6 +90,10 @@ struct RequestDetails:View {
                 Text(prompt).font(.footnote.monospaced())
                 Text("负向").bold()
                 Text(negative.isEmpty ? "空":negative).font(.footnote.monospaced())
+                if let parameters=recipe.parameters {
+                    Text("生图参数").bold()
+                    Text(parameters.summary).font(.footnote.monospaced())
+                }
                 Divider()
                 Text(delta).font(.footnote).foregroundStyle(Theme.cyan)
             }.frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
@@ -105,7 +109,11 @@ struct FormulaPoolView:View {
     var body:some View {
         DisclosureGroup("候选配方 · 单画师 \(singles.count) · 整套 \(groups.count)") {
             VStack(alignment:.leading,spacing:10) {
-                Text(run.usesStyleFirst ? "画风词优先 · 整套配方只提供候选。指定基底后切换为原方首测。":run.strategy.rawValue+" · 先实测完整原文，再按成绩调整").font(.caption).foregroundStyle(.secondary)
+                if run.usesDirector {
+                    Text("检索结果供模型参考，实际使用内容见每轮发送记录。").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(run.usesStyleFirst ? "画风词优先 · 整套配方只提供候选。指定基底后切换为原方首测。":run.strategy.rawValue+" · 先实测完整原文，再按成绩调整").font(.caption).foregroundStyle(.secondary)
+                }
                 if run.pinned != nil {
                     Button("取消指定基底") {
                         var next=run
@@ -151,7 +159,11 @@ private struct FormulaCandidateView:View {
                 if let shot {
                     RequestDetails(recipe:shot.recipe,prompt:shot.prompt,negative:shot.negative)
                 }
-                if mutable { actions }
+                if mutable {
+                    if run.usesDirector {
+                        Button("设为新任务基底"){store.preferredFormula=item}
+                    } else {actions}
+                }
             }
         } label: {
             VStack(alignment:.leading,spacing:3) {
@@ -257,9 +269,7 @@ struct FormulaStrategyBar:View {
                 ForEach(Reproduction.allCases,id:\.self) { method in Text(method.rawValue).tag(method) }
             }.pickerStyle(.segmented)
             if (store.settings.reproduction ?? .progressive) == .progressive && store.preferredFormula==nil {
-                Toggle("新任务先测画风词，再逐位加画师",isOn:Binding(
-                    get:{store.settings.styleFirst ?? true},set:{store.settings.styleFirst=$0}))
-                    .font(.subheadline).tint(Theme.violet).accessibilityIdentifier("style-first")
+                DirectorSwitch(store:store)
             }
             if let planned=store.preferredFormula {
                 HStack {
@@ -299,7 +309,7 @@ struct FormulaTrialSummary:View {
         if let current=store.labImage(run.current) {
             RequestDetails(recipe:current.recipe,prompt:current.prompt,negative:current.negative)
         }
-        if let tooLong=run.oversized,let original=run.sources.first(where:{$0.id==tooLong}) {
+        if !run.usesDirector,let tooLong=run.oversized,let original=run.sources.first(where:{$0.id==tooLong}) {
             ShortFormulaCopy(store:store,run:run,item:original)
         }
         if !run.sources.isEmpty {FormulaPoolView(store:store,run:run)}

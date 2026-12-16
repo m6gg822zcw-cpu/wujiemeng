@@ -23,7 +23,7 @@ struct PrecisionBar:View {
                 Spacer()
                 Button("每批上限 · "+cap){custom=true}
             }.font(.subheadline)
-            BenchSettings(store:store)
+            if !store.newDirector {BenchSettings(store:store)}
             Picker("复现精度",selection:Binding(get:{store.settings.evo.mode},set:{
                 store.settings.evo.mode=$0
                 store.settings.labLimit=nil
@@ -45,10 +45,14 @@ struct PrecisionBar:View {
                         Text("默认每批快速 6 张、标准 16 张、精细 32 张。按实际生成次数计费。全局轮数和生图上限仍有效。").font(.footnote)
                     }
                     Section("模型用量") {
-                        if store.settings.evo.stylePlugin ?? true {
+                        if store.newDirector {
+                            Text("每轮对比原图和实测图，再决定是否调整、检索或复测。模型请求和生图分别计费，可在「决策设置」查看上限。").font(.footnote)
+                        } else if store.settings.evo.stylePlugin ?? true {
                             Toggle("用视觉模型核对局部",isOn:Binding(get:{store.settings.evo.planStyle ?? true},set:{store.settings.evo.planStyle=$0}))
                         }
-                        Text("快速档也可进行原图观察、局部分类和疑难复核。关闭局部核对可省去这三步。内容解析、选图和测图复盘另计。跨主体测图包含在本批张数内。").font(.footnote)
+                        if !store.newDirector {
+                            Text("快速档也可进行原图观察、局部分类和疑难复核。关闭局部核对可省去这三步。内容解析、选图和测图复盘另计。跨主体测图包含在本批张数内。").font(.footnote)
+                        }
                         Text("任务结束后，操作记录会分列主模型、协作模型、NAI 提交和缓存命中次数。").font(.footnote).foregroundStyle(.secondary)
                     }
                     Toggle("本机记录画师与负面词调试效果",isOn:$store.settings.evo.track)
@@ -85,7 +89,9 @@ struct SourceLibrary:View {
     private var sources:some View {
         VStack(alignment:.leading,spacing:12) {
             Text("检索与分析").font(.headline)
-            ArtistModePicker(store:store)
+            if store.newDirector {
+                Text("自主决策 · "+(store.settings.directorCanSearch ? "按需检索法典":"法典检索已关闭")).font(.footnote).foregroundStyle(Theme.cyan)
+            } else { ArtistModePicker(store:store) }
             DreamEntry(title:"来源与进阶参数",symbol:"slider.horizontal.3",value:store.settings.evo.mode.title) {
                 destination = .settings
             }.disabled(store.busy)
@@ -296,7 +302,11 @@ struct ExperimentPanel:View {
                         agent.start(progressive:true,resume:true,reviewOnly:run.hasSavedReview)
                     }
                         .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
-                    if !run.hasSavedReview {
+                    if run.usesDirector {
+                        if let best,!best.recipe.artists.isEmpty,run.pending==nil {
+                            Button("锁定画师"){manual=true}.buttonStyle(.bordered)
+                        }
+                    } else if !run.hasSavedReview {
                         Button("手动调整"){manual=true}.buttonStyle(.bordered)
                     }
                     if best != nil && !run.hasSavedReview {
@@ -324,7 +334,7 @@ struct ExperimentPanel:View {
                         HStack {
                             GalleryImage(name:test.file,limit:170).frame(width:44,height:64)
                             VStack(alignment:.leading,spacing:3) {
-                                Text(trial.label).font(.subheadline)
+                                Text(run.usesDirector ? "第 \(run.directorIndex(id) ?? 0) 轮 · "+trial.label:trial.label).font(.subheadline)
                                 Text(test.id==run.best ? "当前最佳":trial.kind=="confirm" ? "独立复测":trial.kept ? "曾保留":"已回退")
                                     .font(.caption).foregroundStyle(Theme.cyan)
                                 Text("内容 \(trial.grade.structure) · 画风 \(trial.grade.match)").font(.caption)
@@ -347,6 +357,16 @@ struct ExperimentPanel:View {
             return
         }
         var next=run
+        if next.usesDirector {
+            do { _=try store.directorTrial(test.id,run:run,settings:store.settings) }
+            catch { store.notice=error.localizedDescription;return }
+            next.director?.decision=nil
+            next.director?.cursor=test.id
+            next.director?.feedback=""
+            next.director?.add(DirectorEvent(round:run.directorIndex(test.id) ?? 0,action:"手动回退",
+                difference:report.grade.reason,reason:"已选择这张实测图作为继续调整的起点。",
+                change:report.label,image:test.id))
+        }
         next.workingID=nil
         next.branches=nil
         next.needsRollback=nil
@@ -378,7 +398,7 @@ struct ExperimentPanel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
             HStack {
-                Text(run.finished ? "复现记录":run.frozen ? "画风微调":"内容校准").font(.headline)
+                Text(run.finished ? "复现记录":run.usesDirector ? "自主复现":run.frozen ? "画风微调":"内容校准").font(.headline)
                 Spacer()
                 Text("累计 \(run.tries) 次提交").font(.caption).foregroundStyle(.secondary)
             }
@@ -386,8 +406,12 @@ struct ExperimentPanel:View {
                 Text("已保存待评图片。仅复盘会调用评分模型，不会提交新的生图。").font(.caption).foregroundStyle(Theme.cyan)
             }
             strip
-            WorkflowProgress(agent:agent,run:run)
-            if run.usesStyleFirst {
+            if run.usesDirector {
+                DirectorMonitor(store:store,agent:agent,run:run)
+            } else {
+                WorkflowProgress(agent:agent,run:run)
+            }
+            if !run.usesDirector && run.usesStyleFirst {
                 if let root=store.labImage(run.styleAnchor),let grade=root.trial?.grade {
                     DisclosureGroup("纯画风词 \(grade.match) 分 · 最佳配方 \(best?.recipe.artists.count ?? 0) 位画师") {
                         ComparisonPhoto(reference:nil,test:root,index:1,size:640)
@@ -401,7 +425,9 @@ struct ExperimentPanel:View {
             }
             if let board=run.bench {BenchDetails(store:store,run:run,board:board)}
             Text(run.status).font(.subheadline.bold()).foregroundStyle(Theme.cyan)
-            if !run.detail.isEmpty { Text(run.detail).font(.footnote).foregroundStyle(.secondary) }
+            if !run.detail.isEmpty && (!run.usesDirector || run.director?.events.last?.difference != run.detail) {
+                Text(run.detail).font(.footnote).foregroundStyle(.secondary)
+            }
             if !run.next.isEmpty { Text(run.next).font(.footnote).foregroundStyle(Theme.violet) }
             controls
             FormulaTrialSummary(store:store,run:run)
@@ -462,25 +488,35 @@ private struct TrialEditor:View {
                     Text(run.scene).textSelection(.enabled)
                     if let params=best?.recipe.parameters { Text(params.summary).font(.caption) }
                 }
-                if run.frozen,let best {
+                if run.frozen || run.usesDirector,let best {
                     Section("锁定画师") {
                         ForEach(best.recipe.artists) { artist in
                             let title=store.state.artists.first(where:{$0.id==artist.id})?.tag ?? "画师"
                             Button {
                                 var copy=run
                                 if !copy.locked.insert(artist.id).inserted { copy.locked.remove(artist.id) }
+                                if copy.usesDirector {
+                                    guard run.pending==nil else {return}
+                                    copy.director?.decision=nil
+                                    copy.director?.cursor=best.id
+                                    copy.next="继续后按新锁定项重新决策"
+                                }
                                 copy.pending=nil
                                 store.checkpoint(copy)
                                 dismiss()
                             } label:{Label(title,systemImage:run.locked.contains(artist.id) ? "lock.fill":"lock.open")}
                         }
                     }
-                    Section("指定下一轮 · 每次一项") {
-                        let choices=run.usesStyleFirst ? store.styleAlternatives(run):LabCompiler.choices(run,best:best.recipe,library:store.state.artists+run.options,precision:store.settings.evo.mode)
-                        ForEach(choices,id:\.key) { step in Button(step.label){queue(step)} }
-                        if choices.isEmpty { Text("先继续实测，让模型检索候选。") }
+                    if run.usesDirector {
+                        Text("锁定画师会同时保留其位置和权重。继续实测时，模型可以调整其他画师。").font(.footnote)
+                    } else {
+                        Section("指定下一轮 · 每次一项") {
+                            let choices=run.usesStyleFirst ? store.styleAlternatives(run):LabCompiler.choices(run,best:best.recipe,library:store.state.artists+run.options,precision:store.settings.evo.mode)
+                            ForEach(choices,id:\.key) { step in Button(step.label){queue(step)} }
+                            if choices.isEmpty { Text("先继续实测，让模型检索候选。") }
+                        }
                     }
-                } else {
+                } else if !run.usesDirector {
                     Section("修正一项内容") {
                         TextField("原标签，新增时留空",text:$remove)
                         TextField("新标签，删除时留空",text:$add)
@@ -506,7 +542,7 @@ private struct TrialEditor:View {
                     }
                 }
                 if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
-            }.navigationTitle("手动调整").toolbar { Button("取消"){dismiss()} }
+            }.navigationTitle(run.usesDirector ? "锁定画师":"手动调整").toolbar { Button("取消"){dismiss()} }
         }
     }
     private func queue(_ step:LabStep) {
@@ -562,7 +598,7 @@ struct ContinueOptimization:View {
                 }.buttonStyle(.bordered)
             } else {
                 if let saved {
-                    Text("沿用 \(saved.history.count) 轮记录 · "+(saved.pending?.image != nil ? "优先复盘已生成图":saved.frozen ? "保留构图和历史最佳配方":"接着校正内容与构图"))
+                    Text("沿用 \(saved.history.count) 轮记录 · "+(saved.pending?.image != nil ? "优先复盘已生成图":saved.usesDirector ? "继续由模型自主决策":saved.frozen ? "保留构图和历史最佳配方":"接着校正内容与构图"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Button {

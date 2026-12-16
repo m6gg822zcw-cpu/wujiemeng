@@ -22,6 +22,7 @@ struct LabRun:Codable {
     var formulas:[StyleFormula]?
     var method:Reproduction?
     // A nil flag means a legacy checkpoint and preserves its original order.
+    var director:DirectorState?
     var styleFirst:Bool?
     var styleAnchor:UUID?
     var protections:[String:FormulaAccess]?
@@ -80,6 +81,7 @@ struct LabStep:Codable {
     // Bind a confirmation to the actual first sample, even if a different
     // candidate still holds the highest individual score.
     var confirmationTarget:UUID?
+    var directorParent:UUID?
     var styleParent:UUID?
     var sourceTrial:UUID?
     var sourceKey:String?
@@ -209,7 +211,7 @@ enum LabCompiler {
     }
     static func base(_ run:LabRun,settings s:Settings)->Recipe {
         let params=GenerationParameters(width:s.width,height:s.height,steps:s.steps,scale:s.scale,
-                                        sampler:s.sampler,seed:run.activeSeed ?? s.seed,rescale:s.cfgRescale)
+                                        sampler:s.sampler,seed:run.activeSeed ?? s.seed,rescale:s.cfgRescale,noiseSchedule:s.noiseSchedule)
         return Recipe(id:run.id,name:"渐进复现 · "+String(run.scene.prefix(22)),artists:[],scene:run.scene,
                       style:"",negative:NegativeEngine.baseline(profile:s.ucProfile,positive:run.scene),analysis:"内容基准",parameters:params,targetImageModel:s.naiModel)
     }
@@ -410,17 +412,18 @@ extension SavedState {
 extension LabRun {
     mutating func rememberInputs(_ s:Settings) {
         originalModel=s.naiModel
-        originalParameters=GenerationParameters(width:s.width,height:s.height,steps:s.steps,scale:s.scale,
-            sampler:s.sampler,seed:s.seed,rescale:s.cfgRescale ?? 0)
+        originalParameters=GenerationParameters.snapshot(s)
     }
     func restoring(_ active:Settings,baseline image:TestImage?)throws->Settings {
         var copy=active
         if let originalModel,let originalParameters {
             copy.naiModel=originalModel
+            copy.noiseSchedule=originalParameters.noiseSchedule
             copy=try originalParameters.applying(to:copy)
         } else if let image,image.trial?.run==id,image.trial?.kind=="baseline" {
             copy.naiModel=image.settings.naiModel
             copy.cfgRescale=image.settings.cfgRescale
+            copy.noiseSchedule=image.settings.noiseSchedule
             if let p=image.recipe.parameters {copy=try p.applying(to:copy)}
         }
         guard try Self.controls(copy)==controls else {
@@ -443,7 +446,7 @@ extension StudioStore {
         guard !rows.isEmpty,rows.allSatisfy({ photo in
             var normalized=photo.settings
             normalized.seed=settings.seed
-            return photo.trial?.run==draft.id && photo.trial?.grade.valid==true &&
+            return photo.trial?.run==draft.id && photo.trial?.key.hasPrefix("v6-") != true && photo.trial?.grade.valid==true &&
                 photo.seed==photo.settings.seed && photo.usableForAnalysis &&
                 (try? LabRun.controls(normalized))==controls &&
                 photo.comparisonKey==FusionReview.key(photo,reference:digest)
@@ -504,11 +507,18 @@ extension StudioStore {
             if let id=pending.image {
                 guard let image=labImage(id),image.recipe.id==next.id,image.proofReference==next.reference,
                       image.usableForAnalysis,image.trial==nil,
-                      (try? LabStep.make(image.recipe,"","",state.artists))?.key==pending.key,
+                      next.usesDirector ? DirectorRequest.valid(image,run:next,key:pending.key,library:state.artists,settings:settings) :
+                        (try? LabStep.make(image.recipe,"","",state.artists))?.key==pending.key,
                       FileManager.default.fileExists(atPath:Disk.imageURL(image.file).path) else {
                     throw StudioError("待复盘图片缺失或不匹配，请在历史中回退。")
                 }
             }
+        }
+        if next.usesDirector,let step=next.pending,!step.sent,step.image==nil,step.explicitRetry != true,
+           (try? auditDirector(step,run:next,settings:settings,library:state.artists+next.options))==nil {
+            next.pending=nil
+            next.director?.decision=nil
+            next.director?.feedback="已取消尚未提交的方案，请按新设置重选。"
         }
         if let id=next.best {
             guard let best=labImage(id),best.recipe.id==next.id,best.trial?.run==next.id,
@@ -538,7 +548,12 @@ extension StudioStore {
                 next.scene=best.recipe.scene
                 next.activeSeed=best.seed
                 next.detail=best.trial?.grade.reason ?? next.detail
-                if saved.finished {next.misses=0}
+                if saved.finished {
+                    next.misses=0
+                    next.director?.decision=nil
+                    next.director?.cursor=best.id
+                    next.director?.feedback="用户希望在当前通过的方案上进一步优化，请依据差异提出改进"
+                }
             }
         } else if next.frozen || next.finished {
             throw StudioError("没有可用的历史最佳图，请选择仍保留的轮次。")
@@ -669,11 +684,16 @@ extension SavedState {
             if task.blocked && affected {throw StudioError(task.shortTaskName+" 有结果未知的请求，请先核对。")}
             let lostBest=removed(task.best)
             let lostStyle=removed(task.styleAnchor)
-            let lostTarget=lostStyle || removed(task.pending?.styleParent) || removed(task.pending?.confirmationTarget) || removed(task.pending?.negativeEdit?.anchor)
+            let lostTarget=lostStyle || removed(task.pending?.directorParent) || removed(task.pending?.styleParent) || removed(task.pending?.confirmationTarget) || removed(task.pending?.negativeEdit?.anchor)
             let lostPending=removed(task.pending?.image)
             let lostBench=removed(task.bench?.pending?.image)
             if (lostBest || lostTarget) && ((task.pending?.image != nil && !lostPending) || (task.bench?.pending?.image != nil && !lostBench)) {
                 throw StudioError(task.shortTaskName+" 仍有待评图，请先完成复盘或一并选择。")
+            }
+            if task.usesDirector,task.history.contains(where:ids.contains) {
+                task.director?.decision=nil
+                if removed(task.director?.cursor) {task.director?.cursor=nil}
+                task.director?.events.removeAll {removed($0.image)}
             }
             task.history.removeAll(where:ids.contains)
             if removed(task.baseline) {task.baseline=nil}

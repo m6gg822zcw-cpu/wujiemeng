@@ -4550,6 +4550,7 @@ extension RecipeWorkflowTests {
         }
         var cfg=Settings()
         cfg.model="lab-fixture"
+        cfg.autonomous=false
         cfg.styleFirst=false // Exercise the original catalog-first path and its interrupted receipt.
         cfg.useHuaPi=false // Isolate the interrupted single-artist trial from bundled recipes.
         cfg.naiBase="https://images.example.org"
@@ -7404,6 +7405,8 @@ extension StudioTests {
         settings.maxImages=1
         settings.evo.track=true
         store.settings=settings
+        XCTAssertTrue(store.newDirector)
+        store.settings.autonomous=false
         XCTAssertTrue(store.newStyleFirst)
         let photo=qualityFixture()
         let png=try XCTUnwrap(photo.pngData())
@@ -7453,5 +7456,504 @@ extension StudioTests {
         agent.testCreator(draft)
         XCTAssertFalse(agent.running)
         XCTAssertEqual(requests,1)
+    }
+}
+
+extension StudioTests {
+    func testDirector60SettingsAndGenerationDefaultsSurviveOldArchives() throws {
+        let oldSettings = try JSONEncoder().encode(Settings())
+        let restore = try JSONDecoder().decode(Settings.self, from:oldSettings)
+        XCTAssertNil(restore.noiseSchedule)
+        XCTAssertNil(restore.autonomous)
+        XCTAssertNil(restore.directorAtlas)
+        let old = #"{"width":832,"height":1216,"steps":26,"scale":4,"sampler":"k_euler","seed":37}"#
+        let loaded = try JSONDecoder().decode(GenerationParameters.self, from:Data(old.utf8))
+        XCTAssertNil(loaded.noiseSchedule)
+        let settings = try loaded.applying(to:restore)
+        let body = try NAIRequest.payload(prompt:"watercolor", negative:"", settings:settings)
+        XCTAssertEqual((body["parameters"] as? [String:Any])?["noise_schedule"] as? String, "karras")
+        let normalized = try DirectorParameters().resolve(loaded,settings:restore)
+        XCTAssertEqual(normalized,GenerationParameters.snapshot(settings))
+        XCTAssertEqual(normalized.noiseSchedule, "karras")
+        XCTAssertEqual(normalized.rescale,0)
+    }
+
+    func testDirector60ModelPatchesReachActualPayloadAndSavedRecipe() throws {
+        let settings = Settings()
+        let initial = GenerationParameters.snapshot(settings)
+        let patch = #"{"sampler":"k_euler","scale":4.25,"rescale":0.3,"steps":31,"noiseSchedule":"native","width":832,"height":1216,"seed":4294967295}"#
+        let changes = try JSONDecoder().decode(DirectorParameters.self,from:Data(patch.utf8))
+        let next = try changes.resolve(initial,settings:settings)
+        let recipe = Recipe(name:"test",artists:[],scene:"cat",style:"pastel",negative:"",analysis:"",parameters:next)
+        let loaded = try JSONDecoder().decode(Recipe.self, from:JSONEncoder().encode(recipe))
+        let applied = try XCTUnwrap(loaded.parameters).applying(to:settings)
+        let body = try NAIRequest.payload(prompt:"pastel, cat",negative:"",settings:applied)
+        let params = try XCTUnwrap(body["parameters"] as? [String:Any])
+        XCTAssertEqual(params["sampler"] as? String,"k_euler")
+        XCTAssertEqual(params["scale"] as? Double,4.25)
+        XCTAssertEqual(params["cfg_rescale"] as? Double,0.3)
+        XCTAssertEqual(params["steps"] as? Int,31)
+        XCTAssertEqual(params["width"] as? Int,832)
+        XCTAssertEqual(params["height"] as? Int,1216)
+        XCTAssertEqual(params["noise_schedule"] as? String,"native")
+        XCTAssertEqual(params["seed"] as? UInt32,UInt32.max)
+        XCTAssertEqual(params["n_samples"] as? Int,1)
+        XCTAssertEqual(GenerationParameters.snapshot(applied),next)
+        XCTAssertEqual(GenerationParameters.snapshot(settings),initial)
+        let newScaleOnly = try DirectorParameters(scale:3.9).resolve(next,settings:settings)
+        var expected = next
+        expected.scale = 3.9
+        XCTAssertEqual(newScaleOnly,expected)
+        XCTAssertNotEqual(try LabRun.controls(settings),try LabRun.controls(applied))
+        var otherSchedule = applied
+        otherSchedule.noiseSchedule = "exponential"
+        XCTAssertNotEqual(try LabRun.controls(otherSchedule),try LabRun.controls(applied))
+    }
+
+    func testDirector60ParametersHonorManualLocksDuringPlanningAndResume() throws {
+        var s = Settings()
+        s.fixedOutputSize = true
+        let original = GenerationParameters.snapshot(s)
+        XCTAssertThrowsError(try DirectorParameters(width:832).resolve(original,settings:s))
+        XCTAssertThrowsError(try DirectorParameters(height:1216).resolve(original,settings:s))
+        let revised = try DirectorParameters(steps:17).resolve(original,settings:s)
+        XCTAssertEqual(revised.steps,17)
+        s.automaticParameters = false
+        XCTAssertEqual(try DirectorParameters().resolve(original,settings:s),original)
+        XCTAssertThrowsError(try DirectorParameters().resolve(revised,settings:s))
+        XCTAssertThrowsError(try DirectorParameters(steps:17).resolve(original,settings:s))
+        XCTAssertThrowsError(try DirectorParameters(scale:3).resolve(original,settings:s))
+        XCTAssertThrowsError(try DirectorParameters(seed:11).resolve(original,settings:s))
+        XCTAssertThrowsError(try DirectorParameters(noiseSchedule:"native").resolve(original,settings:s))
+        XCTAssertThrowsError(try DirectorParameters(sampler:"k_euler").resolve(original,settings:s))
+        XCTAssertTrue(DirectorParameters.limits(s).contains("关闭"))
+    }
+
+    func testDirector60InvalidParametersAreRejectedBeforeRendering() throws {
+        var s = Settings()
+        let initial = GenerationParameters.snapshot(s)
+        let bad:[DirectorParameters] = [
+            .init(width:0),.init(height:333),.init(width:2112),.init(steps:51),.init(steps:0),
+            .init(scale:.infinity),.init(scale:10.1),.init(scale:-1),.init(rescale:.nan),
+            .init(rescale:1.1),.init(sampler:"not_a_sampler"),.init(noiseSchedule:"dynamic")
+        ]
+        for patch in bad { XCTAssertThrowsError(try patch.resolve(initial,settings:s)) }
+        s.noiseSchedule = "invalid"
+        XCTAssertThrowsError(try NAIRequest.payload(prompt:"test",negative:"",settings:s))
+        s.noiseSchedule = "karras"
+        s.sampler = "unknown"
+        XCTAssertThrowsError(try NAIRequest.payload(prompt:"test",negative:"",settings:s))
+    }
+}
+
+extension StudioTests {
+    func testDirector60FreeVocabularyAndNegativeLifecycle() throws {
+        let s=Settings()
+        XCTAssertEqual(DirectorRecipe.baseNegative(s),"")
+        let base=Recipe(name:"自主",artists:[],scene:"blue coat",style:"",negative:"",analysis:"")
+        let style="1.24::rice paper tooth, mineral pigment pooling::, [soft contour], velvet bloom, lost edges, quiet light"
+        let first=try DirectorRecipe.apply(base,style:style,negative:"1.15::wax buildup, brittle strokes::",
+                                           artists:nil,library:[],locked:[],settings:s).recipe
+        XCTAssertEqual(try PromptBuilder.build(first,library:[]),style+", blue coat")
+        XCTAssertEqual(first.negative,"1.15::wax buildup, brittle strokes::")
+        XCTAssertTrue(first.artists.isEmpty)
+        let second=try DirectorRecipe.apply(first,style:nil,negative:"0.75::brittle strokes::",
+                                            artists:nil,library:[],locked:[],settings:s).recipe
+        XCTAssertEqual(second.style,style)
+        XCTAssertEqual(second.negative,"0.75::brittle strokes::")
+        let cleared=try DirectorRecipe.apply(second,style:"",negative:"",artists:[],library:[],locked:[],settings:s).recipe
+        XCTAssertEqual(cleared.negative,"")
+        XCTAssertEqual(cleared.id,base.id)
+        XCTAssertEqual(try PromptBuilder.build(cleared,library:[]),"blue coat")
+    }
+
+    func testDirector60LockedNegativeTermsAndOptOut() throws {
+        var s=Settings()
+        s.ucProfile.rules.append(NegativeRule(tag:"waxy film",group:.style,weight:1.2,locked:true))
+        let original=DirectorRecipe.baseNegative(s)
+        XCTAssertEqual(original,"1.20::waxy film::")
+        let base=Recipe(name:"保护",artists:[],scene:"portrait",style:"",negative:original,analysis:"")
+        func replace(_ negative:String?)throws->String {
+            try DirectorRecipe.apply(base,style:nil,negative:negative,artists:nil,library:[],locked:[],settings:s).recipe.negative
+        }
+        XCTAssertEqual(try replace(""),original)
+        XCTAssertEqual(try replace("brittle strokes"),original+", brittle strokes")
+        XCTAssertEqual(try replace(nil),original)
+        XCTAssertThrowsError(try replace("1.4::waxy_film::"))
+        XCTAssertThrowsError(try replace("1.1::brittle strokes, waxy film::"))
+        XCTAssertThrowsError(try replace(original+", waxy film"))
+        s.ucProfile.autoTune=false
+        XCTAssertThrowsError(try replace("grain"))
+        XCTAssertEqual(try replace(nil),original)
+        s.ucProfile.enabled=false
+        XCTAssertEqual(DirectorRecipe.baseNegative(s),"")
+        XCTAssertThrowsError(try replace("grain"))
+    }
+
+    func testDirector60ArtistMixReorderAndLocks() throws {
+        let saved=ArtistRecord(tag:"artist:saved_artist",source:"本机",evidence:"",note:"")
+        let base=Recipe(name:"混合",artists:[],scene:"trees",style:"gouache",negative:"",analysis:"")
+        let a=DirectorArtist(tag:"Saved Artist",weight:1.2)
+        let b=DirectorArtist(tag:"artist:free_artist",weight:0.47,role:"颜色")
+        let first=try DirectorRecipe.apply(base,style:nil,negative:nil,artists:[a,b],library:[saved],locked:[],settings:Settings())
+        XCTAssertEqual(first.recipe.artists.first?.id,saved.id)
+        XCTAssertEqual(first.additions.count,1)
+        XCTAssertTrue(first.additions[0].source.contains("未核实"))
+        let library=[saved]+first.additions
+        XCTAssertEqual(try PromptBuilder.build(first.recipe,library:library),"1.20::artist:saved_artist::, 0.47::artist:free_artist::, gouache, trees")
+        func edit(_ list:[DirectorArtist],locked:Set<UUID>)throws->Recipe {
+            try DirectorRecipe.apply(first.recipe,style:nil,negative:nil,artists:list,library:library,locked:locked,settings:Settings()).recipe
+        }
+        XCTAssertEqual(try edit([b,a],locked:[]).artists.first?.id,first.additions[0].id)
+        XCTAssertTrue(try edit([],locked:[]).artists.isEmpty)
+        XCTAssertEqual(try edit([a],locked:[saved.id]).artists.first?.id,saved.id)
+        XCTAssertThrowsError(try edit([b,a],locked:[saved.id]))
+        XCTAssertThrowsError(try edit([DirectorArtist(tag:a.tag,weight:1.21)],locked:[saved.id]))
+        XCTAssertThrowsError(try edit([],locked:[saved.id]))
+        XCTAssertThrowsError(try edit([a,DirectorArtist(tag:saved.tag,weight:1)],locked:[]))
+        XCTAssertThrowsError(try edit([DirectorArtist(tag:"unknown",weight:.nan)],locked:[]))
+        XCTAssertThrowsError(try DirectorRecipe.apply(first.recipe,style:nil,negative:"1.1::artist:free_artist::",
+                                                       artists:nil,library:library,locked:[],settings:Settings()))
+    }
+
+    func testDirector60MalformedAndConflictingProposals() throws {
+        let base=Recipe(name:"验证",artists:[],scene:"blue coat",style:"",negative:"",analysis:"")
+        for style in ["1.20::open","{unfinished","1.30::artist:embedded::","watercolor,,ink","https://example.org","(pencil:1.2)"] {
+            XCTAssertThrowsError(try DirectorRecipe.apply(base,style:style,negative:nil,artists:nil,library:[],locked:[],settings:Settings()))
+        }
+        for term in ["1.2::unfinished", "blue_coat", "[rice paper]", "1.3::ink, lost edges::"] {
+            XCTAssertThrowsError(try DirectorRecipe.apply(base,style:"1.1::rice paper, lost edges::",negative:term,
+                                                           artists:nil,library:[],locked:[],settings:Settings()))
+        }
+    }
+}
+
+extension StudioTests {
+    func testDirector60OnlyUsesRecognisedTargetedQueries() throws {
+        let model=Settings.full5
+        let who=try XCTUnwrap(AgentEngine.directorKeyword("artist:nixeu",model:model))
+        XCTAssertTrue(who.artist)
+        XCTAssertEqual(who.word,"nixeu")
+        let term=try XCTUnwrap(AgentEngine.directorKeyword("厚涂",model:model))
+        XCTAssertFalse(term.artist)
+        XCTAssertEqual(term.word,"painterly")
+        XCTAssertEqual(AgentEngine.directorKeyword("visible_brushstrokes",model:model)?.word,"visible brushstrokes")
+        for raw in ["","高对比","high_contrast","low saturation","nixeu, watercolor","https://bad.invalid",
+                    "artist:unregistered_928736","bearer example","art\nwatercolor"] {
+            XCTAssertNil(AgentEngine.directorKeyword(raw,model:model))
+        }
+        var s=Settings()
+        s.directorAtlas=false
+        XCTAssertFalse(s.directorCanSearch)
+        s.directorAtlas=true
+        s.evo.webDiscovery=false
+        XCTAssertFalse(s.directorCanSearch)
+        s.evo.picking = .atlas
+        let restricted=AgentEngine.directorAtlasHints("painterly",settings:s)
+        XCTAssertNil(restricted["localSuggestions"])
+        XCTAssertNil(restricted["groups"])
+        XCTAssertTrue(restricted["alternatives"]?.contains("impasto")==true)
+    }
+
+    func testDirector60ReturnsOnlyCurrentPermittedVisualEvidence() throws {
+        let model=Settings.full5
+        var run=LabRun(reference:"fixture",goal:"",controls:"",scene:"")
+        let pick=try StyleFormula(title:"external title",source:Settings.atlas,model:model,
+            positive:"1.25::artist:first_name::, artist:closed_name, -0.3::artist:suppress_name::, artist:blocked_name",
+            negative:"artist:blocked_name")
+        let old=try StyleFormula(title:"other",source:Settings.atlas,model:model,positive:"artist:old_name")
+        run.collect([old,pick])
+        var report=AtlasSearch(runID:run.id)
+        report.begin([.indexMix],groups:[],refill:false)
+        report.record(pick,route:.indexMix,prior:false)
+        report.settle()
+        run.atlas=report
+        run.openSlots=[pick.id:[0,2,3]]
+        let rows=AgentEngine.directorSelected(&run,model:model,library:[])
+        XCTAssertEqual(rows.count,1)
+        XCTAssertEqual(rows.first?["tags"] as? [String],["artist:first_name"])
+        XCTAssertEqual(rows.first?["ratios"] as? [String],["1.25::artist:first_name::"])
+        XCTAssertNil(rows.first?["title"])
+        XCTAssertEqual(run.options.map(\.tag),["artist:first_name"])
+        XCTAssertEqual(run.options.first?.source,Settings.atlas)
+        _=AgentEngine.directorSelected(&run,model:model,library:[])
+        XCTAssertEqual(run.options.count,1)
+        XCTAssertTrue(AgentEngine.directorPermitted(run,model:model).contains("first name"))
+        XCTAssertFalse(AgentEngine.directorPermitted(run,model:model).contains("closed name"))
+        XCTAssertTrue(AgentEngine.directorSelected(&run,model:"another",library:[]).isEmpty)
+        run.protections=[pick.id:.locked]
+        XCTAssertTrue(AgentEngine.directorSelected(&run,model:model,library:[]).isEmpty)
+        XCTAssertFalse(AgentEngine.directorPermitted(run,model:model).contains("first name"))
+        run.protections=nil
+        run.id=UUID()
+        XCTAssertTrue(AgentEngine.directorSelected(&run,model:model,library:[]).isEmpty)
+    }
+}
+
+extension StudioTests {
+    @MainActor func testDirector60UsesCombinedReviewForMixAndParameterOnlyTrial() async throws {
+        try await directorFlow60(.mix)
+    }
+
+    @MainActor func testDirector60RestoresUnreviewedParameterOnlyImageWithoutResubmitting() async throws {
+        try await directorFlow60(.recovery)
+    }
+
+    @MainActor func testDirector60CanClearNegativeAndConfirmWithoutArtistsOrCatalog() async throws {
+        try await directorFlow60(.noArtists)
+    }
+
+    private enum DirectorFixture60 { case mix,recovery,noArtists }
+
+    @MainActor private func directorFlow60(_ fixture:DirectorFixture60) async throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let prior=store.settings,goal=store.goal,selected=store.currentRecipeID
+        defer {
+            store.settings=prior
+            store.goal=goal
+            store.currentRecipeID=selected
+            MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="director-fixture"
+        s.naiBase="https://images.example.org"
+        s.visualChoice=VisualChoice(s,secondary:false)
+        s.automatedTests=true
+        s.useModelCache=false
+        s.evo.webDiscovery=fixture != .noArtists
+        s.evo.publicSearch=false
+        s.danbooru=DanPreferences(enabled:false)
+        s.seed=181
+        s.maxImages=6
+        // Leave the new-task switch unset to exercise upgraded default settings.
+        store.settings=s
+        store.goal="匹配过渡和笔触"
+        store.currentRecipeID=nil
+        let reference=qualityFixture()
+        store.replaceReference(reference)
+        let png=try XCTUnwrap(reference.pngData())
+        let style="1.20::translucent scumbling::"
+        let negative="1.30::hard contour halos::"
+        let scores=fixture == .noArtists ? [50,72,95,94]:[50,72,83,95,94]
+        var wire=[(prompt:String,negative:String,steps:Int,scale:Double,sampler:String,seed:Int)]()
+        var reviews=0,scenes=0
+        var interrupted=fixture == .recovery
+        MockProtocol.handler={ request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                XCTAssertEqual(scenes,1)
+                XCTAssertEqual(wire.count,reviews,"Every paid image must be reviewed before the next submission.")
+                let parameters=try XCTUnwrap(body["parameters"] as? [String:Any])
+                let input=try XCTUnwrap(body["input"] as? String)
+                let uc=try XCTUnwrap(parameters["negative_prompt"] as? String)
+                let steps=try XCTUnwrap(parameters["steps"] as? Int)
+                let scale=try XCTUnwrap(parameters["scale"] as? Double)
+                let sampler=try XCTUnwrap(parameters["sampler"] as? String)
+                let seed=try XCTUnwrap(parameters["seed"] as? Int)
+                XCTAssertEqual(parameters["n_samples"] as? Int,1)
+                wire.append((input,uc,steps,scale,sampler,seed))
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let parts=try XCTUnwrap(messages.last?["content"] as? [[String:Any]])
+            let frames=parts.filter { $0["type"] as? String == "image_url" }
+            if wire.isEmpty {
+                scenes+=1
+                XCTAssertEqual(scenes,1,"There should be no eager style survey or catalog query.")
+                return try reply41(#"{"facts":["blue jacket","red umbrella"]}"#)
+            }
+            XCTAssertGreaterThanOrEqual(frames.count,2)
+            XCTAssertEqual(reviews+1,wire.count)
+            guard scores.indices.contains(reviews) else {
+                XCTFail("Unexpected model call after two-seed confirmation")
+                return try reply41("{}")
+            }
+            if interrupted && wire.count==4 {return try reply41("{}")}
+            let score=scores[reviews]
+            let grade=LabGrade(content:Array(repeating:96,count:7),style:Array(repeating:score,count:12),
+                               severe:false,reason:"笔触和明暗过渡仍有差异",fix:"",remove:"",closer:true)
+            let encoded=try JSONEncoder().encode(grade)
+            var answer=try XCTUnwrap(try JSONSerialization.jsonObject(with:encoded) as? [String:Any])
+            let round=reviews+1
+            var decision:[String:Any]=["action":"edit","base":round,"reason":"根据测试图改善柔和感"]
+            if round==1 {
+                decision["style"]=style
+                if fixture == .noArtists {decision["negative"]=negative}
+            } else if round==2 && fixture == .noArtists {
+                decision["negative"]=""
+            } else if round==2 {
+                decision["artists"]=[["tag":"artist:nixeu","weight":0.9],["tag":"artist:wlop","weight":0.45]] as [[String:Any]]
+                decision["negative"]=negative
+                decision["parameters"]=["steps":25,"scale":5.5,"sampler":"k_euler"] as [String:Any]
+            } else if round==scores.count-1 {
+                decision["action"]="confirm"
+            } else if round==scores.count {
+                decision["action"]="pause"
+            } else {
+                decision["parameters"]=["steps":28]
+            }
+            answer["decision"]=decision
+            reviews+=1
+            return try reply41(String(decoding:try JSONSerialization.data(withJSONObject:answer),as:UTF8.self))
+        }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let api=APIClient(session:URLSession(configuration:config))
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:api,
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        @MainActor func run(_ resume:Bool) async throws ->LabRun {
+            store.notice=""
+            agent.start(progressive:true,resume:resume)
+            for _ in 0..<500 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+            XCTAssertFalse(agent.running)
+            store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+            return try XCTUnwrap(store.matchingLab,store.notice)
+        }
+        var result=try await run(false)
+        if fixture == .recovery {
+            XCTAssertEqual(wire.count,4,store.notice)
+            XCTAssertEqual(reviews,3)
+            let saved=try XCTUnwrap(result.pending?.image,store.notice)
+            XCTAssertEqual(store.labImage(saved)?.settings.steps,28)
+            interrupted=false
+            result=try await run(true)
+            XCTAssertEqual(result.history.dropFirst(3).first,saved)
+        }
+        let details=store.notice+" "+result.status
+        XCTAssertTrue(result.usesDirector,details)
+        XCTAssertFalse(result.director?.events.isEmpty ?? true)
+        XCTAssertTrue(result.finished,details)
+        XCTAssertEqual(result.atlas?.pass ?? 0,0)
+        XCTAssertEqual(scenes,1)
+        XCTAssertEqual(wire.count,scores.count,details)
+        XCTAssertEqual(result.keys.count,scores.count)
+        XCTAssertEqual(reviews,scores.count)
+        let images=result.history.compactMap {store.labImage($0)}
+        XCTAssertEqual(images.count,scores.count)
+        guard wire.count==scores.count,images.count==scores.count else {return}
+        XCTAssertEqual(wire[0].prompt,"blue jacket, red umbrella")
+        XCTAssertEqual(wire[0].negative,"")
+        XCTAssertEqual(wire[1].prompt,style+", "+wire[0].prompt)
+        if fixture == .noArtists {
+            XCTAssertTrue(images.allSatisfy{$0.recipe.artists.isEmpty})
+            XCTAssertEqual(wire[1].negative,negative)
+            XCTAssertEqual(wire[2].negative,"")
+            XCTAssertEqual(wire[2].prompt,wire[1].prompt)
+        } else {
+            XCTAssertEqual(wire[1].negative,"")
+            XCTAssertEqual(images[2].recipe.artists.map(\.weight),[0.9,0.45])
+            XCTAssertTrue(wire[2].prompt.contains("0.90::artist:nixeu::"))
+            XCTAssertTrue(wire[2].prompt.contains("0.45::artist:wlop::"))
+            XCTAssertTrue(wire[2].prompt.hasSuffix(wire[1].prompt))
+            XCTAssertEqual(wire[2].steps,25)
+            XCTAssertEqual(wire[3].steps,28)
+            XCTAssertEqual(wire[3].prompt,wire[2].prompt)
+            for sample in wire.dropFirst(2) {
+                XCTAssertEqual(sample.negative,negative)
+                XCTAssertEqual(sample.scale,5.5)
+                XCTAssertEqual(sample.sampler,"k_euler")
+            }
+        }
+        let winner=scores.count-2
+        XCTAssertTrue(wire.dropLast().allSatisfy{$0.seed==Int(s.seed)})
+        XCTAssertNotEqual(wire[winner].seed,wire[winner+1].seed)
+        XCTAssertEqual(wire[winner].steps,wire[winner+1].steps)
+        XCTAssertEqual(wire[winner].prompt,wire[winner+1].prompt)
+        XCTAssertEqual(wire[winner].negative,wire[winner+1].negative)
+        XCTAssertEqual(result.best,images[winner].id)
+        XCTAssertEqual(images[winner].trial?.confirmation,images[winner+1].id)
+        let saved=try XCTUnwrap(store.recipe)
+        XCTAssertEqual(saved.parameters,images[winner].recipe.parameters)
+        XCTAssertTrue(store.proofLabel(saved).contains("双种子实测通过"))
+    }
+}
+
+extension StudioTests {
+    func testDirector60RejectsMixedActionsAndIgnoresNoHiddenOverrides() throws {
+        for bad in [
+            #"{"decision":{"action":"search","reason":"a","query":"nixeu","negative":"blue"}}"#,
+            #"{"decision":{"action":"edit","reason":"b","parameters":{"n_samples":2}}}"#,
+            #"{"decision":{"action":"confirm","reason":"b","parameters":{"steps":12}}}"#,
+            #"{"decision":{"action":"search","reason":"b","query":"https://example.org"}}"#,
+            #"{"decision":{"action":"pause","reason":""}}"#
+        ] {XCTAssertThrowsError(try DirectorDecision.decode(Data(bad.utf8)))}
+        let plan=try DirectorDecision.decode(Data(#"{"decision":{"action":"edit","base":1,"reason":"换分支","artists":[],"negative":""}}"#.utf8))
+        var task=LabRun(reference:"test",goal:"",controls:"",scene:"cat")
+        let a=UUID(),b=UUID()
+        task.history=[a,b]
+        task.best=b
+        XCTAssertEqual(try task.directorOrigin(plan),a)
+        XCTAssertEqual(plan.negative,"")
+        XCTAssertNil(plan.style)
+        XCTAssertEqual(plan.artists,[])
+        XCTAssertThrowsError(try task.directorOrigin(DirectorDecision(action:"edit",reason:"越界",base:Int.min)))
+    }
+
+    @MainActor func testDirector60SeparateVisionRejectsDisabledCatalogAndInvalidPlans() async throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let original=store.settings,prior=store.goal,previous=store.currentRecipeID
+        defer {
+            store.settings=original
+            store.goal=prior
+            store.currentRecipeID=previous
+            MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="planner"
+        s.visualAPI=ReviewProfile(model:"vision")
+        s.visualChoice=VisualChoice(s,secondary:true)
+        s.directorAtlas=false
+        s.automatedTests=true
+        s.naiBase="https://images.example.org"
+        s.maxImages=3
+        s.useModelCache=false
+        store.settings=s
+        store.currentRecipeID=nil
+        store.goal="原图对照"
+        let picture=qualityFixture()
+        store.replaceReference(picture)
+        let png=try XCTUnwrap(picture.pngData())
+        var images=0,visual=0,plans=0
+        MockProtocol.handler={ request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                images+=1
+                return (200,png)
+            }
+            let chats=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            if body["model"] as? String=="vision" {
+                visual+=1
+                XCTAssertNotNil(chats.last?["content"] as? [[String:Any]])
+                if visual==1 {return try reply41(#"{"facts":["red coat"]}"#)}
+                let g=LabGrade(content:Array(repeating:96,count:7),style:Array(repeating:60,count:12),
+                               severe:false,reason:"边缘较硬",fix:"",remove:"",closer:true)
+                return try reply41(String(decoding:try JSONEncoder().encode(g),as:UTF8.self))
+            }
+            plans+=1
+            XCTAssertEqual(body["model"] as? String,"planner")
+            let packet=try XCTUnwrap(chats.last?["content"] as? String)
+            XCTAssertTrue(packet.contains("边缘较硬"))
+            XCTAssertFalse(packet.contains("data:image"))
+            if plans==1 {return try reply41(#"{"decision":{"action":"search","query":"nixeu","reason":"测试已关闭的检索"}}"#)}
+            if plans==2 {return try reply41(#"{"decision":{"action":"edit","base":1,"parameters":{"steps":-1},"reason":"越界"}}"#)}
+            return try reply41(#"{"decision":{"action":"pause","reason":"需确认目标"}}"#)
+        }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true)
+        for _ in 0..<400 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(visual,2,store.notice)
+        XCTAssertEqual(plans,3,store.notice)
+        XCTAssertEqual(images,1,store.notice)
+        XCTAssertEqual(store.matchingLab?.director?.searches.count,0)
+        XCTAssertEqual(store.matchingLab?.director?.events.last?.action,"暂停")
+        XCTAssertNil(store.matchingLab?.pending)
     }
 }

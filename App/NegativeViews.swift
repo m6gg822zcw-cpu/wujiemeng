@@ -6,6 +6,10 @@ struct NegativeWorkbenchEntry:View {
     @State private var open=false
     private var status:String {
         let value=store.settings.ucProfile
+        if store.newDirector {
+            guard value.enabled else {return "自主决策 · 停用"}
+            return value.autoTune ? "模型增删与调权":"仅保留锁定词"
+        }
         guard value.enabled else { return "旧版默认" }
         if store.settings.reproduction == .exact { return "原方复现 · 暂停对照" }
         return value.autoTune ? "自动对照 · 至多 \(value.maxTests) 张":"仅基础词"
@@ -57,16 +61,21 @@ struct NegativeManager:View {
         Section {
             Toggle("启用负面词配置",isOn:$store.settings.ucProfile.enabled)
             if profile.enabled {
-                Toggle("根据缺陷自动做对照",isOn:$store.settings.ucProfile.autoTune)
-                if profile.autoTune {
+                Toggle(store.newDirector ? "允许模型增删和调整权重":"根据缺陷自动做对照",isOn:$store.settings.ucProfile.autoTune)
+                if !store.newDirector && profile.autoTune {
                     Stepper("每个任务至多 \(profile.maxTests) 张",value:$store.settings.ucProfile.maxTests,in:1...3)
                 }
             }
         } footer: {
             VStack(alignment:.leading,spacing:5) {
                 if store.busy { Text("任务运行中，可查看配置和实测结果，结束后再编辑。").foregroundStyle(Theme.cyan) }
-                Text(profile.enabled ? "新任务按此配置组装，法典原方首测保留原文。已有配方不会被改写。" : "新建基准沿用旧版默认词，暂停负面词对照。")
-                if profile.enabled && profile.autoTune {
+                if store.newDirector {
+                    Text(profile.enabled ? "自主决策的新基准只带启用且锁定的词。允许调权时，模型可根据每张图的差异自由增删其他词，包括词库外的词。锁定词及权重始终保留。":"自主决策的新基准将负面词留空并关闭调整。")
+                    Text("本页开关也会影响原流程的基础词与缺陷对照。")
+                } else {
+                    Text(profile.enabled ? "新任务按此配置组装，法典原方首测保留原文。已有配方不会被改写。" : "新建基准沿用旧版默认词，暂停负面词对照。")
+                }
+                if !store.newDirector && profile.enabled && profile.autoTune {
                     Text("发现缺陷后才会尝试，每次只改一个词，沿用正面、主体、种子与参数。对照图计入原有生图上限。")
                     if store.settings.reproduction == .exact { Text("当前为原方复现，切换到渐进复现或深度融合即可测试负面词。").foregroundStyle(Theme.violet) }
                 }
@@ -82,7 +91,7 @@ private struct NegativePreview:View {
         let pending=store.matchingLab?.pending?.recipe
         let recipe=pending ?? store.recipe
         let prompt=recipe.flatMap { try? PromptBuilder.build($0,library:store.state.artists+(store.selectedLab?.options ?? [])) }
-        let baseline=NegativeEngine.baseline(profile:profile,positive:prompt ?? "")
+        let baseline=store.newDirector ? DirectorRecipe.baseNegative(store.settings):NegativeEngine.baseline(profile:profile,positive:prompt ?? "")
         Section("负面词预览") {
             if let recipe {
                 DisclosureGroup(pending == nil ? "当前配方原文":"当前待测配方") {
@@ -90,9 +99,9 @@ private struct NegativePreview:View {
                 }
             }
             VStack(alignment:.leading,spacing:6) {
-                Text(prompt == nil ? "新建基准 · 暂无正面词":"新建基准 · 已按当前正面词排除冲突").font(.caption).foregroundStyle(Theme.cyan)
+                Text(store.newDirector ? "自主决策 · 新建基准":prompt == nil ? "新建基准 · 暂无正面词":"新建基准 · 已按当前正面词排除冲突").font(.caption).foregroundStyle(Theme.cyan)
                 tokens(baseline)
-                if let prompt,profile.enabled {
+                if let prompt,profile.enabled,!store.newDirector {
                     let active=Set(NegativeEngine.baseRules(profile:profile,positive:prompt).map(\.id))
                     let skipped=profile.rules.filter { $0.enabled && ($0.locked || $0.issue==nil) && !active.contains($0.id) }
                     if !skipped.isEmpty {
@@ -133,7 +142,7 @@ private struct NegativeGroupList:View {
                     Label("添加负面词",systemImage:"plus")
                 }.disabled(store.busy || store.settings.ucProfile.rules.count>=64)
             } footer: {
-                Text("点词条可编辑、锁定或删除。锁定后保留启用状态，已启用的锁定词进入新基准，遇到正面冲突仍会跳过。")
+                Text(store.newDirector ? "点词条可编辑、锁定或删除。先启用再锁定，可保留该词和权重。":"点词条可编辑、锁定或删除。锁定后保留启用状态，已启用的锁定词进入新基准，遇到正面冲突仍会跳过。")
             }
         }.navigationTitle(group.rawValue)
             .toolbar {

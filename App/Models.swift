@@ -50,6 +50,9 @@ struct Settings: Codable, Equatable {
     var previousTokenLimit:Int?
     var reproduction:Reproduction?
     var styleFirst:Bool?
+    var autonomous:Bool?
+    var directorAtlas:Bool?
+    var directorCanSearch:Bool { AtlasRoute.allowed(self) && directorAtlas != false }
     var tokenField = "max_tokens"
     var sendParallelToolParameter = false
     var fixedOutputSize: Bool?
@@ -60,6 +63,7 @@ struct Settings: Codable, Equatable {
     var cfgRescale: Double?
     var scale = 7.0
     var sampler = "k_euler_ancestral"
+    var noiseSchedule: String?
     var seed: UInt32 = 42
     var systemAddition = ""
     // With the official service each generation is manually initiated.
@@ -123,7 +127,17 @@ struct GenerationParameters: Codable, Equatable {
     var sampler: String
     var seed: UInt32
     var rescale: Double? = nil
+    var noiseSchedule: String? = nil
     static let samplers = ["k_euler_ancestral", "k_euler", "k_dpmpp_2m", "k_dpmpp_sde", "k_dpmpp_2m_sde", "k_dpmpp_2s_ancestral"]
+    static let defaultNoise = "karras"
+    static let noiseSchedules = ["karras", "native", "exponential", "polyexponential"]
+
+    // Store effective defaults so a later change in the settings pane cannot
+    // change the saved trial, including on a second-seed confirmation.
+    static func snapshot(_ s: Settings) -> Self {
+        Self(width:s.width,height:s.height,steps:s.steps,scale:s.scale,sampler:s.sampler,
+             seed:s.seed,rescale:s.cfgRescale ?? 0,noiseSchedule:s.noiseSchedule ?? defaultNoise)
+    }
 
     func applying(to base: Settings) throws -> Settings {
         guard Self.samplers.contains(sampler) else { throw StudioError("采样器不支持") }
@@ -134,11 +148,15 @@ struct GenerationParameters: Codable, Equatable {
         value.scale = scale
         value.cfgRescale = rescale ?? base.cfgRescale
         value.sampler = sampler
+        value.noiseSchedule = noiseSchedule ?? base.noiseSchedule
         value.seed = seed
         _ = try NAIRequest.payload(prompt: "validation", negative: "", settings: value)
         return value
     }
-    var summary: String { "\(width) × \(height) · \(steps) 步 · CFG \(scale)\(rescale.map { " · Rescale " + String($0) } ?? "") · \(sampler) · seed \(seed)" }
+    var summary: String {
+        let adjustment = rescale.map { " · Rescale " + String($0) } ?? ""
+        return "\(width) × \(height) · \(steps) 步 · CFG \(scale)\(adjustment) · \(sampler) · \(noiseSchedule ?? Self.defaultNoise) · seed \(seed)"
+    }
 }
 
 struct TestImage: Codable, Identifiable {
@@ -282,6 +300,11 @@ enum NAIRequest {
             throw StudioError("尺寸须为 64 的倍数且不超过 2048；步数 1–50；CFG 0–10")
         }
         guard (0.0...1.0).contains(s.cfgRescale ?? 0) else { throw StudioError("CFG Rescale 须在 0 至 1 之间") }
+        let schedule = s.noiseSchedule ?? GenerationParameters.defaultNoise
+        guard GenerationParameters.samplers.contains(s.sampler),
+              GenerationParameters.noiseSchedules.contains(schedule) else {
+            throw StudioError("采样器或噪声调度不支持")
+        }
         let v5 = s.naiModel == Settings.full5
         guard v5 || s.naiModel.hasPrefix("nai-diffusion-4") else {
             throw StudioError("请选择 V5 Full、V4.5 或 V4")
@@ -301,7 +324,7 @@ enum NAIRequest {
                 "scale": s.scale, "sampler": s.sampler, "steps": s.steps,
                 "seed": s.seed, "n_samples": 1, "negative_prompt": negative,
                 "qualityToggle": false, "ucPreset": 0,
-                "dynamic_thresholding": false, "noise_schedule": "karras",
+                "dynamic_thresholding": false, "noise_schedule": schedule,
                 "legacy": false, "legacy_v3_extend": false, "cfg_rescale": s.cfgRescale ?? 0.0,
                 "v4_prompt": positive, "v4_negative_prompt": negativeV4
             ] as [String: Any]

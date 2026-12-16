@@ -208,3 +208,29 @@ extension LifecycleUITests {
         XCTAssertTrue(app.buttons["generationSize"].waitForExistence(timeout:12))
     }
 }
+
+extension LifecycleUITests {
+    @MainActor func testDirector60ControlsOpenWithoutStartingTask() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        app.launch()
+        defer {app.terminate()}
+        XCTAssertTrue(app.staticTexts["反推工坊"].waitForExistence(timeout:20))
+        let button=app.buttons["director-settings"]
+        XCTAssertTrue(button.waitForExistence(timeout:10))
+        if !button.isHittable {app.swipeUp()}
+        button.tap()
+        let close=app.buttons["director-settings-close"]
+        XCTAssertTrue(close.waitForExistence(timeout:10),app.debugDescription)
+        for target in ["director-search","director-parameters","director-size-lock"] {
+            let field=app.descendants(matching:.any).matching(identifier:target).firstMatch
+            if !field.waitForExistence(timeout:4) {app.swipeUp()}
+            XCTAssertTrue(field.waitForExistence(timeout:6),app.debugDescription)
+        }
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout:8))
+        XCTAssertTrue(app.buttons["开始反推"].exists)
+        XCTAssertFalse(app.buttons["确认测一张"].exists)
+    }
+}

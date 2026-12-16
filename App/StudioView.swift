@@ -266,8 +266,10 @@ struct Workbench: View {
                     sceneDescription=""
                 }.disabled(store.busy || loadingPhoto)
                 if let run=store.matchingLab {
-                    AtlasPanel(store:store,agent:agent,browser:agent.browser,run:run)
-                    Divider()
+                    if !run.usesDirector {
+                        AtlasPanel(store:store,agent:agent,browser:agent.browser,run:run)
+                        Divider()
+                    }
                     ExperimentPanel(store:store,agent:agent,run:run)
                 }
                 Divider()
@@ -334,7 +336,13 @@ struct Workbench: View {
                 .confirmationDialog("新建独立试验并重新生成内容基准？旧配方、图片和已保存的进度都会保留。",isPresented:$restart) {
                     Button("新建试验") { agent.start(supplementaryReferences:extraImages,progressive:true) }
                 }
-                if store.reference != nil {
+                if store.newDirector && store.reference != nil {
+                    Text("先测主体基准。模型对比每张实测图与原图，再决定如何调整正负面词、画师组合或参数。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if store.newDirector && !(store.settings.evo.visualFirst) {
+                    Text("上传参考图可开启逐图复盘。仅填写描述时沿用文字创作流程。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if store.reference != nil {
                     Text(store.newStyleFirst ? "先校正构图，再单独测试画风词。每次只加一位画师，倒退就回退，最后换种子复测。":"基准图与画风检索同步进行。先校正构图，再测完整配方并逐项调整。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -352,7 +360,7 @@ struct Workbench: View {
                 NegativeWorkbenchEntry(store:store)
                 Divider()
                 DisclosureGroup("高级设置与资料来源") {
-                    ArtistModePicker(store:store)
+                    if !store.newDirector { ArtistModePicker(store:store) }
                     DreamEntry(title:"查看资料库",symbol:"books.vertical",value:"检索与学习") { store.tab=6 }
                 }.font(.subheadline)
                 if let current = store.recipe, !agent.progressive {
@@ -765,7 +773,7 @@ struct RecipePane: View {
                 }
                 if store.state.recipes.isEmpty {
                     ContentUnavailableView("第一份画风，等你调配", systemImage: "paintpalette",
-                                           description: Text("上传参考图，描述需求，让模型从法典开始寻找。"))
+                                           description: Text("在工坊上传参考图，或打开创作页自己组合画师。"))
                 }
                 ForEach(store.state.recipes) { recipe in
                     if batch.active {

@@ -2,13 +2,13 @@ import Foundation
 
 extension LabRun {
     var usesStyleFirst:Bool {
-        styleFirst==true && strategy == .progressive && priority==nil && pinned==nil && workingID==nil
+        !usesDirector && styleFirst==true && strategy == .progressive && priority==nil && pinned==nil && workingID==nil
     }
 }
 
 extension StudioStore {
     var newStyleFirst:Bool {
-        (settings.styleFirst ?? true) && (settings.reproduction ?? .progressive) == .progressive && preferredFormula==nil
+        !newDirector && (settings.styleFirst ?? true) && (settings.reproduction ?? .progressive) == .progressive && preferredFormula==nil
     }
 
     // The first image of a sequence is pure technique. An artist trial can
