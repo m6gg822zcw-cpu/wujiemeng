@@ -615,6 +615,8 @@ extension LabRun {
         mark(current,"当前轮次")
         mark(baseline,"基准图")
         mark(styleAnchor,"纯画风词基准")
+        mark(pending?.directorParent,"自主调整依据")
+        mark(director?.cursor,"自主复盘依据")
         mark(pending?.styleParent,"画师对照依据")
         mark(pending?.sourceTrial,"调整依据")
         mark(pending?.negativeEdit?.anchor,"负面词对照原图")

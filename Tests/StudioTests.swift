@@ -7618,7 +7618,7 @@ extension StudioTests {
 
     func testDirector60MalformedAndConflictingProposals() throws {
         let base=Recipe(name:"验证",artists:[],scene:"blue coat",style:"",negative:"",analysis:"")
-        for style in ["1.20::open","{unfinished","1.30::artist:embedded::","watercolor,,ink","https://example.org","(pencil:1.2)"] {
+        for style in ["1.20::nixeu::","1.20::open","{unfinished","1.30::artist:embedded::","watercolor,,ink","https://example.org","(pencil:1.2)"] {
             XCTAssertThrowsError(try DirectorRecipe.apply(base,style:style,negative:nil,artists:nil,library:[],locked:[],settings:Settings()))
         }
         for term in ["1.2::unfinished", "blue_coat", "[rice paper]", "1.3::ink, lost edges::"] {

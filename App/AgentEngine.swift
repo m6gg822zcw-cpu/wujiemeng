@@ -4544,6 +4544,15 @@ extension AgentEngine {
                   let index=store.state.images.firstIndex(where:{$0.id==first.id}) else {
                 throw StudioError("复测与首张记录不匹配，保留图片，未定稿")
             }
+            if run.usesDirector {
+                var measured=GenerationParameters.snapshot(test.settings)
+                measured.seed=first.seed
+                guard step.directorParent==first.id,first.recipe.scene==test.recipe.scene,
+                      first.recipe.parameters==measured,
+                      DirectorRequest.valid(first,run:run,key:previous.key,library:store.state.artists,settings:s) else {
+                    throw StudioError("复测首图或参数已变化，实测图已保存，未定稿")
+                }
+            }
             run.testedSeed.insert(previous.key)
             if grade.passed && grade.aligned(previous.grade) {
                 store.state.images[index].trial?.kept=true
@@ -5761,11 +5770,15 @@ extension AgentEngine {
                     store.checkpoint(run)
                     let answer=try await directorSearch(query,run:&run,photo:original,settings:s)
                     try ensureRun(s)
-                    run.director?.searches.append(canonical)
                     run.director?.findings.append(String(answer.prefix(4300)))
                     if let count=run.director?.findings.count,count>5 {run.director?.findings.removeFirst(count-5)}
                     let report=(try? JSONSerialization.jsonObject(with:Data(answer.utf8))) as? [String:Any]
                     let n=(report?["visuallySelected"] as? [Any])?.count ?? 0
+                    // Allow a node or budget outage to be retried on a later turn.
+                    let failures=(report?["failedRoutes"] as? [String]) ?? []
+                    if report?["searched"] as? Bool == true && (failures.isEmpty || n>0) {
+                        run.director?.searches.append(canonical)
+                    }
                     let result=report?["searched"] as? Bool == true ? "样图对照选出 \(n) 组候选":(report?["notice"] as? String ?? "未获得可用结果")
                     run.director?.feedback=result+"。根据原图差异自主决定下一步。"
                     if let i=run.director?.events.indices.last { run.director?.events[i].result=result }

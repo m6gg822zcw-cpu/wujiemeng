@@ -46,6 +46,10 @@ enum DirectorRecipe {
         }
         for token in tokens(text) {
             guard token.rangeOfCharacter(from:.alphanumerics) != nil else {throw StudioError(field+"含有空标签")}
+            if !negative,FusionNames.known.contains(PromptBuilder.artistKey(token)),
+               !PaintTerm.all.contains(where:{StyleFilter.core($0.word)==StyleFilter.core(token)}) {
+                throw StudioError("已识别出画师名，请改用 artists 字段")
+            }
             if token.contains(":") {
                 guard negative,token.lowercased().hasPrefix("artist:"),FusionNames.clean(token) != nil else {
                     throw StudioError(field+"只能使用 NAI 权重，正面画师请放入画师列表")
