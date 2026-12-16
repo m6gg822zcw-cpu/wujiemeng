@@ -582,8 +582,39 @@ extension StudioStore {
         }
     }
 
+    // Store the corrected checkpoint and non-delivery outcome together.
+    // A delayed response from a previous attempt must not free a later one.
+    func recordNonDelivery(_ receipt:UUID,failure:GenerationFailure,progress:LabRun?=nil) async throws {
+        let sink=try generationSink()
+        guard let records=state.generationReceipts,
+              let i=records.firstIndex(where:{$0.id==receipt}),
+              records[i].status == .awaitingResponse,records[i].image==nil,
+              records.first(where:{$0.job==records[i].job})?.id==receipt else {
+            throw StudioError("生图回执已变化，已保留当前进度，请核对任务记录。")
+        }
+        var snapshot=state
+        if let progress {
+            guard progress.id==records[i].job,let current=state.lab,current.id==progress.id,
+                  current.pending?.key==progress.pending?.key,
+                  current.bench?.pending?.id==progress.bench?.pending?.id,
+                  current.pending?.image==progress.pending?.image,
+                  current.bench?.pending?.image==progress.bench?.pending?.image,
+                  current.blocked,!progress.blocked else {
+                throw StudioError("待处理请求已变化，未覆盖当前进度。")
+            }
+            snapshot.lab=progress
+        }
+        snapshot.generationReceipts?[i].status=failure.status
+        snapshot.generationReceipts?[i].failureCode=failure.code
+        state=snapshot
+        do {try await sink.commitGeneration(snapshot)}
+        catch {
+            throw StudioError(failure.localizedDescription+"。恢复记录未写入磁盘，请检查可用空间并保留当前画面。")
+        }
+    }
+
     func recordDelivery(_ receipt:UUID,image:UUID?) async throws {
-        guard let i=state.generationReceipts?.firstIndex(where:{$0.id==receipt}) else {
+        guard let i=state.generationReceipts?.firstIndex(where:{$0.id==receipt && $0.status == .awaitingResponse}) else {
             throw StudioError("无法关联本次出图记录，已暂停。请检查画廊，勿重复提交。")
         }
         state.generationReceipts?[i].status = .delivered

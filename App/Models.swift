@@ -194,14 +194,16 @@ struct RunLog: Codable, Identifiable {
     var text: String
 }
 
-// One receipt per paid image. No key, address, raw prompt or source image.
+// One receipt per submission attempt. Old awaitingResponse records remain
+// unresolved after migration. Never infer delivery from age or connectivity.
 struct GenerationReceipt: Codable, Identifiable {
-    enum Status: String, Codable { case awaitingResponse, delivered }
+    enum Status: String, Codable { case awaitingResponse, delivered, notSubmitted, rejected }
     var id=UUID()
     let job:UUID
     let digest:String
     var status:Status = .awaitingResponse
     var image:UUID?
+    var failureCode:Int?
     var createdAt=Date()
 }
 

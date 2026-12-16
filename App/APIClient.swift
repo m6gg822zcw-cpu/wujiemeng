@@ -2,6 +2,80 @@ import Foundation
 import UIKit
 import ImageIO
 
+/// Only failures with positive evidence of non-delivery release a paid
+/// submission. Timeouts, lost connections, 5xx, invalid ZIPs and a cancelled
+/// in-flight request never enter this type. No response body is persisted.
+struct GenerationFailure: LocalizedError {
+    let status:GenerationReceipt.Status
+    let code:Int?
+    let retryWhenOnline:Bool
+    private let detail:String
+
+    var errorDescription:String? {
+        (status == .rejected ? "生图服务已拒绝 · " : "生图未提交 · ") + detail
+    }
+
+    static func beforeRequest(_ issue:Error)->Self {
+        let message = issue is CancellationError ? "请求发出前已暂停" :
+            (issue as? StudioError)?.message ?? "无法准备请求，请检查生图设置"
+        return Self(status:.notSubmitted,code:nil,retryWhenOnline:false,detail:message)
+    }
+
+    static func offline(_ issue:URLError)->Self? {
+        switch issue.code {
+        case .notConnectedToInternet,.cannotFindHost,.dnsLookupFailed,.cannotConnectToHost:
+            return Self(status:.notSubmitted,code:issue.code.rawValue,
+                        retryWhenOnline:issue.code == .notConnectedToInternet,
+                        detail:"未能连接生图服务，请检查网络和接口地址。")
+        default:return nil
+        }
+    }
+
+    static func rejection(_ code:Int,fields:[String:Any],message:String)->Self? {
+        // 408, 409 and gateway failures can refer to an existing paid job.
+        guard [400,401,402,403,404,405,406,411,413,414,415,422,429].contains(code) else {return nil}
+        let signals=["task_id","job_id","taskId","jobId","image","images","artifacts","result","url"]
+        for row in [fields,fields["data"] as? [String:Any] ?? [:],fields["error"] as? [String:Any] ?? [:]] {
+            if signals.contains(where:{row[$0] != nil && !(row[$0] is NSNull)}) {return nil}
+            if let state=row["status"] as? String,
+               ["pending","accepted","queued","processing","in_progress","completed"].contains(state.lowercased()) {return nil}
+        }
+        return Self(status:.rejected,code:code,retryWhenOnline:false,detail:message)
+    }
+}
+
+// A DNS/offline error after redirecting or uploading could describe a
+// subsequent hop. Observe transport progress individually for each image.
+private final class GenerationTransfer:NSObject,URLSessionTaskDelegate,@unchecked Sendable {
+    private let lock=NSLock()
+    private var measured=false
+    private var uploaded=false
+    private var redirected=false
+
+    var mayHaveSent:Bool {
+        lock.lock();defer{lock.unlock()}
+        // Missing or delayed metrics are inconclusive, even when an error
+        // describes the device's current connectivity.
+        return !measured || uploaded || redirected
+    }
+    var changedRoute:Bool {
+        lock.lock();defer{lock.unlock()}
+        return redirected
+    }
+    func urlSession(_ session:URLSession,task:URLSessionTask,
+                    didSendBodyData bytesSent:Int64,totalBytesSent:Int64,totalBytesExpectedToSend:Int64) {
+        if totalBytesSent>0 {lock.lock();uploaded=true;lock.unlock()}
+    }
+    func urlSession(_ session:URLSession,task:URLSessionTask,didFinishCollecting metrics:URLSessionTaskMetrics) {
+        lock.lock();defer{lock.unlock()}
+        measured=true
+        if metrics.redirectCount>0 { redirected=true }
+        if task.countOfBytesSent>0 || metrics.transactionMetrics.contains(where:{
+            $0.countOfRequestBodyBytesSent>0 || $0.countOfRequestHeaderBytesSent>0 || $0.response != nil
+        }) {uploaded=true}
+    }
+}
+
 final class APIClient {
     let usage = UsageMeter()
     private let session: URLSession
@@ -14,20 +88,35 @@ final class APIClient {
     private func request(url: URL, key: String, body: [String: Any]?, estimate:Int = 0, auxiliary:Bool = false) async throws -> Data {
         var req = URLRequest(url: url)
         let generation = url.path.hasSuffix("/generate-image")
-        if generation { req.setValue("application/zip", forHTTPHeaderField: "Accept") }
-        req.timeoutInterval = 180
-        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard key.rangeOfCharacter(from: .controlCharacters) == nil else { throw StudioError("密钥中有换行或控制符，请重新粘贴") }
-        req.setValue("Bearer \(key.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        if let body {
-            guard JSONSerialization.isValidJSONObject(body) else { throw StudioError("请求包含无效参数") }
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        do {
+            if generation { req.setValue("application/zip", forHTTPHeaderField: "Accept") }
+            req.timeoutInterval = 180
+            let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard key.rangeOfCharacter(from: .controlCharacters) == nil else { throw StudioError("密钥中有换行或控制符，请重新粘贴") }
+            req.setValue("Bearer \(key.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+            if let body {
+                guard JSONSerialization.isValidJSONObject(body) else { throw StudioError("请求包含无效参数") }
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+            }
+            try Task.checkCancellation()
+            if body != nil { try usage.reserve(image:generation,auxiliary:auxiliary,estimate:estimate) }
+        } catch {
+            if generation {throw GenerationFailure.beforeRequest(error)}
+            throw error
         }
-        try Task.checkCancellation()
-        if body != nil { try usage.reserve(image:generation,auxiliary:auxiliary,estimate:estimate) }
-        let (file, response) = try await session.download(for: req)
+        let transfer=generation ? GenerationTransfer():nil
+        let file:URL,response:URLResponse
+        do {
+            (file,response)=try await session.download(for:req,delegate:transfer)
+        } catch let issue as URLError {
+            if let transfer,!transfer.mayHaveSent,let failure=GenerationFailure.offline(issue) {
+                usage.releaseUnsentImage()
+                throw failure
+            }
+            throw issue
+        }
         defer { try? FileManager.default.removeItem(at: file) }
         guard let http = response as? HTTPURLResponse else { throw StudioError("没有收到 HTTP 响应") }
         guard (200...299).contains(http.statusCode) else {
@@ -38,7 +127,12 @@ final class APIClient {
                    let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
                     fields = object
                 }
-                throw StudioError("HTTP \(http.statusCode) · " + ZipImage.failure(fields, httpStatus: http.statusCode).message)
+                let message="HTTP \(http.statusCode) · " + ZipImage.failure(fields, httpStatus:http.statusCode).message
+                if http.url==url,transfer?.changedRoute==false,
+                   let refusal=GenerationFailure.rejection(http.statusCode,fields:fields,message:message) {
+                    throw refusal
+                }
+                throw StudioError(message)
             }
             // Do not expose provider response bodies, which can echo keys or the full request.
             throw StudioError("API 返回 HTTP \(http.statusCode)。检查地址、密钥、模型、额度与参数。")
@@ -106,10 +200,15 @@ final class APIClient {
         return message
     }
     func generate(prompt: String, negative: String, settings: Settings, key: String) async throws -> Data {
-        guard !key.isEmpty else { throw StudioError("请先设置 NAI Persistent API Token") }
-        let data = try await request(
-            url: APIURL.endpoint(settings.naiBase, path: "ai/generate-image"),
-            key: key, body: NAIRequest.payload(prompt: prompt, negative: negative, settings: settings))
+        let url:URL,body:[String:Any]
+        do {
+            guard !key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+                throw StudioError("请先设置 NAI Persistent API Token")
+            }
+            url=try APIURL.endpoint(settings.naiBase,path:"ai/generate-image")
+            body=try NAIRequest.payload(prompt:prompt,negative:negative,settings:settings)
+        } catch {throw GenerationFailure.beforeRequest(error)}
+        let data=try await request(url:url,key:key,body:body)
         // Never retry a generation request automatically: timeouts can still have consumed credits.
         return try ZipImage.extract(data)
     }
@@ -206,6 +305,10 @@ final class UsageMeter: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard image || budget<=0 || primary+other<budget else { throw StudioError("本次模型请求已达到自定义预算") }
         count(image,auxiliary,estimate)
+    }
+    fileprivate func releaseUnsentImage() {
+        lock.lock();defer{lock.unlock()}
+        images=max(0,images-1)
     }
     private func count(_ image:Bool,_ auxiliary:Bool,_ estimate:Int) {
         if image { images+=1 } else if auxiliary { other+=1 } else { primary+=1; self.estimate+=estimate }

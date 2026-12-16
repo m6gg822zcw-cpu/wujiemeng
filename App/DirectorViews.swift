@@ -56,7 +56,7 @@ struct DirectorSettings:View {
     var body:some View {
         Form {
             Section {
-                Text("在渐进复现中上传原图，模型会先看基准图与原图的差别。之后每次测图都能重新选择画风词、画师组合、负面词和参数，也可以回到较早的配方。")
+                Text("模型将实测图与原图对照，可调词、换画师、改参数或回看历史图片。模型根据画面差异选出最佳轮次，自主决定是否换种子复测、继续调整或定稿。")
                 Text("指定基底、原方复现与深度融合仍使用原流程。切换决策模式只影响新任务。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -68,7 +68,13 @@ struct DirectorSettings:View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             } header: {Text("资料来源")} footer: {
-                Text("开启后，模型可针对具体差异查找画师或画风组。关闭后仍可用模型提出的画师和画风词。")
+                if store.settings.evo.atlasOnly {
+                    Text(store.settings.directorCanSearch
+                         ? "「法典视觉」仅允许使用本任务从法典样图中选出的画师。模型也可只使用画风词。"
+                         : "「法典视觉」限制画师来源。检索已关闭，只能使用已选出的法典画师或纯画风词。")
+                } else {
+                    Text("开启后，模型可以选择检索渠道和页码。关闭后仍可自行组合画师和画风词。")
+                }
             }
             Section {
                 NavigationLink {NegativeManager(store:store)} label:{
@@ -124,6 +130,10 @@ struct DirectorMonitor:View {
         if live,let active=agent.atlasReport,active.runID==run.id {return active}
         return run.atlas
     }
+    private var reviewed:TestImage? {
+        let id=run.finished ? run.best:run.history.last
+        return store.labImage(id)
+    }
 
     var body:some View {
         VStack(alignment:.leading,spacing:9) {
@@ -141,6 +151,10 @@ struct DirectorMonitor:View {
                 Text("首张基准图复盘后显示画面差异与调整依据。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            if let reviewed,let trial=reviewed.trial,trial.run==run.id,
+               let round=run.directorIndex(reviewed.id),let focus=trial.grade.focus,!focus.isEmpty {
+                DirectorFocusRows(title:"第 \(round) 轮 · 模型评分依据",measures:focus)
+            }
             if live {
                 Text(agent.stage).font(.caption.bold()).foregroundStyle(Theme.cyan)
                     .accessibilityIdentifier("director-live-stage")
@@ -157,6 +171,25 @@ struct DirectorMonitor:View {
         }.sheet(isPresented:$archive) {
             DirectorHistory(store:store,fallback:run)
         }
+    }
+}
+
+private struct DirectorFocusRows:View {
+    let title:String
+    let measures:[DirectorMeasure]
+    var body:some View {
+        DisclosureGroup(title) {
+            ForEach(measures.indices,id:\.self) { i in
+                let row=measures[i]
+                HStack(alignment:.firstTextBaseline,spacing:8) {
+                    Text(verbatim:row.title).frame(maxWidth:.infinity,alignment:.leading)
+                    Text(String(format:"%.2f 分",row.score)).foregroundStyle(Theme.cyan)
+                    Text(String(format:"权重 %.5g",row.weight))
+                        .foregroundStyle(.secondary)
+                }
+                .monospacedDigit().padding(.vertical,2)
+            }
+        }.font(.footnote)
     }
 }
 
@@ -197,8 +230,16 @@ private struct DirectorHistory:View {
                         if let grade=image.trial?.grade {
                             HStack {
                                 GalleryImage(name:image.file,limit:150).frame(width:44,height:58)
-                                Text("内容 \(grade.structure) · 画风 \(grade.match)")
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                VStack(alignment:.leading,spacing:3) {
+                                    Text(grade.directorScore).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    if run.best==id {
+                                        Text(run.finished && run.director?.finalChoice==id ? "模型定稿所选轮次":"当前最佳")
+                                            .font(.caption.bold()).foregroundStyle(Theme.cyan)
+                                    }
+                                }
+                            }
+                            if let focus=grade.focus,!focus.isEmpty {
+                                DirectorFocusRows(title:"模型评分依据",measures:focus)
                             }
                         }
                         RequestDetails(recipe:image.recipe,prompt:image.prompt,negative:image.negative)

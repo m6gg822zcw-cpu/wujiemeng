@@ -23,12 +23,17 @@ struct DirectorDecision:Codable {
     var negative:String?=nil
     var artists:[DirectorArtist]?=nil
     var parameters:DirectorParameters?=nil
+    // base is a branch to explore. The best measured result is a separate
+    // choice, so a temporary experiment need not replace the saved recipe.
+    var winner:Int?=nil
+    var route:String?=nil
+    var page:Int?=nil
 
     static func decode(_ data:Data)throws->Self {
         let invalid=StudioError("请给出有效 decision，包含 action 和简短的 reason")
         guard data.count<=120000,let body=try JSONSerialization.jsonObject(with:data) as? [String:Any],
               let raw=body["decision"] as? [String:Any] else {throw invalid}
-        let names:Set<String>=["action","reason","base","query","scene","style","negative","artists","parameters"]
+        let names:Set<String>=["action","reason","base","query","scene","style","negative","artists","parameters","winner","route","page"]
         guard Set(raw.keys).isSubset(of:names) else {throw StudioError("decision 含有不支持的字段，请按约定返回")}
         if let p=raw["parameters"] as? [String:Any] {
             let keys:Set<String>=["width","height","steps","scale","rescale","sampler","noiseSchedule","seed"]
@@ -36,16 +41,23 @@ struct DirectorDecision:Codable {
         }
         let bytes=try JSONSerialization.data(withJSONObject:raw)
         guard var decision=try? JSONDecoder().decode(Self.self,from:bytes),
-              ["edit","confirm","search","pause"].contains(decision.action),
+              ["edit","confirm","search","pause","inspect","finish"].contains(decision.action),
+              (decision.base ?? 1)>0,(decision.winner ?? 1)>0,
               !decision.reason.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
               decision.reason.count<=600 else {throw invalid}
+        if decision.action=="inspect",decision.base==nil {throw StudioError("查看历史图须指定 base 轮次")}
+        if decision.action=="finish" {
+            guard let selected=decision.winner ?? decision.base,decision.base==nil || decision.base==selected else {
+                throw StudioError("定稿须指定同一实测轮次的 winner 或 base")
+            }
+        }
         if decision.action != "edit" {
             guard decision.style==nil,decision.scene==nil,decision.negative==nil,decision.artists==nil else {
                 throw StudioError("本次动作不能同时改配方。请单独提交 edit")
             }
             if let p=decision.parameters {
                 guard decision.action=="confirm",p==DirectorParameters(seed:p.seed) else {
-                    throw StudioError("复测只允许使用不同种子，检索和暂停不能调参")
+                    throw StudioError("复测只允许更换种子，其他非生图动作不能调参")
                 }
             }
         }
@@ -54,8 +66,13 @@ struct DirectorDecision:Codable {
             guard (1...100).contains(q.count),!q.contains("://"),q.rangeOfCharacter(from:.controlCharacters)==nil else {
                 throw StudioError("请提交单个画师名或绘画技法")
             }
+            guard ["both","native","web"].contains(decision.route ?? "both"),(1...100).contains(decision.page ?? 1) else {
+                throw StudioError("检索 route 可选 both、native、web，page 为 1 到 100 的整数")
+            }
             decision.query=q
-        } else if decision.query != nil {throw StudioError("只在 search 时提供 query")}
+        } else if decision.query != nil || decision.route != nil || decision.page != nil {
+            throw StudioError("只在 search 时提供 query、route 和 page")
+        }
         return decision
     }
 }
@@ -67,6 +84,10 @@ struct DirectorState:Codable {
     var feedback=""
     var searches=[String]()
     var findings=[String]()
+    var inspected:[Int]?
+    var initial:DirectorDecision?
+    // Older dual-seed auto-completions have no explicit model selection.
+    var finalChoice:UUID?
     mutating func add(_ event:DirectorEvent) {
         events.append(event)
         if events.count>150 {events.removeFirst(events.count-150)}
@@ -80,7 +101,7 @@ extension LabRun {
         return index+1
     }
     func directorOrigin(_ decision:DirectorDecision)throws->UUID {
-        if let base=decision.base {
+        if let base=decision.base ?? decision.winner {
             guard base>0,base<=history.count else {throw StudioError("base 必须是本任务实际存在的轮次号")}
             return history[base-1]
         }
@@ -121,8 +142,17 @@ enum DirectorRequest {
         draft.name="自主复现 · "+String(run.scene.prefix(22))
         draft.negative=DirectorRecipe.baseNegative(s)
         draft.parameters=GenerationParameters.snapshot(s)
+        if let first=run.director?.initial {
+            guard first.action=="edit",first.artists?.isEmpty != false,first.scene==nil,
+                  first.base==nil,first.winner==nil else {throw StudioError("首次画风试验不能引用未测试的历史或画师")}
+            draft=try DirectorRecipe.apply(draft,style:first.style,negative:first.negative,artists:nil,
+                library:[],locked:[],settings:s).recipe
+            draft.parameters=try (first.parameters ?? DirectorParameters()).resolve(GenerationParameters.snapshot(s),settings:s)
+            draft.analysis=first.reason
+        }
         let digest=try key(draft,library:[],settings:s)
-        return LabStep(recipe:draft,label:"主体基准 · 不加画师和画风词",kind:"baseline",key:digest)
+        let label=draft.style.isEmpty ? "主体基准":"画风基准 · "+String(draft.style.prefix(65))
+        return LabStep(recipe:draft,label:label,kind:"baseline",key:digest)
     }
 
     static func change(_ before:Recipe,_ after:Recipe,library:[ArtistRecord])->String {
@@ -150,13 +180,13 @@ extension StudioStore {
     var newDirector:Bool {
         settings.autonomous != false && (settings.reproduction ?? .progressive) == .progressive && preferredFormula==nil
     }
-    func directorTrial(_ id:UUID,run:LabRun,settings s:Settings)throws->TestImage {
+    func directorTrial(_ id:UUID,run:LabRun,settings s:Settings,inspectOnly:Bool=false)throws->TestImage {
         guard let image=labImage(id),run.history.contains(id),let trial=image.trial,trial.run==run.id,
-              trial.grade.valid,run.keys.contains(trial.key),
+              trial.grade.directorValid,run.keys.contains(trial.key),
               DirectorRequest.valid(image,run:run,key:trial.key,library:state.artists,settings:s) else {
             throw StudioError("该轮实测记录已变化，请选择本任务仍可用的轮次")
         }
-        if !run.locked.isEmpty {
+        if !inspectOnly && !run.locked.isEmpty {
             guard let best=labImage(run.best) else {throw StudioError("缺少锁定画师的依据")}
             for key in run.locked {
                 guard let index=best.recipe.artists.firstIndex(where:{$0.id==key}),image.recipe.artists.indices.contains(index),
@@ -167,6 +197,84 @@ extension StudioStore {
             }
         }
         return image
+    }
+
+    // Selection is a reference to an immutable measured image. Even after
+    // reconnecting, it cannot smuggle a new recipe into the saved winner.
+    private func directorCandidate(_ id:UUID,run:LabRun,settings s:Settings)throws->TestImage {
+        let image=try directorTrial(id,run:run,settings:s)
+        guard image.trial?.grade.severe==false,let params=image.recipe.parameters else {
+            throw StudioError("已标记为严重失真的图不能选优或定稿，请改用其他实测图")
+        }
+        _=try DirectorParameters().resolve(params,settings:s)
+        let checked=try DirectorRecipe.apply(image.recipe,style:nil,negative:nil,artists:nil,
+            library:state.artists,locked:run.locked,settings:s)
+        guard checked.recipe.negative==image.negative else {
+            throw StudioError("该轮与当前锁定的负面词不符，请重新调整并实测")
+        }
+        if s.evo.atlasOnly {
+            let allowed=AgentEngine.directorPermitted(run,model:s.naiModel)
+            for pick in image.recipe.artists {
+                guard let artist=state.artists.first(where:{$0.id==pick.id}),
+                      allowed.contains(PromptBuilder.artistKey(pick.outputTag ?? artist.tag)) else {
+                    throw StudioError("该轮含当前法典来源设置不允许的画师")
+                }
+            }
+        }
+        return image
+    }
+
+    func applyDirectorSelection(_ choice:DirectorDecision,run:inout LabRun,settings s:Settings)throws {
+        let finish=choice.action=="finish"
+        guard finish || choice.winner != nil else {return}
+        guard run.usesDirector,!run.finished,!run.blocked,run.pending==nil,run.needsRollback != true,
+              let number=choice.winner ?? choice.base,number>0,number<=run.history.count,
+              !finish || choice.base==nil || choice.base==number else {
+            throw StudioError("只能选择本任务已复盘的实测轮次，定稿须指向唯一轮次")
+        }
+        let image=try directorCandidate(run.history[number-1],run:run,settings:s)
+        guard let trial=image.trial,let index=state.images.firstIndex(where:{$0.id==image.id}) else {
+            throw StudioError("所选轮次未完成复盘")
+        }
+        if !finish && image.id==run.best && trial.kept {return}
+        var next=run
+        next.best=image.id
+        next.scene=image.recipe.scene
+        next.activeSeed=image.seed
+        next.misses=0
+        let action=finish ? "模型定稿":"模型选优"
+        let message=action+" · 第 \(number) 轮"
+        next.director?.finalChoice=finish ? image.id:nil
+        if finish {
+            next.finished=true
+            next.current=image.id
+            next.director?.cursor=image.id
+            next.director?.decision=nil
+            next.status=message
+            next.detail=trial.grade.reason
+            next.next="已保存最终配方"
+        }
+        next.director?.add(DirectorEvent(round:run.history.count,action:action,difference:trial.grade.reason,
+            reason:choice.reason,change:message,result:image.recipe.parameters?.summary ?? "",image:image.id))
+        // saveWinner queues a snapshot. Include both the new checkpoint and
+        // the reviewed trial in that same write, never an intermediate state.
+        let prior=state
+        state.images[index].trial?.kept=true
+        state.activate(next)
+        do {try saveWinner(next)}
+        catch {state=prior;throw error}
+        run=next
+    }
+
+    func directorFinalProof(_ draft:Recipe,run:LabRun)->Bool {
+        guard run.usesDirector,run.finished,run.pending==nil,run.needsRollback != true,
+              let id=run.director?.finalChoice,id==run.best,run.id==draft.id,
+              reference==nil || proofDigest==run.reference,
+              let image=try? directorCandidate(id,run:run,settings:settings),image.trial?.kept==true,
+              image.recipe.parameters==draft.parameters,image.recipe.targetImageModel==draft.targetImageModel,
+              image.negative==draft.negative,let key=image.trial?.key,
+              (try? DirectorRequest.key(draft,library:state.artists,settings:settings))==key else {return false}
+        return true
     }
 
     func directorProposal(_ decision:DirectorDecision,run:inout LabRun,settings s:Settings)throws->LabStep {
@@ -180,7 +288,7 @@ extension StudioStore {
         var additions=[ArtistRecord]()
         let confirm=decision.action=="confirm"
         if confirm {
-            guard grade.passed,parent.trial?.kind != "confirm" else {throw StudioError("所选轮次还未满足双种子复测条件")}
+            guard !grade.severe else {throw StudioError("该轮有严重失真，请先修正再复测")}
             var next=previous
             if let selected=decision.parameters?.seed {
                 guard s.automaticParameters != false,selected != previous.seed else {throw StudioError("请省略复测种子，或使用新种子")}
@@ -264,7 +372,7 @@ extension StudioStore {
         if step.kind=="confirm" {
             var other=params
             other.seed=before.seed
-            guard step.confirmationTarget==parent.id,parent.trial?.grade.passed==true,parent.trial?.kind != "confirm",
+            guard step.confirmationTarget==parent.id,parent.trial?.grade.severe==false,
                   other==before,params.seed != before.seed,parent.negative==draft.negative,parent.recipe.scene==draft.scene,
                   try PromptBuilder.build(draft,library:library)==parent.prompt else {
                 throw StudioError("复测须保持实测配方、参数与主体，只更换种子")
@@ -300,7 +408,9 @@ extension StudioStore {
             let names=state.artists.filter{overlap.contains($0.id)}.map(\.tag)
             let focus=String((names+common.sorted()).prefix(5).joined(separator:", ").prefix(150))
             let outcome=record.kept ? "保留":"未保留"
-            rows.append("\(focus) · \(parameters.summary) · \(outcome) · 画风 \(record.grade.match) · 内容 \(record.grade.structure)")
+            let measures=record.grade.focus?.prefix(4).map(\.title).joined(separator:"、") ?? ""
+            let labels=measures.isEmpty ? "":" · "+measures
+            rows.append("\(focus) · \(parameters.summary) · \(outcome) · \(record.grade.directorScore)"+labels)
             seen.insert(ref)
             if rows.count>=4 {break}
         }

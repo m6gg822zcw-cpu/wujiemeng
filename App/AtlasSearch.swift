@@ -172,7 +172,7 @@ struct AtlasDecision {
     let indexes:[Int]
     let reason:String
     let valid:Bool
-    static func decode(_ text:String,count:Int)->Self {
+    static func decode(_ text:String,count:Int,limit:Int=2)->Self {
         let bad=Self(indexes:[],reason:"选图格式异常，未确认匹配结果",valid:false)
         guard count>0,let root=try? JSONSerialization.jsonObject(with:Data(text.utf8)) else {return bad}
         let items:[Any]
@@ -185,11 +185,12 @@ struct AtlasDecision {
             items=array
         } else {return bad}
         var seen=Set<Int>(),indexes=[Int]()
-        var valid=items.count<=2
+        let maxPicks=max(0,min(count,limit))
+        var valid=items.count<=maxPicks
         for item in items {
             guard let number=item as? NSNumber,let n=ScoreInput.integer(number),
                   n>0,n<=count,seen.insert(n).inserted else {valid=false;continue}
-            if indexes.count<2 {indexes.append(n-1)}
+            if indexes.count<maxPicks {indexes.append(n-1)}
         }
         if reason.isEmpty {reason=valid ? (items.isEmpty ? "确认无匹配":"模型未提供具体理由"):"样图编号异常"}
         return Self(indexes:indexes,reason:reason,valid:valid)

@@ -63,6 +63,19 @@ extension TestImage {
 }
 
 extension StudioStore {
+    // An optional confirmation can use a different rubric. Report that another
+    // seed was tested without treating the two grades as comparable scores.
+    private func hasDirectorRepeat(_ winner:TestImage,run:LabRun)->Bool {
+        guard let id=winner.trial?.confirmation,id != winner.id,
+              let other=try? directorTrial(id,run:run,settings:settings,inspectOnly:true),
+              other.trial?.kind=="confirm",other.seed != winner.seed,
+              other.prompt==winner.prompt,other.negative==winner.negative,
+              other.recipe.scene==winner.recipe.scene,
+              var setup=other.recipe.parameters else {return false}
+        setup.seed=winner.seed
+        return setup==winner.recipe.parameters
+    }
+
     func proofLabel(_ draft:Recipe)->String {
         guard let text=try? PromptBuilder.build(draft,library:state.artists) else { return "配方待补全" }
         let tests=state.images.filter { $0.recipe.id==draft.id && $0.prompt==text && $0.negative==draft.negative }
@@ -72,6 +85,28 @@ extension StudioStore {
             guard let selected=try? params.applying(to:settings) else { return "草案 · 参数待检查" }
             active=selected
         } else { active=settings }
+        // A second seed is evidence, not authorization to finish a director run.
+        // Recheck the selected trial against the active recipe, even when other
+        // history entries sharing this prompt were independently verified.
+        if let run=state.progress(for:draft.id),run.usesDirector {
+            guard run.finished else {
+                if run.hasSavedReview {return "已存图 · 待复盘"}
+                if run.blocked {return "已暂停 · 待核对请求"}
+                return "已有实测 · 待模型决策"
+            }
+            guard let id=run.best,let winner=tests.first(where:{$0.id==id}) else {
+                return "已有实测 · 当前条件未验证"
+            }
+            let verifiedPair=labProof(winner,draft:draft,prompt:text,active:active)
+            if run.director?.finalChoice != nil {
+                guard directorFinalProof(draft,run:run) else {return "已有实测 · 当前条件未验证"}
+                if verifiedPair {return "双种子实测通过 · 模型定稿 · 最终配方"}
+                if hasDirectorRepeat(winner,run:run) {return "已换种子复测 · 模型定稿 · 最终配方"}
+                return "原图实测 · 模型定稿 · 最终配方"
+            }
+            // 6.0 checkpoints predate explicit model decisions.
+            return verifiedPair ? "双种子实测通过 · 最终配方":"保留实测配方 · 已结束"
+        }
         if tests.contains(where:{labProof($0,draft:draft,prompt:text,active:active)}) {
             return "双种子实测通过 · 最终配方"
         }

@@ -251,6 +251,13 @@ struct Workbench: View {
     private var hasExperiment:Bool {
         store.matchingLab != nil || (store.recipe != nil && store.selectedLab != nil)
     }
+    private func clearTransientInputs() {
+        selection=nil
+        extraSelection=[]
+        extraImages=[]
+        sceneDescription=""
+        photoProblem=nil
+    }
     private var generationDimensions:String { "\(store.settings.width) × \(store.settings.height)" }
     var body: some View {
         ScrollView {
@@ -259,18 +266,18 @@ struct Workbench: View {
                     .onGeometryChange(for:Bool.self) { proxy in
                         proxy.frame(in:.named("workbenchScroll")).maxY > 0
                     } action: { headerOnScreen=$0 }
-                UnfinishedLabPicker(store:store) {
-                    selection=nil
-                    extraSelection=[]
-                    extraImages=[]
-                    sceneDescription=""
-                }.disabled(store.busy || loadingPhoto)
+                UnfinishedLabPicker(store:store,restored:clearTransientInputs)
+                    .disabled(store.busy || loadingPhoto)
                 if let run=store.matchingLab {
                     if !run.usesDirector {
                         AtlasPanel(store:store,agent:agent,browser:agent.browser,run:run)
                         Divider()
                     }
                     ExperimentPanel(store:store,agent:agent,run:run)
+                        .id(run.id).disabled(loadingPhoto)
+                } else if let saved=store.selectedLab,!saved.finished,!agent.progressive {
+                    RestoreLabPrompt(store:store,run:saved,restored:clearTransientInputs)
+                        .id(saved.id).disabled(store.busy || loadingPhoto)
                 }
                 Divider()
                 Button { Diagnostics.shared.mark("选择参考图"); picking=true } label: {
@@ -337,7 +344,7 @@ struct Workbench: View {
                     Button("新建试验") { agent.start(supplementaryReferences:extraImages,progressive:true) }
                 }
                 if store.newDirector && store.reference != nil {
-                    Text("先测主体基准。模型对比每张实测图与原图，再决定如何调整正负面词、画师组合或参数。")
+                    Text("模型先识别原图，可从画风词和主体开始实测。每轮对照原图，自主调词、调参、选画师或定稿。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if store.newDirector && !(store.settings.evo.visualFirst) {
                     Text("上传参考图可开启逐图复盘。仅填写描述时沿用文字创作流程。")
@@ -364,12 +371,10 @@ struct Workbench: View {
                     DreamEntry(title:"查看资料库",symbol:"books.vertical",value:"检索与学习") { store.tab=6 }
                 }.font(.subheadline)
                 if let current = store.recipe, !agent.progressive {
-                    ContinueOptimization(store:store,agent:agent,draft:current) {
-                        selection=nil
-                        extraSelection=[]
-                        extraImages=[]
-                        sceneDescription=""
-                    }.disabled(store.busy || loadingPhoto)
+                    if store.matchingLab != nil || store.selectedLab?.finished != false {
+                        ContinueOptimization(store:store,agent:agent,draft:current,restored:clearTransientInputs)
+                            .disabled(store.busy || loadingPhoto)
+                    }
                     VStack(alignment: .leading, spacing: 10) {
                         Text("用当前配方画新场景").font(.headline)
                         SubjectTrialPanel(store:store,agent:agent,recipe:current)

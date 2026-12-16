@@ -41,6 +41,13 @@ struct LabRun:Codable {
     var locked=Set<UUID>()
     var pending:LabStep?
     var needsRollback:Bool?
+    // Optional so checkpoints created before 6.1 can be resumed in place.
+    var interruptedStage:String?
+    var interruption:String?
+    var needsScene:Bool?
+    var analysisDraft:DirectorReviewDraft?
+    var skippedBaseline:Bool?
+    var retryBenchID:UUID?
     var keys=Set<String>()
     var history=[UUID]()
     var tries=0
@@ -96,6 +103,64 @@ struct LabStep:Codable {
     }
 }
 
+/// The visual model chooses dimensions appropriate for the original. Weights
+/// are for display and comparison; they never authorize a paid image or finish.
+struct DirectorMeasure:Codable {
+    var title:String
+    var score:Double
+    var weight:Double
+}
+
+struct DirectorReviewDraft:Codable {
+    var image:UUID
+    var key:String
+    var grade:LabGrade
+    var decision:DirectorDecision?
+    var feedback:String
+}
+
+extension LabGrade {
+    var directorValid:Bool {
+        guard let focus else {return valid}
+        guard !reason.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              (1...32).contains(focus.count) else {return false}
+        let titles=focus.map{$0.title.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()}
+        return Set(titles).count==titles.count && titles.allSatisfy{(1...64).contains($0.count)}
+            && focus.allSatisfy{(0...100).contains($0.score) && $0.weight.isFinite && $0.weight>0 && $0.weight<=10000}
+    }
+
+    var focusMean:Double? {
+        guard let focus,directorValid else {return nil}
+        let total=focus.reduce(0.0){$0+$1.weight}
+        return focus.reduce(0.0){$0+$1.score*($1.weight/total)}
+    }
+    var directorScore:String {
+        if let mean=focusMean {return String(format:"模型评分 %.2f",mean)}
+        func score(_ values:[Int],_ weights:[Int])->Double {
+            let included=zip(values,weights).filter{$0.0>=0}
+            return included.reduce(0.0){$0+Double($1.0)*Double($1.1)}/max(1.0,included.reduce(0.0){$0+Double($1.1)})
+        }
+        return String(format:"内容 %.2f · 画风 %.2f",score(content,[20,15,15,10,10,10,20]),score(style,Self.weights))
+    }
+
+    static func decodeDirector(_ data:Data)throws->LabGrade {
+        struct DynamicReview:Decodable {
+            let focus:[DirectorMeasure]
+            let severe,closer:Bool
+            let reason:String
+        }
+        let value:LabGrade
+        if let review=try? JSONDecoder().decode(DynamicReview.self,from:data) {
+            value=LabGrade(content:[],style:[],severe:review.severe,reason:String(review.reason.prefix(2400)),
+                           fix:"",remove:"",closer:review.closer,focus:review.focus)
+        } else {
+            value=try decodeReview(data)
+        }
+        guard value.directorValid else {throw StudioError("复盘维度或权重无效，保留图片供重试")}
+        return value
+    }
+}
+
 struct LabGrade:Codable {
     static let contentAxes=["主体数量","位置","动作","服饰","镜头","场景","构图"]
     static let axes=["面部","比例","线条","笔触","上色","光影","配色","皮肤","头发","服饰材质","背景","后期"]
@@ -108,6 +173,7 @@ struct LabGrade:Codable {
     let closer:Bool
     var alternatives:[ContentChange]? = nil
     var defects:[NegativeIssue]?
+    var focus:[DirectorMeasure]?
 
     // -1 means that the original has no such feature. A missing generated
     // subject must score zero, never opt a dimension out of the average.
@@ -373,7 +439,8 @@ extension StudioStore {
             changed.locked=run.locked.contains(item.id)
             return changed
         }
-        draft.analysis="内容 \(evaluation.grade.structure) · 画风 \(evaluation.grade.match) · \(evaluation.label)\n"+evaluation.grade.reason
+        let scores=run.usesDirector ? evaluation.grade.directorScore:"内容 \(evaluation.grade.structure) · 画风 \(evaluation.grade.match)"
+        draft.analysis=scores+" · "+evaluation.label+"\n"+evaluation.grade.reason
         if let layers=run.layers { draft.analysis+="\n"+layers.summary }
         if state.recipes.contains(where:{$0.id==run.id}) { try updateRecipe(draft) }
         else { try addRecipe(draft) }
@@ -495,6 +562,7 @@ extension StudioStore {
         guard saved.compatible(settings,reference:proofDigest,goal:goal) else {
             throw StudioError("原图、目标或生图参数已变化。请先恢复这份配方的原任务设置。")
         }
+        guard saved.skippedBaseline != true else {throw StudioError("首轮已跳过，重新生成基准图需要手动确认。")}
         guard saved.needsRollback != true else {throw StudioError("关键图已主动删除，请先回到保留的轮次或新建试验。")}
         guard !saved.blocked else {throw StudioError("上次请求结果未知，请在试验面板核对，未重复提交。")}
         guard !saved.finished || optimizing else {throw StudioError("本次实测已结束，请选择继续优化")}
@@ -514,15 +582,23 @@ extension StudioStore {
                 }
             }
         }
-        if next.usesDirector,let step=next.pending,!step.sent,step.image==nil,step.explicitRetry != true,
+        if next.usesDirector,let step=next.pending,!step.sent,step.image==nil,
            (try? auditDirector(step,run:next,settings:settings,library:state.artists+next.options))==nil {
+            guard step.explicitRetry != true else {
+                throw StudioError("原请求与当前锁定项或调参设置不符。请恢复原设置，或选择跳过本次并重新规划。")
+            }
             next.pending=nil
+            next.analysisDraft=nil
+            if step.kind=="baseline" {
+                next.director?.initial=nil
+                next.needsScene=true
+            }
             next.director?.decision=nil
             next.director?.feedback="已取消尚未提交的方案，请按新设置重选。"
         }
         if let id=next.best {
             guard let best=labImage(id),best.recipe.id==next.id,best.trial?.run==next.id,
-                  best.trial?.grade.valid==true,best.proofReference==next.reference,
+                  (next.usesDirector ? best.trial?.grade.directorValid==true:best.trial?.grade.valid==true),best.proofReference==next.reference,
                   best.usableForAnalysis,next.history.contains(id),
                   FileManager.default.fileExists(atPath:Disk.imageURL(best.file).path) else {
                 throw StudioError("历史最佳图缺失或不匹配，请从试验历史回退到有效轮次。")
@@ -550,6 +626,7 @@ extension StudioStore {
                 next.detail=best.trial?.grade.reason ?? next.detail
                 if saved.finished {
                     next.misses=0
+                    next.director?.finalChoice=nil
                     next.director?.decision=nil
                     next.director?.cursor=best.id
                     next.director?.feedback="用户希望在当前通过的方案上进一步优化，请依据差异提出改进"
@@ -595,14 +672,84 @@ struct RecipeBranch:Codable {
 // may predate the first accepted recipe, so never enumerate by recipe IDs.
 extension LabRun {
     var hasSavedReview:Bool { pending?.image != nil || bench?.pending?.image != nil }
+    // An old explicit retry may have been interrupted before submission. A launch
+    // or another tap on a generic Continue button cannot renew consent to charge.
+    var retryingBench:Bool {
+        guard let ticket=bench?.pending,ticket.image==nil else {return false}
+        return ticket.sent || ticket.id==retryBenchID
+    }
+    var requiresRetryConfirmation:Bool {
+        blocked || retryingBench || (pending?.explicitRetry==true && pending?.image==nil)
+    }
+    var canDiscardStep:Bool { pending != nil || bench?.pending != nil }
+    var skipTitle:String {
+        if retryingBench || (bench?.pending != nil && !requiresRetryConfirmation) {return "跳过独立样图，保留主任务"}
+        if requiresRetryConfirmation {return "跳过本次，保留记录"}
+        if hasSavedReview {return "跳过待评图，保留图片"}
+        return "放弃待发方案，重新规划"
+    }
+    var recoveryFailure:String? {
+        guard let interruption,!interruption.isEmpty else {return nil}
+        return (interruptedStage ?? "任务中断")+" · "+interruption
+    }
+    func inputDifferences(_ active:Settings,reference digest:String?,goal text:String)->String {
+        var fields=[String]()
+        if reference != digest {fields.append("原图")}
+        if goal != text {fields.append("目标")}
+        if let originalModel,originalModel != active.naiModel {fields.append("底模")}
+        if let originalParameters,originalParameters != GenerationParameters.snapshot(active) {fields.append("生图参数")}
+        if (try? Self.controls(active)) != controls && (try? restoring(active,baseline:nil))==nil {
+            fields.append("生图地址或原参数")
+        }
+        return fields.joined(separator:"、")
+    }
+    // Keep every submission and all images. Skipping a request never triggers
+    // rendering, and no ungraded image can become a new comparison anchor.
+    mutating func discardStep() {
+        guard canDiscardStep else {return}
+        if let ticket=bench?.pending,retryingBench || !requiresRetryConfirmation {
+            bench?.finish(ticket,nil,"用户跳过独立样图，保留提交记录")
+            retryBenchID=nil
+            status="已跳过独立样图 · 等待手动继续"
+        } else if let step=pending {
+            let chargedOrUnknown=step.sent || step.image != nil || step.explicitRetry==true
+            if chargedOrUnknown {keys.insert(step.key)}
+            pending=nil
+            analysisDraft=nil
+            current=best ?? history.last
+            if let index=directorIndex(current) {
+                director?.cursor=current
+                director?.add(DirectorEvent(round:index,action:"跳过本次",difference:"",
+                    reason:"用户保留历史记录并取消当前步骤",change:step.label))
+            }
+            director?.decision=nil
+            director?.feedback="上个步骤已由用户跳过，未验证其效果。根据现有实测重新规划，避免重复提交。"
+            if step.kind=="baseline" && usesDirector {
+                director?.initial=nil
+                if !chargedOrUnknown {needsScene=true}
+            }
+            if chargedOrUnknown && history.isEmpty && best==nil {
+                // A new baseline requires a separate, explicit confirmation.
+                // Dropping the lock must not silently regenerate the same image.
+                skippedBaseline=true
+                needsRollback=true
+            }
+            status=chargedOrUnknown ? "已跳过本次 · 保留提交记录":"已放弃待发方案 · 未提交生图"
+        }
+        interruptedStage=nil
+        interruption=nil
+        next=skippedBaseline==true ? "尚无可用基准，重新生图需要单独确认":"进度已保存，等待手动继续"
+    }
     var shortTaskName:String {
         let label=goal.isEmpty ? scene:goal
         return String(id.uuidString.prefix(8))+" · "+String(label.prefix(22))
     }
     var recoveryLabel:String {
-        if blocked {return "待核对请求 · 可能已扣费"}
+        if requiresRetryConfirmation {return "待核对请求 · 可能已扣费"}
+        if skippedBaseline==true {return "首轮已跳过 · 待确认重新生图"}
+        if needsScene==true {return "参考图已保存 · 待识图"}
         if needsRollback==true {return "关键图已删除 · 需回退"}
-        if hasSavedReview {return "已保存图片 · 待复盘"}
+        if hasSavedReview {return analysisDraft==nil ? "已保存图片 · 待复盘":"已保存首评 · 待复核"}
         return "已暂停 · 可继续"
     }
     func protectedImages() -> [UUID:String] {
@@ -629,6 +776,66 @@ extension LabRun {
     }
 }
 
+extension StudioStore {
+    // A confirmation dialog can outlive the view snapshot that opened it.
+    // Resolve the latest checkpoint and refuse to act on a replacement request.
+    func currentRecovery(_ shown:LabRun)throws->LabRun {
+        guard !busy,let actual=state.progress(for:shown.id),actual.tries==shown.tries,
+              actual.history==shown.history,actual.best==shown.best,actual.locked==shown.locked,
+              actual.finished==shown.finished,actual.skippedBaseline==shown.skippedBaseline,
+              actual.pending?.key==shown.pending?.key,actual.pending?.sent==shown.pending?.sent,
+              actual.pending?.image==shown.pending?.image,actual.pending?.explicitRetry==shown.pending?.explicitRetry,
+              actual.bench?.pending?.id==shown.bench?.pending?.id,actual.bench?.pending?.sent==shown.bench?.pending?.sent,
+              actual.bench?.pending?.image==shown.bench?.pending?.image else {
+            throw StudioError("此步骤已变化，请重新选择任务。")
+        }
+        return actual
+    }
+    func skipPausedStep(_ shown:LabRun)throws {
+        var fresh=try currentRecovery(shown)
+        guard fresh.canDiscardStep else {throw StudioError("没有待处理步骤。")}
+        fresh.discardStep()
+        if state.lab?.id==fresh.id {state.lab=fresh}
+        else {state.parkedLabs?[fresh.id.uuidString]=fresh}
+        log("保留断点",fresh.shortTaskName+" · "+fresh.status)
+    }
+    func authorizeRetry(_ shown:LabRun)throws {
+        var fresh=try currentRecovery(shown)
+        guard matchingLab?.id==fresh.id,!fresh.finished,fresh.requiresRetryConfirmation || fresh.skippedBaseline==true else {
+            throw StudioError("请先恢复原图和任务设置，再选择重试。")
+        }
+        if fresh.retryingBench {
+            fresh.retryBenchID=fresh.bench?.pending?.id
+            fresh.bench?.pending?.sent=false
+        } else {
+            let library=state.artists+fresh.options
+            var step:LabStep
+            if fresh.skippedBaseline==true && fresh.history.isEmpty && fresh.pending==nil && fresh.best==nil {
+                guard !fresh.scene.isEmpty,fresh.needsScene != true else {throw StudioError("请先完成原图识别。")}
+                if fresh.usesDirector { step=try DirectorRequest.baseline(fresh,settings:settings) }
+                else { step=try LabStep.make(LabCompiler.base(fresh,settings:settings),"纯内容基准","baseline",library) }
+                fresh.skippedBaseline=nil
+                fresh.needsRollback=nil
+            } else {
+                guard let original=fresh.pending,original.image==nil,original.recipe.id==fresh.id else {
+                    throw StudioError("原请求已变化，未重新提交。")
+                }
+                step=original
+            }
+            if fresh.usesDirector {
+                do { try auditDirector(step,run:fresh,settings:settings,library:library) }
+                catch { throw StudioError(error.localizedDescription+"。已保留请求。请恢复原设置或跳过本次。") }
+            }
+            fresh.keys.remove(step.key)
+            step.sent=false
+            step.explicitRetry=true
+            fresh.pending=step
+            fresh.analysisDraft=nil
+        }
+        checkpoint(fresh)
+    }
+}
+
 struct LabDeletionImpact {
     var protected=Set<UUID>()
     var affected=[String]()
@@ -648,7 +855,7 @@ extension SavedState {
     }
     var unfinishedLabs:[LabRun] {
         let runs=allLabRuns.filter{!$0.finished || $0.blocked || $0.hasSavedReview}
-        return runs.filter{$0.blocked || $0.hasSavedReview}+runs.filter{!$0.blocked && !$0.hasSavedReview}
+        return runs.filter{$0.requiresRetryConfirmation || $0.hasSavedReview}+runs.filter{!$0.requiresRetryConfirmation && !$0.hasSavedReview}
     }
     func deletionImpact(_ ids:Set<UUID>) -> LabDeletionImpact {
         var impact=LabDeletionImpact()
@@ -718,12 +925,13 @@ extension SavedState {
                 task.bench=board
             }
             if lostPending || ((lostBest || lostTarget || removed(task.pending?.sourceTrial)) && task.pending?.sent != true) {
-                if let step=task.pending,step.sent {task.keys.insert(step.key)}
+                if let step=task.pending,step.sent || step.explicitRetry==true {task.keys.insert(step.key)}
                 task.pending=nil
+                task.analysisDraft=nil
                 task.next=""
                 task.status="已取消本轮 · 保留提交记录"
             }
-            if lostBest {task.best=nil}
+            if lostBest {task.best=nil;task.director?.finalChoice=nil}
             if removed(task.highestSingle) {task.highestSingle=nil}
             if removed(task.current) {task.current=task.best ?? task.history.last}
             if lostBest || (lostStyle && task.usesStyleFirst && !task.finished) || ((lostPending || affected) && task.best==nil && task.current==nil && !task.hasSavedReview && task.tries>0) {
@@ -733,7 +941,7 @@ extension SavedState {
                 task.refining=nil
                 task.status="关键图已删除，原配方和提交记录已保留"
                 task.next="可在历史中回到保留的轮次。没有可用轮次时请新建试验。"
-            } else if invalidated.contains(task.id) && task.finished {
+            } else if invalidated.contains(task.id) && task.finished && task.director?.finalChoice==nil {
                 task.finished=false
                 task.status="复测图已删除 · 双种子凭据不完整"
                 task.next=""

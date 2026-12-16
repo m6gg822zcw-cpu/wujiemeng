@@ -203,6 +203,58 @@ private struct MagnifiedTrial:View {
     }
 }
 
+// Can also be used for parked tasks whose old connection is unavailable.
+// Skipping only changes the checkpoint; it never starts the engine.
+private struct SkipRecoveryStep:View {
+    @ObservedObject var store:StudioStore
+    let run:LabRun
+    @State private var confirm=false
+    var body:some View {
+        Button(run.skipTitle){confirm=true}
+            .accessibilityIdentifier("skip-pending-step")
+            .disabled(store.busy)
+            .confirmationDialog("跳过当前步骤？",isPresented:$confirm,titleVisibility:.visible) {
+                Button("跳过并保留记录"){
+                    do {try store.skipPausedStep(run)}
+                    catch {store.notice=error.localizedDescription}
+                }
+            } message:{
+                Text("此操作不会生图或撤销服务端请求。已有图片、提交记录和已完成的轮次都会保留。跳过后请手动继续，首轮没有基准时需另行确认生图。")
+            }
+    }
+}
+
+struct RestoreLabPrompt:View {
+    @ObservedObject var store:StudioStore
+    let run:LabRun
+    let restored:()->Void
+    @State private var confirm=false
+    private var differences:String {
+        run.inputDifferences(store.settings,reference:store.proofDigest,goal:store.goal)
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:8) {
+            Label(run.recoveryLabel,systemImage:"pause.circle").font(.subheadline.bold())
+            Text(run.shortTaskName).font(.caption).lineLimit(2)
+            if let reason=run.recoveryFailure {Text(reason).font(.caption).foregroundStyle(.orange)}
+            Text("与原任务不一致的项目为"+(differences.isEmpty ? "原图或任务设置":differences)+"。恢复后可从断点继续，当前连接和预算保持不变。")
+                .font(.caption).foregroundStyle(.secondary)
+            Button("恢复原任务设置"){confirm=true}
+                .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
+                .accessibilityIdentifier("restore-lab-inputs")
+                .confirmationDialog("恢复原图、目标、底模和参数？本次不会生图。",isPresented:$confirm,titleVisibility:.visible) {
+                    Button("恢复并查看断点") {
+                        Task {
+                            do {try await store.restoreLabInputs(run);restored()}
+                            catch {store.notice=error.localizedDescription}
+                        }
+                    }
+                }
+            if run.canDiscardStep { SkipRecoveryStep(store:store,run:run) }
+        }
+    }
+}
+
 struct ExperimentPanel:View {
     @ObservedObject var store:StudioStore
     @ObservedObject var agent:AgentEngine
@@ -210,13 +262,15 @@ struct ExperimentPanel:View {
     @State private var zoom=false
     @State private var page=0
     @State private var retry=false
+    @State private var rollbackID:UUID?
+    @State private var unlock=false
     @State private var manual=false
     private var best:TestImage? { store.labImage(run.best) }
     private var current:TestImage? { store.labImage(run.current) }
     private var peak:TestImage? { store.labImage(run.highestSingle) }
     private var captions:[String] {
         let confirmed=best?.trial?.confirmation
-        if confirmed != nil,confirmed==run.current,let peak,peak.id != run.best {
+        if !run.usesDirector,confirmed != nil,confirmed==run.current,let peak,peak.id != run.best {
             return ["原图","单张最高","通过首图","第二种子"]
         }
         return ["原图","历史最佳","本轮"]
@@ -234,9 +288,9 @@ struct ExperimentPanel:View {
                             .frame(maxWidth:.infinity).frame(height:126)
                             .background(Theme.panel,in:RoundedRectangle(cornerRadius:10))
                         Text(captions[i]).font(.caption.bold()).foregroundStyle(i==1 ? Theme.cyan:Theme.ink)
-                        if i==0 { Text("内容 / 画风").font(.caption2).foregroundStyle(.secondary) }
+                        if i==0 { Text(run.usesDirector ? "评分基准":"内容 / 画风").font(.caption2).foregroundStyle(.secondary) }
                         else if let grade=test(i)?.trial?.grade {
-                            Text("\(grade.structure) / \(grade.match)").font(.caption.monospacedDigit())
+                            Text(run.usesDirector ? grade.directorScore:"\(grade.structure) / \(grade.match)").font(.caption.monospacedDigit())
                             if captions.count==4 { Text(grade.weak).font(.caption2).foregroundStyle(.secondary) }
                         }
                     }
@@ -255,76 +309,96 @@ struct ExperimentPanel:View {
         }
     }
     private var resumeTitle:String {
-        if run.hasSavedReview {return "仅复盘已存图"}
+        if run.hasSavedReview {return "复盘后继续"}
+        if run.needsScene==true {return "继续识图"}
         if run.repair.waiting && run.pending==nil && !run.frozen {return "重新规划"}
         return "继续实测"
     }
-    @ViewBuilder private var controls:some View {
-        if !store.busy && !run.finished {
-            if run.needsRollback==true {
-                Label("关键图已删除，请在下方历史中回退。没有可用轮次时请新建试验。",systemImage:"exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange)
-            } else if run.blocked {
-                Text("任务 "+run.shortTaskName+" · 请先在服务端核对扣费及出图记录。").font(.caption)
-                if run.bench?.blocked==true {
-                    Button("略过未确认的独立样图，保留原任务") {
-                        var next=run
-                        if let ticket=next.bench?.pending {
-                            next.bench?.finish(ticket,nil,"上次结果未确认，已跳过")
-                            next.status="已跳过独立样图 · 等待手动继续"
-                            store.checkpoint(next)
-                        }
+    private var retryControl:some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text(run.skippedBaseline==true ? "首轮已跳过。按当前设置重新生成主体基准图，可能再次扣费。":"任务 "+run.shortTaskName+" · 上次生图结果未知。请核对服务端出图和扣费记录。").font(.caption)
+            Button(run.skippedBaseline==true ? "重新生成基准图":"核对上次请求并决定是否重试"){retry=true}
+                .buttonStyle(.bordered).accessibilityIdentifier("review-uncertain-request")
+                .confirmationDialog("上次生图可能已扣费。确认再次提交？",isPresented:$retry,titleVisibility:.visible) {
+                    Button("确认重新提交") {
+                        do {
+                            try store.authorizeRetry(run)
+                            agent.start(progressive:true,resume:true)
+                        } catch {store.notice=error.localizedDescription}
                     }
                 }
-                Button("核对上次请求并决定是否重试"){retry=true}
-                    .confirmationDialog("上次生图可能已扣费。确认再次提交同一张？",isPresented:$retry) {
-                        Button("确认重新提交") {
-                            var next=run
-                            if next.bench?.blocked==true {
-                                next.bench?.pending?.sent=false
-                            } else {
-                                if let key=next.pending?.key { next.keys.remove(key) }
-                                next.pending?.sent=false
-                                next.pending?.explicitRetry=true
-                            }
-                            store.checkpoint(next)
-                            agent.start(progressive:true,resume:true)
-                        }
+        }
+    }
+    private var resumeControls:some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Button(resumeTitle) {
+                    agent.start(progressive:true,resume:true)
+                }.buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
+                    .accessibilityIdentifier("resume-lab")
+                if run.hasSavedReview {
+                    Button("仅复盘已存图"){
+                        agent.start(progressive:true,resume:true,reviewOnly:true)
+                    }.buttonStyle(.bordered).accessibilityIdentifier("review-only")
+                } else if run.usesDirector {
+                    if let best,!best.recipe.artists.isEmpty,run.pending==nil {
+                        Button("锁定画师"){manual=true}.buttonStyle(.bordered)
                     }
+                } else if run.needsScene != true {
+                    Button("手动调整"){manual=true}.buttonStyle(.bordered)
+                }
+            }
+            if best != nil && !run.hasSavedReview {
+                Button("结束并保存") {
+                    do {
+                        var done=try store.currentRecovery(run)
+                        done.finished=true
+                        done.status="已保存当前最佳 · 手动结束"
+                        done.next=""
+                        done.pending=nil
+                        done.analysisDraft=nil
+                        done.director?.finalChoice=nil
+                        done.interruptedStage=nil
+                        done.interruption=nil
+                        try persistChoice(done)
+                    } catch { store.notice=error.localizedDescription }
+                }
+            }
+        }.font(.subheadline)
+    }
+    @ViewBuilder private var controls:some View {
+        if !store.busy && !run.finished {
+            if let first=run.recoveryFailure {
+                Text(first).font(.footnote).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            if run.requiresRetryConfirmation || run.skippedBaseline==true {
+                retryControl
+            } else if run.needsRollback==true {
+                Label("关键图已删除，请在下方历史中回退。没有可用轮次时请新建试验。",systemImage:"exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
             } else {
-                HStack {
-                    Button(resumeTitle) {
-                        if run.repair.waiting {
-                            var copy=run
-                            copy.prepareReplan()
-                            store.checkpoint(copy)
-                        }
-                        agent.start(progressive:true,resume:true,reviewOnly:run.hasSavedReview)
-                    }
-                        .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
-                    if run.usesDirector {
-                        if let best,!best.recipe.artists.isEmpty,run.pending==nil {
-                            Button("锁定画师"){manual=true}.buttonStyle(.bordered)
-                        }
-                    } else if !run.hasSavedReview {
-                        Button("手动调整"){manual=true}.buttonStyle(.bordered)
-                    }
-                    if best != nil && !run.hasSavedReview {
-                        Button("结束并保存") {
+                resumeControls
+            }
+            if run.canDiscardStep { SkipRecoveryStep(store:store,run:run) }
+            if run.usesDirector && !run.locked.isEmpty && best==nil {
+                Button("解除失效的画师锁"){unlock=true}
+                    .confirmationDialog("原锁定依据已丢失。解除本任务的画师锁？",isPresented:$unlock,titleVisibility:.visible) {
+                        Button("解除画师锁") {
                             do {
-                                try store.saveWinner(run)
-                                var done=run
-                                done.finished=true
-                                done.status="已保存当前最佳 · 手动结束"
-                                done.next=""
-                                done.pending=nil
-                                store.checkpoint(done)
-                            } catch { store.notice=error.localizedDescription }
+                                var fresh=try store.currentRecovery(run)
+                                fresh.locked.removeAll()
+                                fresh.director?.decision=nil
+                                store.checkpoint(fresh)
+                            } catch {store.notice=error.localizedDescription}
                         }
                     }
-                }.font(.subheadline)
             }
         }
+    }
+    private func canRestore(_ test:TestImage,_ trial:TrialResult)->Bool {
+        guard trial.kept || (run.usesDirector && trial.grade.directorValid && !trial.grade.severe) else {return false}
+        return run.canDiscardStep || run.needsRollback==true || test.id != run.best || store.prompt != test.prompt
+            || store.recipe?.negative != test.negative || store.recipe?.parameters != test.recipe.parameters
     }
     private var timeline:some View {
         DisclosureGroup("试验历史与回退 · \(run.history.count)") {
@@ -337,30 +411,45 @@ struct ExperimentPanel:View {
                                 Text(run.usesDirector ? "第 \(run.directorIndex(id) ?? 0) 轮 · "+trial.label:trial.label).font(.subheadline)
                                 Text(test.id==run.best ? "当前最佳":trial.kind=="confirm" ? "独立复测":trial.kept ? "曾保留":"已回退")
                                     .font(.caption).foregroundStyle(Theme.cyan)
-                                Text("内容 \(trial.grade.structure) · 画风 \(trial.grade.match)").font(.caption)
+                                Text(run.usesDirector ? trial.grade.directorScore:"内容 \(trial.grade.structure) · 画风 \(trial.grade.match)").font(.caption)
                             }
                             Spacer()
-                            if trial.kept && (test.id != run.best || store.prompt != test.prompt || store.recipe?.negative != test.negative || store.recipe?.parameters != test.recipe.parameters) && !run.blocked && !run.hasSavedReview {
-                                Button("回到此轮"){ restore(test,trial) }.font(.caption).disabled(store.busy)
+                            if canRestore(test,trial) {
+                                Button("回到此轮"){ rollbackID=id }.font(.caption).disabled(store.busy)
                             }
                         }
                     }
                 }
             }.padding(.vertical,8)
         }
+        .confirmationDialog("回到此轮并替换当前配方？",isPresented:Binding(get:{rollbackID != nil},set:{if !$0 {rollbackID=nil}}),titleVisibility:.visible,presenting:rollbackID) { id in
+            Button("确认回退") {
+                if let test=store.labImage(id),let trial=test.trial {restore(test,trial)}
+            }
+        } message:{ _ in
+            Text(run.canDiscardStep ? "会跳过当前待处理步骤。已有图片和提交记录保留，已发送的请求仍可能扣费。本次不会重新生图。":"保留已有图片和试验记录，替换当前配方上的手动修改。本次不会生图。")
+        }
     }
     private func restore(_ test:TestImage,_ report:TrialResult) {
-        guard report.run==run.id,report.kept,report.grade.valid,test.recipe.id==run.id,
+        guard report.run==run.id,canRestore(test,report),
+              (run.usesDirector ? report.grade.directorValid:report.grade.valid),test.recipe.id==run.id,
               test.proofReference==run.reference,test.usableForAnalysis,
               FileManager.default.fileExists(atPath:Disk.imageURL(test.file).path) else {
             store.notice="这轮试验的图片缺失或不匹配，请选择其他轮次。"
             return
         }
-        var next=run
+        var next:LabRun
+        do { next=try store.currentRecovery(run) }
+        catch { store.notice=error.localizedDescription;return }
+        guard store.matchingLab?.id==next.id else {store.notice="请先恢复原任务设置。";return}
+        // A legacy checkpoint can contain a main step and a benchmark at once.
+        if next.bench?.pending != nil {next.discardStep()}
+        if next.canDiscardStep {next.discardStep()}
         if next.usesDirector {
-            do { _=try store.directorTrial(test.id,run:run,settings:store.settings) }
+            do { _=try store.directorTrial(test.id,run:next,settings:store.settings) }
             catch { store.notice=error.localizedDescription;return }
             next.director?.decision=nil
+            next.director?.finalChoice=nil
             next.director?.cursor=test.id
             next.director?.feedback=""
             next.director?.add(DirectorEvent(round:run.directorIndex(test.id) ?? 0,action:"手动回退",
@@ -370,6 +459,11 @@ struct ExperimentPanel:View {
         next.workingID=nil
         next.branches=nil
         next.needsRollback=nil
+        next.interruptedStage=nil
+        next.interruption=nil
+        next.needsScene=nil
+        next.skippedBaseline=nil
+        next.analysisDraft=nil
         if next.usesStyleFirst {
             if test.recipe.style.isEmpty {next.styleAnchor=nil}
             else if let root=run.history.compactMap({store.labImage($0)}).last(where:{
@@ -384,16 +478,25 @@ struct ExperimentPanel:View {
         next.activeSeed=test.seed
         next.recovery=nil
         next.refining=nil
-        next.contentProgress=report.grade.ready ? "已锁定构图":"待校准"
-        next.frozen=report.grade.ready
+        next.contentProgress=next.usesDirector ? nil:(report.grade.ready ? "已锁定构图":"待校准")
+        next.frozen=next.usesDirector ? !report.grade.severe:report.grade.ready
         next.finished=false
         next.misses=0
         next.locked.formIntersection(Set(test.recipe.artists.map(\.id)))
         next.detail=report.grade.reason
         next.status="已恢复 · "+report.label
         next.next="从此轮继续"
-        do { try store.saveWinner(next);store.checkpoint(next) }
+        do { try persistChoice(next) }
         catch { store.notice=error.localizedDescription }
+    }
+    private func persistChoice(_ next:LabRun)throws {
+        guard let id=next.best,let i=store.state.images.firstIndex(where:{$0.id==id}),
+              store.state.images[i].trial?.run==next.id else {throw StudioError("所选实测记录已变化。")}
+        let prior=store.state
+        if next.usesDirector {store.state.images[i].trial?.kept=true}
+        store.state.activate(next)
+        do { try store.saveWinner(next) }
+        catch {store.state=prior;throw error}
     }
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
@@ -402,9 +505,11 @@ struct ExperimentPanel:View {
                 Spacer()
                 Text("累计 \(run.tries) 次提交").font(.caption).foregroundStyle(.secondary)
             }
-            if run.hasSavedReview {
-                Text("已保存待评图片。仅复盘会调用评分模型，不会提交新的生图。").font(.caption).foregroundStyle(Theme.cyan)
+            if run.hasSavedReview && !store.busy {
+                Text(run.analysisDraft==nil ? "图片已保存。复盘后继续可能生成新图。仅复盘会调用评分模型，不会提交新的生图。":"图片和首评均已保存，可从复核继续。仅复盘不会发起新生图。")
+                    .font(.caption).foregroundStyle(Theme.cyan)
             }
+            controls
             strip
             if run.usesDirector {
                 DirectorMonitor(store:store,agent:agent,run:run)
@@ -429,7 +534,6 @@ struct ExperimentPanel:View {
                 Text(run.detail).font(.footnote).foregroundStyle(.secondary)
             }
             if !run.next.isEmpty { Text(run.next).font(.footnote).foregroundStyle(Theme.violet) }
-            controls
             FormulaTrialSummary(store:store,run:run)
             if let id=run.workingID,let branch=run.branches?[id],let source=run.sources.first(where:{$0.id==id}) {
                 Text("当前配方 · "+source.title+" · 微调 \(branch.editsTried.count) 次").font(.caption)
@@ -437,7 +541,7 @@ struct ExperimentPanel:View {
                     Text(current.review).font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if let grade=current?.trial?.grade {
+            if let grade=current?.trial?.grade, !grade.content.isEmpty || !grade.style.isEmpty {
                 DisclosureGroup("本轮逐项评分") {
                     scoreRows(LabGrade.contentAxes,grade.content)
                     Divider()
@@ -585,7 +689,7 @@ struct ContinueOptimization:View {
                             }
                         }
                     }
-            } else if let saved,saved.blocked || saved.hasSavedReview || saved.needsRollback==true {
+            } else if let saved,saved.requiresRetryConfirmation || saved.hasSavedReview || saved.needsRollback==true || saved.needsScene==true {
                 Text("请在上方试验记录处理当前任务 · "+saved.recoveryLabel).font(.caption).foregroundStyle(Theme.cyan)
             } else if store.reference != nil && saved==nil && !hasTrials {
                 Text("这份配方没有实测进度。可指定为新任务基底，再点击开始反推。")
@@ -627,8 +731,8 @@ struct UnfinishedLabPicker:View {
                 HStack {
                     Label("未完成任务 · \(tasks.count)",systemImage:"clock.arrow.circlepath")
                     Spacer()
-                    if let urgent=tasks.first(where:{$0.blocked || $0.hasSavedReview}) {
-                        Text(urgent.blocked ? "待核对请求":"有图待复盘").font(.caption).foregroundStyle(.orange)
+                    if let urgent=tasks.first(where:{$0.requiresRetryConfirmation || $0.hasSavedReview}) {
+                        Text(urgent.requiresRetryConfirmation ? "待核对请求":"有图待复盘").font(.caption).foregroundStyle(.orange)
                     }
                     Image(systemName:"chevron.right")
                 }
@@ -638,19 +742,7 @@ struct UnfinishedLabPicker:View {
                         List {
                             Text("打开会恢复原图、目标、底模和参数，保留当前连接和预算。不会提交生图。").font(.footnote).foregroundStyle(.secondary)
                             ForEach(tasks,id:\.id) { task in
-                                Button {load(task)} label:{
-                                    HStack(alignment:.top) {
-                                        if let shot=store.labImage(task.pending?.image ?? task.bench?.pending?.image ?? task.current) {
-                                            GalleryImage(name:shot.file,limit:200).frame(width:56,height:74)
-                                        }
-                                        VStack(alignment:.leading,spacing:4) {
-                                            Text(task.shortTaskName).font(.subheadline.bold()).foregroundStyle(Theme.ink)
-                                            Text(task.recoveryLabel).foregroundStyle(task.blocked ? Color.orange:Theme.cyan)
-                                            Text("提交 \(task.tries) 张 · 已评 \(task.history.count) 轮").foregroundStyle(.secondary)
-                                            Text(task.status).lineLimit(2).foregroundStyle(.secondary)
-                                        }.font(.caption)
-                                    }
-                                }.disabled(store.busy)
+                                taskRow(task)
                             }
                         }.navigationTitle("未完成任务")
                             .toolbar {Button("关闭"){open=false}}
@@ -660,6 +752,28 @@ struct UnfinishedLabPicker:View {
                     }
                 }
         }
+    }
+    private func taskRow(_ task:LabRun)->some View {
+        VStack(alignment:.leading,spacing:8) {
+            Button {load(task)} label:{
+                HStack(alignment:.top) {
+                    if let shot=store.labImage(task.pending?.image ?? task.bench?.pending?.image ?? task.current) {
+                        GalleryImage(name:shot.file,limit:200).frame(width:56,height:74)
+                    }
+                    VStack(alignment:.leading,spacing:4) {
+                        Text(task.shortTaskName).font(.subheadline.bold()).foregroundStyle(.primary)
+                        Text(task.recoveryLabel).foregroundStyle(task.requiresRetryConfirmation ? Color.orange:Theme.cyan)
+                        Text("提交 \(task.tries) 次 · 已评 \(task.history.count) 轮").foregroundStyle(.secondary)
+                        Text(task.recoveryFailure ?? task.status).lineLimit(3).foregroundStyle(.secondary)
+                    }.font(.caption)
+                    Spacer()
+                    Image(systemName:"chevron.right")
+                }.contentShape(Rectangle())
+            }
+            if task.requiresRetryConfirmation || task.hasSavedReview {
+                SkipRecoveryStep(store:store,run:task).font(.caption)
+            }
+        }.buttonStyle(.borderless).disabled(store.busy)
     }
     private func load(_ task:LabRun) {
         Task {
