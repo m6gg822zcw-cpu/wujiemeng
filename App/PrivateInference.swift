@@ -76,10 +76,11 @@ struct InferenceHealth: Decodable {
     private let capability: OptionalCapability?
     var learning: LearningCapability? { capability?.value }
     enum CodingKeys: String, CodingKey {
-        case revision, fusion, models, notices, service, status, model, mirror, detail, api_version
+        case revision, profile_revision, fusion, models, notices, service, status, model, mirror, detail, api_version
         case capability = "learning"
     }
     let revision: String?
+    let profile_revision: String?
     let fusion:FusionCapability?
     let models: [ServerModel]?
     let notices: [String]?
@@ -89,6 +90,38 @@ struct InferenceHealth: Decodable {
     let service, status, model, mirror, detail: String
     let api_version: Int
 }
+// The requested extent, not the number of rows the service happened to
+// return, determines cache coverage. This also works with a v1 server.
+struct InferenceRequest: Codable, Equatable {
+    let service, target, refiner: String
+    let top, count, depth: Int
+    let threshold: Double
+
+    init(_ connection: InferenceConnection, model: String, top: Int = 10, threshold: Double = 0.35,
+         candidateCount: Int, fusionDepth: Int) {
+        service = connection.credentialSlot
+        target = model
+        refiner = connection.preferVLM == true ? "vlm" : "tipo"
+        self.top = max(3, min(top, 15))
+        self.threshold = min(1, max(0, threshold))
+        count = max(3, min(candidateCount, 10))
+        depth = max(0, min(fusionDepth, 3))
+    }
+
+    func covers(_ need: Self) -> Bool {
+        service == need.service && target == need.target && refiner == need.refiner &&
+        abs(threshold - need.threshold) < 1e-9 && top == need.top &&
+        count >= need.count && depth >= need.depth
+    }
+}
+
+extension Settings {
+    func inferenceRequest(_ cfg: InferenceConnection, primary: Bool = true) -> InferenceRequest {
+        InferenceRequest(cfg, model:naiModel, top:inferenceTop ?? 10, threshold:inferenceThreshold ?? 0.35,
+                         candidateCount:primary ? candidateCount : 3, fusionDepth:primary ? evo.depth : 0)
+    }
+}
+
 struct InferenceResult: Codable {
     struct Tag: Codable { let tag, category: String; let score: Double }
     struct Artist: Codable {
@@ -106,6 +139,43 @@ struct InferenceResult: Codable {
     let tags: [Tag]
     let artists: [Artist]
     let cache_hit: Bool
+    var draft_eligible: Bool? = nil
+    var profile_revision: String? = nil
+    var requested: InferenceRequest? = nil
+
+    func covers(_ need: InferenceRequest) -> Bool {
+        target_nai_model == need.target && requested?.covers(need) == true
+    }
+
+    func matches(_ health: InferenceHealth) -> Bool {
+        health.status == "ready" && health.model == model &&
+        (health.revision == nil || health.revision == revision) &&
+        profile_revision == health.profile_revision
+    }
+
+    // A rank is not a weight. Old Camie + Kaloscope servers supplied
+    // starter weights even for a flat distribution.
+    var weakRanking: Bool {
+        if draft_eligible == false { return true }
+        guard pipeline != nil else { return false }
+        let ranked = artists + Array((artist_candidates ?? []).dropFirst(3).prefix(1))
+        let scores = ranked.compactMap(\.score)
+        if scores.isEmpty && !artists.contains(where: { $0.source == "Kaloscope 2.0" }) { return false }
+        guard artists.count == 3, scores.count == ranked.count, scores[2] >= 0.10,
+              scores.allSatisfy({ $0.isFinite && (0...1).contains($0) }) else { return true }
+        return zip(scores, scores.dropFirst()).contains { pair in pair.0 - pair.1 < 0.005 - 1e-9 }
+    }
+
+    var maySaveWeightedDraft: Bool {
+        pipeline != nil && artists.count == 3 && artists.allSatisfy { $0.score != nil } && !weakRanking
+    }
+
+    var displayPipeline: Pipeline? {
+        guard let plan = pipeline else { return nil }
+        guard !maySaveWeightedDraft else { return plan }
+        return Pipeline(mode: plan.mode, scene: plan.scene, prompt: plan.scene,
+                        note: "画师分数不足、接近或缺失。只保留主体，请先对照样图。")
+    }
 
     struct Evidence: Encodable {
         let model, revision, target_nai_model: String
@@ -114,7 +184,7 @@ struct InferenceResult: Codable {
         var pipeline: Pipeline? = nil
     }
     var evidence: Evidence {
-        Evidence(model:model, revision:revision, target_nai_model:target_nai_model, tags:tags, artists:artists, pipeline:pipeline)
+        Evidence(model:model, revision:revision, target_nai_model:target_nai_model, tags:tags, artists:weakRanking ? [] : artists, pipeline:displayPipeline)
     }
 }
 
@@ -139,13 +209,16 @@ enum InferenceClient {
         guard let bytes = image.jpegData(compressionQuality: 0.9), bytes.count <= 8 * 1024 * 1024 else {
             throw StudioError("参考图无法编码或超过 8 MB")
         }
-        var query = [URLQueryItem(name:"top_k",value:String(top)), URLQueryItem(name:"threshold",value:String(threshold)),
+        let requestScope = InferenceRequest(connection, model:model, top:top, threshold:threshold,
+                                            candidateCount:candidateCount, fusionDepth:fusionDepth)
+        var query = [URLQueryItem(name:"top_k",value:String(requestScope.top)), URLQueryItem(name:"threshold",value:String(requestScope.threshold)),
                      URLQueryItem(name:"target_nai_model",value:model),
-                     URLQueryItem(name:"candidate_count",value:String(max(3,min(10,candidateCount)))),
-                     URLQueryItem(name:"refiner",value:connection.preferVLM == true ? "vlm" : "tipo")]
-        if fusionDepth>0 { query.append(URLQueryItem(name:"fusion_depth",value:String(min(fusionDepth,3)))) }
+                     URLQueryItem(name:"candidate_count",value:String(requestScope.count)),
+                     URLQueryItem(name:"refiner",value:requestScope.refiner)]
+        if requestScope.depth>0 { query.append(URLQueryItem(name:"fusion_depth",value:String(requestScope.depth))) }
         let data = try await request(connection, .load(connection), path: "api/predict", query: query, body: bytes)
-        let result = try JSONDecoder().decode(InferenceResult.self, from: data)
+        var result = try JSONDecoder().decode(InferenceResult.self, from: data)
+        result.requested = requestScope
         guard result.target_nai_model == model else { throw StudioError("服务器响应的目标模型与本次任务不一致") }
         return result
     }
@@ -159,6 +232,29 @@ enum InferenceClient {
         let generated_top3: [Candidate]?
         let missing, added: [String]?
         let visual_delta: [String:Double]?
+        var regional_delta_points: [String:[String:Double]]? = nil
+
+        // Existing servers report whole-image deltas on a 100-point
+        // scale and crop deltas as fractions. Keep both raw fields intact.
+        var normalizedSummary: String {
+            func line(_ area: String, _ row: [String:Double]) -> String? {
+                let values = ["亮度","对比度","饱和度","边缘强度"].compactMap { key -> String? in
+                    guard let v = row[key], v.isFinite else { return nil }
+                    return key + String(format:"%+.2f", locale:Locale(identifier:"en_US_POSIX"), abs(v) < 0.005 ? 0.0 : v)
+                }
+                return values.isEmpty ? nil : area + "变化（百分制差值） · " + values.joined(separator:" · ")
+            }
+            var rows = [String]()
+            if let global = visual_delta, let text = line("全图", global) { rows.append(text) }
+            for area in ["上部","中央","下部"] {
+                let data = regional_delta_points?[area] ?? regional_delta?[area]?.mapValues { $0 * 100 }
+                if let data, let text = line(area, data) { rows.append(text) }
+            }
+            let rest = summary.components(separatedBy:"\n").filter { entry in
+                !rows.contains { row in row.prefix(4) == entry.prefix(4) }
+            }
+            return String((rows + rest).joined(separator:"\n").prefix(2400))
+        }
     }
 
     static func compare(reference: UIImage, generated: UIImage, connection: InferenceConnection) async throws -> String {
@@ -182,14 +278,7 @@ enum InferenceClient {
                                      contentType:"multipart/form-data; boundary=" + boundary)
         var result = try JSONDecoder().decode(Comparison.self, from:data)
         guard !result.summary.isEmpty else { throw StudioError("服务器没有返回对比结果") }
-        result.summary = String(result.summary.prefix(2400))
-        if let delta=result.regional_delta {
-            for area in ["上部","中央","下部"] {
-                guard let row=delta[area] else { continue }
-                let metrics=["亮度","对比度","饱和度","边缘强度"].compactMap { key in row[key].map { key+String(format:"%+.3f",$0) } }
-                result.summary+="\n"+area+"变化 "+metrics.joined(separator:" · ")
-            }
-        }
+        result.summary = result.normalizedSummary
         return result
     }
 
@@ -244,5 +333,31 @@ enum InferenceClient {
             throw StudioError("反推服务器 HTTP \(status) · \(message)")
         }
         return data
+    }
+}
+
+extension TestImage {
+    // Re-render archived v1 reports without touching the user's review notes.
+    mutating func normalizeComparisonUnits() {
+        guard var report = comparison, report.regional_delta != nil else { return }
+        let old = report.summary
+        let corrected = report.normalizedSummary
+        guard !old.isEmpty, corrected != old else { return }
+        if let text = serverReview, text.hasPrefix(old) {
+            serverReview = corrected + String(text.dropFirst(old.count))
+        }
+        report.summary = corrected
+        comparison = report
+    }
+}
+
+@MainActor extension StudioStore {
+    var currentInference: InferenceResult? {
+        guard let cfg = settings.inference, let result = inferenceReport,
+              result.target_nai_model == settings.naiModel else { return nil }
+        // Older in-memory reports have no request scope. Keep them available
+        // as explicitly selected manual leads, never as automatic cache hits.
+        if result.requested == nil && !cfg.automatic { return result }
+        return result.covers(settings.inferenceRequest(cfg)) ? result : nil
     }
 }

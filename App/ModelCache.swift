@@ -1,12 +1,26 @@
 import Foundation
 import CryptoKit
 
-enum ModelCacheUse: String {
+enum ModelCacheUse: Equatable {
     case opinion, sceneTags, searchPlan
+    case atlasSelection(Int)
+    var rawValue:String {
+        switch self {
+        case .opinion:return "opinion"
+        case .sceneTags:return "sceneTags"
+        case .searchPlan:return "searchPlan"
+        case .atlasSelection(let count):return "atlas-picks-v1-"+String(count)
+        }
+    }
 
     func reusablePart(of message: [String: Any]) -> [String: Any]? {
         guard message["refusal"] as? String == nil else { return nil }
         let calls = message["tool_calls"] as? [[String: Any]] ?? []
+        if case .atlasSelection(let count)=self {
+            guard calls.isEmpty,let text=message["content"] as? String,
+                  AtlasDecision.decode(text,count:count).valid else {return nil}
+            return ["role":"assistant","content":text]
+        }
         if self == .opinion {
             guard calls.isEmpty, let text = message["content"] as? String,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -29,7 +43,7 @@ enum ModelCacheUse: String {
                 case "read_page", "find_artists", "search_nai_catalog": break
                 default: return nil
                 }
-            case .opinion: return nil
+            case .opinion,.atlasSelection(_): return nil
             }
             result.append(["id": id, "type": "function", "function": ["name": name, "arguments": args]])
         }

@@ -85,6 +85,10 @@ struct AtlasDetails:View {
                 Spacer()
                 Text("\(item.compared) 张 · \(item.valid) 套").font(.caption.monospacedDigit())
             }
+            if item.duplicates != nil || item.unreadable != nil {
+                Text("新增比对 \(item.compared) 张 · 跳过重复 \(item.duplicates ?? 0) 张 · 读取失败 \(item.unreadable ?? 0) 张")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !item.queries.isEmpty {Text(item.queries.joined(separator:" / ")).font(.caption).textSelection(.enabled)}
             Text(item.state).font(.footnote).foregroundStyle(.secondary)
         }.padding(.vertical,5)

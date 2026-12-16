@@ -26,8 +26,8 @@ cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/switch-model.sh 
 
 ### 从参考图到配方
 
-1. 在工坊选择参考图。私有服务器将同一张图并行交给 [Camie Tagger v2](https://huggingface.co/Camais03/camie-tagger-v2) 和 [Kaloscope 2.0](https://huggingface.co/heathcliff01/Kaloscope2.0)。每个 ONNX 会话使用一个 CPU 推理线程。前者处理画面、服装、角色，后者用 [ONNX 转换版](https://huggingface.co/DraconicDragon/Kaloscope-onnx/tree/main/v2.0) 的分类结果取前三位风格候选。类别表按实际模型输出核验，跳过无效或未知类别。分类得分低也会列出前三位。画师权重是可调整的起点，不能用作作者归属或真实混合比例。
-2. 「服务器反推」使用本地 [TIPO-500M](https://huggingface.co/KBlueLeaf/TIPO-500M) 时，点「反推这张参考图」可直接复制完整 NAI 正向串，或另存可编辑配方。TIPO 接收已识别标签和前三位画师，服务器保留候选顺序及主体事实，只接受有画面证据的补充。提示词仍可能有误，建议核对。模型使用请查看各自许可。
+1. 在工坊选择参考图。私有服务器将同一张图并行交给 [Camie Tagger v2](https://huggingface.co/Camais03/camie-tagger-v2) 和 [Kaloscope 2.0](https://huggingface.co/heathcliff01/Kaloscope2.0)。每个 ONNX 会话使用一个 CPU 推理线程。前者处理画面、服装、角色，后者用 [ONNX 转换版](https://huggingface.co/DraconicDragon/Kaloscope-onnx/tree/main/v2.0) 的分类结果取前三位风格候选。类别表按实际模型输出核验，跳过无效或未知类别。分类得分低时仍列出候选供核对，暂不分配权重。起始权重仅供试验。
+2. 「服务器反推」使用本地 [TIPO-500M](https://huggingface.co/KBlueLeaf/TIPO-500M) 时，点「反推这张参考图」可直接复制完整 NAI 正向串，或另存可编辑配方。TIPO 接收已识别标签。只有画师分数通过初筛时才附加前三位画师并开放加权草案，其他情况只提供主体词。服务器保留主体事实，只接受有画面证据的补充。提示词仍可能有误，建议核对。模型使用请查看各自许可。
 3. 要精修光影、负面词和权重，在「私有反推服务器」打开自动反推，选择「App 主模型看图精修」并保存，从工坊发起配方分析。App 会把原图和服务器候选送到设置的视觉主模型，使用本机保存的凭据。选择 TIPO 后仍可让主模型辅助。主模型需要支持图片和工具调用。
 
 ### 测图后
@@ -35,6 +35,14 @@ cd ~/wujiemeng && git pull --ff-only && sudo bash server/deploy/switch-model.sh 
 勾选「每次测图后与原图对比」时，手动与自动测图均先保存到画廊，再由 App 将当前参考图和测图发到已配对的私有服务。保留参考图至流程结束。两个模型分别评估两张图，重复输入可复用已保存的特征分数。对比报告列出原图前三位画师分数的变化、测图前三位画师、标签偏差和全图亮度、对比度、饱和度及边缘强度差值。主题和构图变化也会影响这些指标。对比失败会在画廊显示原因，不会重新提交生图。
 
 「单张测图后由主模型调整权重」开启且有画师与主模型凭据时，每次手动测图成功对比后，额外向主模型发送两张图和报告，可能产生 API 费用。每位画师单次最多调整 0.30。改动另存新版本，不自动生图。自动测图时把报告返回现有工具循环，让主模型结合图像继续调整。两个开关在原有自动反推已开启时默认开启，可单独关闭。
+
+### 反推报告与缓存兼容性
+
+接口版本保持为 1。旧版服务仍可与新版 App 配合，升级服务后可额外比较第四名边界和完整模型组合版本。
+
+- Camie 与 Kaloscope 组合模式保留 `artists` 和 `artist_candidates`。新增 `draft_eligible` 表示能否提供加权草案。第三名低于 `artist_threshold`（默认 0.10），或前四名中相邻分数差小于 0.005 时，返回 `false`。此时不提供可选的 `weight`，`artist_prompt` 为空，`pipeline.prompt` 只保留画面词。初筛规则未经有标注样本校准，仍需独立样图验证。
+- `visual_delta` 保持百分制差值，`regional_delta` 保持原始比例。比较接口新增 `regional_delta_points`，给出局部百分制差值。客户端优先显示该值，连接旧服务时对原始局部差值乘 100。
+- `/health` 与 `/api/predict` 新增 `profile_revision`，覆盖使用中的内容模型、画师模型和可选 TIPO。自动反推启用后，App 复用报告前只请求健康信息核对版本。候选数量、区域深度按已请求范围判定，标签数量、分数阈值、目标底模、连接和提示词整理方式必须一致。自动反推关闭时不会为补齐候选上传图片。
 
 ### 接口与维护
 

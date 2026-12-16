@@ -1150,6 +1150,7 @@ struct AtlasScan {
     var count=0
     var screens=0
     var notices=[String]()
+    var suppressed=false
     var samples=[ArtistSample]()
     var lastPage:[String:Any]?
 }
@@ -1288,13 +1289,19 @@ extension BrowserEngine {
             var seen=Set<String>(),seenViews=Set<String>(),lane=[ArtistLead]()
             var matched=false
             if AtlasQueryBook.descriptive(t.search) || AtlasQueryBook.descriptive(t.label) {
-                scan.notices.append("对比度和饱和度仅用于图像评分，请选择具体技法或已收录的画师")
+                scan.suppressed=true
+                scan.notices.append("已拦截，未提交。对比度和饱和度仅用于图像评分，请选择具体技法或已收录的画师")
                 continue
             }
             let queries:[String]
             if styleAliases,let index=AtlasQueryBook.book(model) {
                 queries=index.verified([t],hints:[])
             } else {queries=styleAliases ? [t.search,t.label] : [t.search]}
+            if queries.isEmpty {
+                scan.suppressed=true
+                scan.notices.append("本分册没有可核实的对应搜索词，未提交")
+                continue
+            }
             var tried=Set<String>()
             for keyword in queries where tried.insert(keyword).inserted {
                 do {
@@ -2029,6 +2036,10 @@ struct VisualCard {
     var preview=""
     var negative=""
     var book=""
+    var entryID=""
+    // Keep the viewport hash for click safety. Stable catalogue IDs let
+    // native and browser cards match even when thumbnails are resized.
+    var comparisonID:String {entryID.isEmpty || entryID.utf8.count>256 ? "web:"+key:entryID}
     var lane:Int {
         if path.contains("画风组") || title.contains("画风") {return 2}
         if path.contains("单画师") {return 1}
@@ -2085,7 +2096,7 @@ extension BrowserEngine {
             const text=sel=>card.querySelector(sel)?.textContent?.trim()||'';
             const title=text(box?'#lightboxTitle':'.card-title');
             const key=[card.dataset.id||'',title,text('.card-path'),text('.card-tags').slice(0,512),img.currentSrc||img.src].join('|');
-            results.push({key,title,path:text('.card-path'),preview:text('.card-tags'),id:button?.getAttribute('data-wujie-id')||'',x:x/vw,y:y/vh,w:w/vw,h:h/vh});
+            results.push({key,title,entryID:card.dataset.id||'',path:text('.card-path'),preview:text('.card-tags'),id:button?.getAttribute('data-wujie-id')||'',x:x/vw,y:y/vh,w:w/vw,h:h/vh});
             break;
         }
     }
@@ -2112,7 +2123,8 @@ extension BrowserEngine {
             let image=UIImage(cgImage:cropped)
             let key=ModelCache.digest(Data(raw.utf8))
             let card=VisualCard(key:key,title:title,image:image,path:row["path"] as? String ?? "",
-                preview:row["preview"] as? String ?? "",negative:listing["negative"] as? String ?? "",book:book)
+                preview:row["preview"] as? String ?? "",negative:listing["negative"] as? String ?? "",book:book,
+                entryID:row["entryID"] as? String ?? "")
             items.append((card,listing["positive"] as? String ?? ""))
         }
         return items

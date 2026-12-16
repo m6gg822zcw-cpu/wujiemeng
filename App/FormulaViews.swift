@@ -189,21 +189,18 @@ private struct FormulaCandidateView:View {
     }
     private var parts:some View {
         let rows=FormulaSyntax(item.positive).parts.map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}
+        let allowed=run.allowedSlots(item) ?? []
         return DisclosureGroup("指定可调项") {
-            Text("默认允许逐项试验。勾选后只允许改动这些项，其他权重、技法和顺序保持不变。").font(.caption)
+            Text("默认允许逐项试验。勾选后只调整选中的原方位置，可连续调权。删除或替换后，授权不会转给其他项目。").font(.caption)
             ForEach(Array(rows.indices),id:\.self) { index in
                 let key=rows[index]
                 Button {
                     var next=run
-                    var dictionary=next.openParts ?? [:]
-                    var chosen=dictionary[item.id] ?? []
-                    if !chosen.insert(key).inserted {chosen.remove(key)}
-                    dictionary[item.id]=chosen.isEmpty ? nil:chosen
-                    next.openParts=dictionary
+                    next.toggleSlot(index,for:item)
                     next.pending=nil
                     store.checkpoint(next)
                 } label: {
-                    Label(key,systemImage:run.openParts?[item.id]?.contains(key)==true ? "checkmark.circle.fill":"circle")
+                    Label("\(index+1) · "+key,systemImage:allowed.contains(index) ? "checkmark.circle.fill":"circle")
                 }
             }
         }

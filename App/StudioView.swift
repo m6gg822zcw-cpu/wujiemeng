@@ -81,6 +81,7 @@ struct StudioView: View {
             if researchNode.enabled && (agent.running || store.tab == 1) {
                 NodeTelemetry(compact:true)
             }
+            if !store.importStatus.isEmpty {ProgressView(store.importStatus).padding(8)}
             if agent.running { runningBar }
             bottomBar
         }
@@ -253,6 +254,12 @@ struct Workbench: View {
                     .onGeometryChange(for:Bool.self) { proxy in
                         proxy.frame(in:.named("workbenchScroll")).maxY > 0
                     } action: { headerOnScreen=$0 }
+                UnfinishedLabPicker(store:store) {
+                    selection=nil
+                    extraSelection=[]
+                    extraImages=[]
+                    sceneDescription=""
+                }.disabled(store.busy || loadingPhoto)
                 if let run=store.matchingLab {
                     AtlasPanel(store:store,agent:agent,browser:agent.browser,run:run)
                     Divider()
@@ -667,6 +674,9 @@ private struct BatchControls: View {
     let items: [UUID]
     @Binding var selection: BatchSelection
     var withdraw: ((Set<UUID>) throws -> Void)? = nil
+    var impact=LabDeletionImpact()
+    var forceRemove: ((Set<UUID>) async throws -> Void)? = nil
+    private var ordinary:Set<UUID> {selection.ids.subtracting(impact.protected)}
     let remove: (Set<UUID>) async throws -> Void
     @State private var confirming = false
     @State private var failure = ""
@@ -688,23 +698,36 @@ private struct BatchControls: View {
             }.buttonStyle(.bordered)
             if !failure.isEmpty { Text(failure).font(.caption).foregroundStyle(.red) }
         }.confirmationDialog("删除选中的 \(selection.ids.count) \(noun)？", isPresented: $confirming, titleVisibility: .visible) {
-            if let withdraw {
-                Button("删除并撤回关联评价",role:.destructive) {
-                    let ids=selection.ids
+            if let withdraw,!ordinary.isEmpty {
+                Button(impact.protected.isEmpty ? "删除并撤回关联评价":"仅删除普通图并撤回其评价",role:.destructive) {
+                    let ids=ordinary
                     Task {
                         do { try withdraw(ids); try await remove(ids); selection=BatchSelection() }
                         catch { failure=error.localizedDescription }
                     }
                 }
             }
-            Button(withdraw == nil ? "确认删除" : "仅删除图片", role: .destructive) {
-                let ids = selection.ids
-                Task {
-                    do { try await remove(ids); selection = BatchSelection() }
-                    catch { failure = error.localizedDescription }
+            if !ordinary.isEmpty {
+                Button(impact.protected.isEmpty ? (withdraw == nil ? "确认删除" : "仅删除图片") : "保留关键图，仅删除 \(ordinary.count) 张普通图", role: .destructive) {
+                    let ids = ordinary
+                    Task {
+                        do { try await remove(ids); selection = BatchSelection() }
+                        catch { failure = error.localizedDescription }
+                    }
+                }
+            }
+            if !impact.protected.isEmpty,let forceRemove {
+                Button("仍删除全部所选图片（含关键图）",role:.destructive) {
+                    let ids=selection.ids
+                    Task {
+                        do {try await forceRemove(ids);selection=BatchSelection()}
+                        catch {failure=error.localizedDescription}
+                    }
                 }
             }
             Button("取消", role: .cancel) {}
+        } message:{
+            if !impact.protected.isEmpty {Text(impact.warning)}
         }
     }
 }
@@ -1004,7 +1027,10 @@ struct GalleryPane: View {
                     Divider()
                 }
                 if !store.state.images.isEmpty {
-                    BatchControls(noun: "张原图", items: store.state.images.map(\.id), selection: $batch, withdraw: { try store.learning.revokeImages($0) }) {
+                    BatchControls(noun: "张原图", items: store.state.images.map(\.id), selection: $batch,
+                        withdraw: {try store.learning.revokeImages($0)},
+                        impact:store.state.deletionImpact(batch.ids),
+                        forceRemove:{try await store.deleteSelection(images:$0,includingProtected:true)}) {
                         try await store.deleteSelection(images: $0)
                     }.disabled(store.busy)
                 }
@@ -1035,6 +1061,7 @@ struct GalleryPane: View {
             }.padding(20).frame(maxWidth: 1100).frame(maxWidth: .infinity)
         }.fullScreenCover(item:$original) { test in originalViewer(test) { original=nil } }
         .sheet(item: $selected) { test in
+            let impact=store.state.deletionImpact([test.id])
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -1059,6 +1086,14 @@ struct GalleryPane: View {
                         Text(test.negative).font(.subheadline.monospaced()).textSelection(.enabled)
                         Button("删除这张图片", role: .destructive) { confirmDelete = true }.disabled(store.busy)
                         if !deleteError.isEmpty { Text(deleteError).foregroundStyle(.red) }
+                        if let run=store.state.progress(for:test.recipe.parentID ?? test.recipe.id) {
+                            Button("恢复原任务 · "+run.shortTaskName) {
+                                Task {
+                                    do {try await store.restoreLabInputs(run);selected=nil;store.tab=0}
+                                    catch {deleteError=error.localizedDescription}
+                                }
+                            }.disabled(store.busy)
+                        }
                         Button("使用这张图的配方") {
                             do {
                                 var copy = test.recipe
@@ -1073,15 +1108,19 @@ struct GalleryPane: View {
                 }.fullScreenCover(isPresented:$detailOriginal) { originalViewer(test) { detailOriginal=false } }
                 .onAppear { deleteError = "" }
                 .alert("删除测图和本机原图？", isPresented: $confirmDelete) {
-                    Button("同时撤回评价",role:.destructive) {
-                        do { try store.learning.revokeImages([test.id]); try store.deleteImage(test.id); selected=nil }
-                        catch { deleteError=error.localizedDescription }
+                    if impact.protected.isEmpty {
+                        Button("同时撤回评价",role:.destructive) {
+                            do { try store.learning.revokeImages([test.id]); try store.deleteImage(test.id); selected=nil }
+                            catch { deleteError=error.localizedDescription }
+                        }
                     }
-                    Button("仅删除图片", role: .destructive) {
-                        do { try store.deleteImage(test.id); selected = nil }
+                    Button(impact.protected.isEmpty ? "仅删除图片":"仍删除这张关键图", role: .destructive) {
+                        do { try store.deleteImage(test.id,includingProtected:!impact.protected.isEmpty); selected = nil }
                         catch { deleteError = error.localizedDescription }
                     }
                     Button("取消", role: .cancel) {}
+                } message:{
+                    if !impact.protected.isEmpty {Text(impact.warning)}
                 }.navigationTitle("测图详情").navigationBarTitleDisplayMode(.inline)
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { selected = nil } } }
             }

@@ -63,9 +63,15 @@ if "pipeline" in a:
     from PIL import Image, ImageOps
     assert a["artist_model"] == "DraconicDragon/Kaloscope-onnx"
     assert len(a["artists"]) == 3 and len({x["tag"] for x in a["artists"]}) == 3
-    assert all(0.05 <= x["weight"] <= 5 and x["source"] == "Kaloscope 2.0" for x in a["artists"])
+    assert all(x["source"] == "Kaloscope 2.0" for x in a["artists"])
+    eligible = a.get("draft_eligible", True)
+    if eligible:
+        assert all(0.05 <= x["weight"] <= 5 for x in a["artists"])
+    else:
+        assert all("weight" not in x for x in a["artists"])
+        assert a["artist_prompt"] == "" and a["prompt"] == a["pipeline"]["scene"]
     plan = a["pipeline"]
-    assert plan["prompt"] == a["prompt"] and a["prompt"].count("::artist:") == 3 and plan["scene"]
+    assert plan["prompt"] == a["prompt"] and a["prompt"].count("::artist:") == (3 if eligible else 0) and plan["scene"]
     if os.environ.get("WUJIE_MODEL", "").endswith("+tipo"):
         assert plan["mode"] == "tipo" and plan["completion_tokens"] > 0
     c = call("/api/predict?refiner=vlm&candidate_count=10", image)

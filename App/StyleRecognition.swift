@@ -199,20 +199,20 @@ struct StylePluginControls:View {
             if store.settings.evo.stylePlugin ?? true {
                 Toggle("用视觉模型核对局部",isOn:Binding(get:{ store.settings.evo.planStyle ?? true },set:{ store.settings.evo.planStyle=$0 }))
                 if store.settings.evo.planStyle ?? true {
-                    Text("渐进反推先观察原图，再核对灰度、边缘与最多 \(store.settings.evo.mode.patchCount) 个局部。复核和样图对照会增加模型用量，受请求预算控制。")
+                    Text("渐进反推在快速、标准、精细三档均可调用视觉模型。先观察原图，再核对灰度、边缘与最多 \(store.settings.evo.mode.patchCount) 个局部。复核和样图对照会增加模型用量，受请求预算控制。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Toggle("双库检索 · 主辅画风",isOn:Binding(get:{ store.settings.evo.styleIndex ?? true },set:{ store.settings.evo.styleIndex=$0 }))
                 if store.settings.evo.useStyleIndex {
                     Toggle("用 D 站核对标签",isOn:Binding(get:{ store.settings.evo.styleLive ?? true },set:{ store.settings.evo.styleLive=$0 }))
                         .disabled(!store.settings.dOptions.enabled || store.settings.evo.atlasOnly || store.settings.evo.mode == .eco)
-                    Text("ThetaCursed 与 MzMaXaM 名录随包提供。综合检索自动查库，混合探索缺人时补查，法典视觉只用法典。D 站核名沿用站点开关，节省模式仅查本地索引。只发送短标签，不发送原图。")
+                    Text("ThetaCursed 与 MzMaXaM 名录随包提供。综合检索自动查库，混合探索缺人时补查，法典视觉只用法典。D 站核名沿用站点开关，快速档核名仅查本地索引。只发送短标签，不发送原图。")
                         .font(.footnote).foregroundStyle(.secondary)
                     NavigationLink("查画风库与作品计数") { StyleLookupView() }
                 }
                 Text("主辅占比描述画法分布，画师权重另行调试。配方页可复制拆解 JSON 和通过核验的风格串。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Text("标准和精细模式最多增加 1 次识图请求，可能计费。使用已选复盘模型，未选择时使用主模型。节省模式只做本机测量。").font(.footnote).foregroundStyle(.secondary)
+                Text("渐进反推的画法识别最多分三步，分别为原图观察、局部分类、疑难复核。普通组装的快速档仅本机测量，其他档位最多增加一次分类。关闭局部核对仍会调用内容解析、法典选图和测图复盘，按实际请求计费。").font(.footnote).foregroundStyle(.secondary)
             } else {
                 Text("使用已输入的画风词和已有标签，缺词时用通用关键词找样图。").font(.footnote).foregroundStyle(.secondary)
             }

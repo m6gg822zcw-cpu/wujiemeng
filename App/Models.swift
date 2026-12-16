@@ -24,6 +24,8 @@ struct Settings: Codable, Equatable {
     }
     var reviewers: [ReviewProfile]?
     var inference: InferenceConnection?
+    var inferenceTop: Int?
+    var inferenceThreshold: Double?
     var useModelCache: Bool?
     var parallelAnalysis: Bool?
     var visualAPI: ReviewProfile?
@@ -94,6 +96,9 @@ struct Recipe: Codable, Identifiable {
     var styleEvidence: StyleEvidence?
     var originalPage: String? = nil
     var formula:StyleFormula?
+    // Parallel to the current top-level fields. A negative value denotes an
+    // insertion or replacement that is not part of the original permission.
+    var formulaSlots:[Int]?
     var approval:String?
     var access:FormulaAccess?
     var parentID: UUID? = nil
@@ -169,6 +174,17 @@ struct RunLog: Codable, Identifiable {
     var text: String
 }
 
+// One receipt per paid image. No key, address, raw prompt or source image.
+struct GenerationReceipt: Codable, Identifiable {
+    enum Status: String, Codable { case awaitingResponse, delivered }
+    var id=UUID()
+    let job:UUID
+    let digest:String
+    var status:Status = .awaitingResponse
+    var image:UUID?
+    var createdAt=Date()
+}
+
 struct SavedState: Codable {
     var artists: [ArtistRecord] = []
     var recipes: [Recipe] = []
@@ -180,6 +196,7 @@ struct SavedState: Codable {
     var parkedLabs:[String:LabRun]?
     var localTrials:[TrialMemory]?
     var formulaEffects:[FormulaEffect]?
+    var generationReceipts:[GenerationReceipt]?
 }
 
 enum PromptBuilder {

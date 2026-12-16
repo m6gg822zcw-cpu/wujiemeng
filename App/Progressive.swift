@@ -22,7 +22,8 @@ struct LabRun:Codable {
     var formulas:[StyleFormula]?
     var method:Reproduction?
     var protections:[String:FormulaAccess]?
-    var openParts:[String:Set<String>]?
+    var openParts:[String:Set<String>]? // Legacy labels, read on first edit.
+    var openSlots:[String:Set<Int>]?
     var pinned:String?
     var priority:StyleFormula?
     var oversized:String?
@@ -30,10 +31,12 @@ struct LabRun:Codable {
     var words=[String]()
     var verified=[String:String]()
     var best:UUID?
+    var highestSingle:UUID?
     var current:UUID?
     var baseline:UUID?
     var locked=Set<UUID>()
     var pending:LabStep?
+    var needsRollback:Bool?
     var keys=Set<String>()
     var history=[UUID]()
     var tries=0
@@ -70,6 +73,9 @@ struct LabStep:Codable {
     var label:String
     var kind:String
     var key:String
+    // Bind a confirmation to the actual first sample, even if a different
+    // candidate still holds the highest individual score.
+    var confirmationTarget:UUID?
     var sourceTrial:UUID?
     var sourceKey:String?
     var sent=false
@@ -220,13 +226,15 @@ enum LabCompiler {
         for (copy,label,kind) in StyleFormula.adjustments(run,best,precision:precision) {
             include(copy,label,kind)
         }
-        if let source=best.formula,run.mode(for:best) == .partial,run.openParts?[source.id] != nil { return result }
+        if let source=best.formula,run.mode(for:best) == .partial,run.allowedSlots(source) != nil { return result }
         let styles=split(best.style)
+        let originalSlots=best.formula == nil ? []:best.originalSlots
         if protectedTail {
             // Keep the ambiguous source byte-for-byte. Add only independent
             // prefixes on the authorized copy, never inside an open bracket.
             for term in run.words where !styles.contains(term) && FormulaSyntax(term).balanced {
                 var draft=best
+                draft.formulaSlots=[-1]+originalSlots
                 draft.style=term+", "+best.style
                 include(draft,"前置技法 · "+term,"technique")
             }
@@ -234,6 +242,7 @@ enum LabCompiler {
             for item in run.options.prefix(12) where !existing.contains(PromptBuilder.artistKey(item.tag)) {
                 guard let tag=try? PromptBuilder.validTag(item.tag),tag.hasPrefix("artist:"),FormulaSyntax(tag).balanced else {continue}
                 var draft=best
+                draft.formulaSlots=[-1]+originalSlots
                 draft.style="0.25::"+tag+"::, "+best.style
                 include(draft,"前置辅助 · "+tag,"artist")
             }
@@ -241,6 +250,7 @@ enum LabCompiler {
         }
         for term in run.words where !styles.contains(term) {
             var draft=best
+            if best.formula != nil { draft.formulaSlots=originalSlots+[-1] }
             draft.style=best.style.isEmpty ? term:best.style+", "+term
             include(draft,"加入技法 · "+term,"technique")
         }
@@ -319,7 +329,7 @@ extension StudioStore {
         return state.lab
     }
     var matchingLab:LabRun? {
-        guard let run=selectedLab,run.compatible(settings,reference:proofDigest,goal:goal) else { return nil }
+        guard reference != nil,let run=selectedLab,run.compatible(settings,reference:proofDigest,goal:goal) else { return nil }
         return run
     }
     func labProof(_ image:TestImage,draft:Recipe,prompt:String,active:Settings)->Bool {
@@ -465,6 +475,7 @@ extension StudioStore {
         guard saved.compatible(settings,reference:proofDigest,goal:goal) else {
             throw StudioError("原图、目标或生图参数已变化。请先恢复这份配方的原任务设置。")
         }
+        guard saved.needsRollback != true else {throw StudioError("关键图已主动删除，请先回到保留的轮次或新建试验。")}
         guard !saved.blocked else {throw StudioError("上次请求结果未知，请在试验面板核对，未重复提交。")}
         guard !saved.finished || optimizing else {throw StudioError("本次实测已结束，请选择继续优化")}
         guard !optimizing || saved.pending != nil || (saved.tries>0 && !saved.history.isEmpty) else {
@@ -547,3 +558,140 @@ struct RecipeBranch:Codable {
     }
 }
 
+
+// The launch slot and the parked tasks share one identity space. A receipt
+// may predate the first accepted recipe, so never enumerate by recipe IDs.
+extension LabRun {
+    var hasSavedReview:Bool { pending?.image != nil || bench?.pending?.image != nil }
+    var shortTaskName:String {
+        let label=goal.isEmpty ? scene:goal
+        return String(id.uuidString.prefix(8))+" · "+String(label.prefix(22))
+    }
+    var recoveryLabel:String {
+        if blocked {return "待核对请求 · 可能已扣费"}
+        if needsRollback==true {return "关键图已删除 · 需回退"}
+        if hasSavedReview {return "已保存图片 · 待复盘"}
+        return "已暂停 · 可继续"
+    }
+    func protectedImages() -> [UUID:String] {
+        var reasons=[UUID:String]()
+        func mark(_ image:UUID?,_ reason:String) {
+            if let image {reasons[image]=reason}
+        }
+        for branch in (branches ?? [:]).values {mark(branch.anchor,"微调基底")}
+        mark(recovery?.anchor,"校准依据")
+        mark(current,"当前轮次")
+        mark(baseline,"基准图")
+        mark(pending?.sourceTrial,"调整依据")
+        mark(best,"历史最佳")
+        mark(pending?.image,"待复盘图")
+        mark(bench?.pending?.image,"独立待评图")
+        return reasons
+    }
+}
+
+struct LabDeletionImpact {
+    var protected=Set<UUID>()
+    var affected=[String]()
+    var warning:String {
+        guard !protected.isEmpty else {return ""}
+        return affected.joined(separator:"\n")+"\n已保护 \(protected.count) 张关键图。强制删除会取消相关复盘或使任务需要手动回退。无保留轮次时只能新建试验。提交记录仍会保留。"
+    }
+}
+
+extension SavedState {
+    var allLabRuns:[LabRun] {
+        let parked=(parkedLabs ?? [:]).compactMap { key,run -> LabRun? in
+            guard run.id.uuidString==key,lab?.id != run.id else {return nil}
+            return run
+        }.sorted{$0.id.uuidString<$1.id.uuidString}
+        return [lab].compactMap{$0}+parked
+    }
+    var unfinishedLabs:[LabRun] {
+        let runs=allLabRuns.filter{!$0.finished || $0.blocked || $0.hasSavedReview}
+        return runs.filter{$0.blocked || $0.hasSavedReview}+runs.filter{!$0.blocked && !$0.hasSavedReview}
+    }
+    func deletionImpact(_ ids:Set<UUID>) -> LabDeletionImpact {
+        var impact=LabDeletionImpact()
+        guard !ids.isEmpty else {return impact}
+        var proofs=[UUID:Set<UUID>]()
+        for image in images {
+            if let trial=image.trial,let second=trial.confirmation {
+                proofs[trial.run,default:[]].formUnion([image.id,second])
+            }
+        }
+        for task in allLabRuns {
+            var reasons=task.protectedImages()
+            for id in proofs[task.id] ?? [] where reasons[id]==nil {reasons[id]="双种子凭据"}
+            let selected=Set(reasons.keys).intersection(ids)
+            guard !selected.isEmpty else {continue}
+            impact.protected.formUnion(selected)
+            let labels=Set(selected.compactMap{reasons[$0]}).sorted().joined(separator:"、")
+            impact.affected.append(task.shortTaskName+" · "+labels)
+        }
+        return impact
+    }
+
+    // Compute on the candidate snapshot only. StateWriter commits it and the
+    // file removals together. Never reset tries, testedSeed or the dedup keys.
+    mutating func detachLabImages(_ ids:Set<UUID>) throws {
+        guard !ids.isEmpty else {return}
+        func removed(_ image:UUID?) -> Bool {image.map(ids.contains) ?? false}
+        var invalidated=Set<UUID>()
+        for index in images.indices where removed(images[index].trial?.confirmation) {
+            if let trial=images[index].trial {invalidated.insert(trial.run)}
+            images[index].trial?.confirmation=nil
+        }
+        for var task in allLabRuns {
+            let affected=task.protectedImages().keys.contains(where:ids.contains)
+            if task.blocked && affected {throw StudioError(task.shortTaskName+" 有结果未知的请求，请先核对。")}
+            let lostBest=removed(task.best)
+            let lostPending=removed(task.pending?.image)
+            let lostBench=removed(task.bench?.pending?.image)
+            if lostBest && ((task.pending?.image != nil && !lostPending) || (task.bench?.pending?.image != nil && !lostBench)) {
+                throw StudioError(task.shortTaskName+" 仍有待评图，请先完成复盘或一并选择。")
+            }
+            task.history.removeAll(where:ids.contains)
+            if removed(task.baseline) {task.baseline=nil}
+            if removed(task.recovery?.anchor) {task.recovery=nil}
+            if let branches=task.branches {
+                task.branches=branches.filter{!ids.contains($0.value.anchor)}
+                if let key=task.workingID,task.branches?[key]==nil {task.workingID=nil}
+            }
+            if lostBench,var ticket=task.bench?.pending {
+                ticket.image=nil
+                task.bench?.finish(ticket,nil,"用户删除了验证图，保留提交记录")
+            }
+            if var board=task.bench {
+                for i in board.results.indices where removed(board.results[i].ticket.image) {
+                    var ticket=board.results[i].ticket
+                    ticket.image=nil
+                    board.results[i]=BenchResult(ticket:ticket,grade:board.results[i].grade,note:"图片已删除")
+                }
+                task.bench=board
+            }
+            if lostPending || ((lostBest || removed(task.pending?.sourceTrial)) && task.pending?.sent != true) {
+                if let step=task.pending,step.sent {task.keys.insert(step.key)}
+                task.pending=nil
+                task.next=""
+                task.status="已取消本轮 · 保留提交记录"
+            }
+            if lostBest {task.best=nil}
+            if removed(task.current) {task.current=task.best ?? task.history.last}
+            if lostBest || ((lostPending || affected) && task.best==nil && task.current==nil && !task.hasSavedReview && task.tries>0) {
+                task.needsRollback=true
+                task.finished=false
+                task.frozen=false
+                task.refining=nil
+                task.status="关键图已删除，原配方和提交记录已保留"
+                task.next="可在历史中回到保留的轮次。没有可用轮次时请新建试验。"
+            } else if invalidated.contains(task.id) && task.finished {
+                task.finished=false
+                task.status="复测图已删除 · 双种子凭据不完整"
+                task.next=""
+            }
+            if lab?.id==task.id {lab=task}
+            else {parkedLabs?[task.id.uuidString]=task}
+        }
+    }
+}

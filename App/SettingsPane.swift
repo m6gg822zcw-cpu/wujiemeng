@@ -3,8 +3,24 @@ import SwiftUI
 struct SettingsPane: View {
     @ObservedObject var store: StudioStore
     @Environment(\.dismiss) private var dismiss
-    @State private var modelKey = Keychain.read("model")
-    @State private var naiKey = Keychain.read("nai")
+    @State private var draft:ConnectionDraft
+    @State private var loadIssue=false
+    @State private var legacy=false
+    init(store:StudioStore) {
+        self.store=store
+        let loaded=try? ConnectionSecrets.load()
+        let value=ConnectionDraft(store.settings,secrets:loaded ?? ConnectionSecrets())
+        _draft=State(initialValue:value)
+        _loadIssue=State(initialValue:loaded==nil)
+        _legacy=State(initialValue:(value.modelKey.isEmpty && !Keychain.read("model").isEmpty) ||
+                        (value.naiKey.isEmpty && !Keychain.read("nai").isEmpty))
+    }
+    private func address(_ service:ConnectionSecrets.Service)->Binding<String> {
+        Binding(get:{service == .model ? draft.apiBase:draft.naiBase},set:{ value in
+            draft.move(service,to:value)
+            if service == .model {models=[]; status=""}
+        })
+    }
     @State private var models: [String] = []
     @State private var testing = false
     @State private var status = ""
@@ -12,7 +28,7 @@ struct SettingsPane: View {
     @State private var cacheStats: ModelCache.Stats?
 
     private var officialNAI: Bool {
-        URL(string: store.settings.naiBase)?.host?.lowercased() == "image.novelai.net"
+        draft.official
     }
     var body: some View {
         NavigationStack {
@@ -28,29 +44,37 @@ struct SettingsPane: View {
                 Section {
                     Text("模型接收参考图和网页截图，调用 App 工具完成任务。使用支持视觉与工具调用的 Chat Completions 兼容 API。")
                         .font(.subheadline).foregroundStyle(.secondary)
-                    TextField("模型 API 基础地址，包含 /v1", text: $store.settings.apiBase)
+                    if legacy {Text("旧版密钥没有绑定地址。请核对地址，重新填写相应密钥并保存。").foregroundStyle(.orange).font(.footnote)}
+                    if loadIssue {Text("钥匙串未能读取，请解锁后重新打开设置。").foregroundStyle(.red)}
+                    Text("主模型和 NAI 连接点保存后生效。切换地址会切换到该地址独立的密钥。").font(.footnote)
+                    TextField("模型 API 基础地址，包含 /v1", text: address(.model))
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("模型 API Key", text: $modelKey).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("模型 ID", text: $store.settings.model).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("模型 API Key", text: $draft.modelKey).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("模型 ID", text: $draft.model).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button(testing ? "正在连接…" : "连接并读取模型列表") {
                         Diagnostics.shared.mark("读取模型列表")
+                        let settings=draft.applying(to:store.settings)
+                        let token=draft.modelKey
                         testing = true
                         Task {
                             defer { testing = false }
                             do {
-                                models = try await APIClient().models(settings: store.settings, key: modelKey)
+                                let found=try await APIClient().models(settings:settings,key:token)
+                                guard draft.apiBase.trimmingCharacters(in:.whitespacesAndNewlines)==settings.apiBase,
+                                      draft.modelKey==token else {return}
+                                models=found
                                 status = "连接成功，读取到 \(models.count) 个模型。列表成功不代表模型支持视觉与工具调用。"
                             } catch { status = error.localizedDescription }
                         }
-                    }.disabled(testing)
+                    }.disabled(testing || loadIssue)
                     if !models.isEmpty {
-                        Picker("选择模型", selection: $store.settings.model) {
-                            Text(store.settings.model.isEmpty ? "手动填写" : store.settings.model).tag(store.settings.model)
-                            ForEach(models.filter { $0 != store.settings.model }, id: \.self) { Text($0).tag($0) }
+                        Picker("选择模型", selection: $draft.model) {
+                            Text(draft.model.isEmpty ? "手动填写" : draft.model).tag(draft.model)
+                            ForEach(models.filter { $0 != draft.model }, id: \.self) { Text($0).tag($0) }
                         }
                     }
                     if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
-                } header: { Text("主模型 · 检索与组装") }
+                } header: { Text("主模型 · 检索与组装") }.disabled(testing)
 
                 Section("检索与学习") {
                     NavigationLink { DanSearchView(store:store) } label: {
@@ -62,7 +86,7 @@ struct SettingsPane: View {
                     NavigationLink { NAICatalogView(store:store) } label: {
                         Label("NAI 本地资料库",systemImage:"books.vertical")
                     }
-                    NavigationLink { VisualSettings(store:store,primaryKey:modelKey) } label: {
+                    NavigationLink { VisualSettings(store:store,primaryKey:ConnectionSecrets.reader(store.settings)("model")) } label: {
                         Label("测图自动复盘",systemImage:"photo.on.rectangle.angled")
                         Spacer()
                         if let mode=store.settings.visualChoice {
@@ -91,23 +115,24 @@ struct SettingsPane: View {
                         }
                     }
                 }.task { cacheStats = await ModelCache.shared.stats() }
+                StorageManager(store:store)
                 Section("多模型分析") {
                     Toggle("启用并行分析与复核", isOn: Binding(
                         get: { store.settings.parallelAnalysis ?? false },
                         set: { store.settings.parallelAnalysis = $0 }
                     ))
                     NavigationLink("协作模型（\(store.settings.reviewers?.count ?? 0)）") {
-                        ReviewerSettings(store: store, primaryKey: modelKey)
+                        ReviewerSettings(store: store, primaryKey: ConnectionSecrets.reader(store.settings)("model"))
                     }
                     Text("开启后，主模型与协作模型会分别收到需求和参考图，独立分析并复核草案。每个模型分别消耗 API 额度。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
                 Section {
-                    TextField("NAI 基础地址", text: $store.settings.naiBase)
+                    TextField("NAI 基础地址", text: address(.nai))
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("Persistent API Token", text: $naiKey).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Picker("NAI 图像模型", selection: $store.settings.naiModel) {
+                    SecureField("Persistent API Token", text: $draft.naiKey).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Picker("NAI 图像模型", selection: $draft.naiModel) {
                         Text("V5 Full").tag(Settings.full5)
                         Text("V4.5 Full").tag("nai-diffusion-4-5-full")
                         Text("V4.5 Curated").tag("nai-diffusion-4-5-curated")
@@ -116,7 +141,7 @@ struct SettingsPane: View {
                     }
                     Text("NAI Token 可在官网账户设置的 API Token 中获取。支持 V5 Full、V4.5 和 V4 文生图。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("网关允许模型自动测图", isOn: $store.settings.automatedTests).disabled(officialNAI)
+                    Toggle("网关允许模型自动测图", isOn: $draft.automated).disabled(officialNAI)
                     Text(officialNAI
                          ? "官方直连时，在任务栏逐张确认测图。每次都会对比参考图，未达标会自动补搜替代画师。"
                          : "仅适用于提供 NAI generate-image 协议并允许自动化的网关。开启后可自动测图并产生费用，默认不限次数，可随时停止。")
@@ -200,7 +225,7 @@ struct SettingsPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Link("NAI 官方接口文档", destination: URL(string: "https://image.novelai.net/docs/index.html")!)
                     Button("恢复 QuickTagCloud 法典地址") { store.settings.codexURL = Settings.atlas }
-                    Text("无间梦境 5.2.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
+                    Text("无间梦境 5.3.0 · iOS 17+").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .disabled(store.busy)
@@ -210,16 +235,52 @@ struct SettingsPane: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         do {
-                            _ = try APIURL.endpoint(store.settings.apiBase, path: "models")
-                            _ = try APIURL.endpoint(store.settings.naiBase, path: "ai/generate-image")
-                            try Keychain.write("model", value: modelKey)
-                            try Keychain.write("nai", value: naiKey)
-                            if officialNAI { store.settings.automatedTests = false }
+                            store.settings = try draft.saved(over:store.settings)
                             dismiss()
                         } catch { status = error.localizedDescription }
-                    }.disabled(store.busy).accessibilityIdentifier("settingsSave")
+                    }.disabled(store.busy || testing || loadIssue).accessibilityIdentifier("settingsSave")
                 }
             }
         }
+    }
+}
+
+private struct StorageManager:View {
+    @ObservedObject var store:StudioStore
+    @State private var plan:StoragePreview?
+    @State private var working=false
+    @State private var confirming=false
+    @State private var note=""
+    private func size(_ bytes:Int)->String {ByteCountFormatter.string(fromByteCount:Int64(bytes),countStyle:.file)}
+    private func scan(_ names:Set<String> = []) {
+        guard !working else {return}
+        working=true
+        note=""
+        Task {
+            defer {working=false}
+            do {
+                plan=try await store.storagePreview(removing:names)
+                if !names.isEmpty {note="清理完成，仍被引用的图片已保留。"}
+            } catch {plan=nil; note=error.localizedDescription}
+        }
+    }
+    var body:some View {
+        Section("图片占用与清理") {
+            Button("检查图片占用"){scan()}
+            if working {ProgressView("正在核对任务、画廊与评价…")}
+            if let plan {
+                LabeledContent("参考图副本",value:size(plan.sourceBytes))
+                LabeledContent("配方预览",value:size(plan.formulaBytes))
+                LabeledContent("原生法典缓存",value:size(plan.cachedBytes))
+                Text("法典缓存最多 256 MiB，优先淘汰最久未用的条目。").font(.footnote)
+                Button("清理无引用副本 · "+size(plan.reclaimable),role:.destructive){confirming=true}
+                    .disabled(plan.removable.isEmpty)
+                    .confirmationDialog("仅清理未被使用的参考图副本与配方预览，共 "+String(plan.removable.count)+" 项。保留画廊原图。",isPresented:$confirming,titleVisibility:.visible) {
+                        Button("确认清理",role:.destructive){scan(Set(plan.removable.keys))}
+                        Button("取消",role:.cancel){}
+                    }
+            }
+            if !note.isEmpty {Text(note).font(.footnote)}
+        }.disabled(working)
     }
 }

@@ -157,6 +157,7 @@ struct StyleBench:Codable {
     // Use one common scene before spending on a second one. Keep the next
     // finalist slot open until both sources have had a chance to nominate.
     mutating func choose(_ available:[StyleFormula],report:AtlasSearch,policy:BenchPolicy,evidence:String)->BenchTicket? {
+        if let pending,pending.image != nil {return pending}
         guard !paused,policy.limit>0,spent<policy.limit else {return nil}
         if let pending {return pending}
         if order.isEmpty {order=BenchScene.order(evidence:evidence)}

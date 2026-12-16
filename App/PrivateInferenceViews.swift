@@ -150,6 +150,11 @@ struct InferenceSettingsView: View {
             let result = try await InferenceClient.health(cfg, auth, inventory: true)
             try Task.checkCancellation()
             health = result
+            if cfg == store.settings.inference, let cached = store.inferenceReport,
+               result.status == "ready", !cached.matches(result) {
+                store.inferenceReport = nil
+                store.log("私有反推","服务器模型版本已变化，请重新反推。")
+            }
             let state = result.status == "ready" ? "模型已就绪" : result.status == "loading" ? "模型加载中" : result.detail
             message = "通道已连通 · " + state + "\n" + result.mirror
         } catch {
@@ -162,12 +167,12 @@ struct InferenceResultView: View {
     @ObservedObject var agent: AgentEngine
     @ObservedObject var store: StudioStore
     @State private var task: Task<Void,Never>?
-    @State private var top = 10
-    @State private var threshold = 0.35
+    private var top: Int { store.settings.inferenceTop ?? 10 }
+    private var threshold: Double { store.settings.inferenceThreshold ?? 0.35 }
     @State private var weights: [String:Int] = [:]
     @State private var status = ""
     @Environment(\.dismiss) private var dismiss
-    private var report: InferenceResult? { store.inferenceReport }
+    private var report: InferenceResult? { store.currentInference }
     var body: some View {
         NavigationStack {
             Form {
@@ -175,11 +180,18 @@ struct InferenceResultView: View {
                     NavigationLink(store.settings.inference == nil ? "配置私有服务器" : "查看服务器 ONNX 模型") {
                         InferenceSettingsView(store:store)
                     }
-                    Stepper("标签数量 \(top)",value:$top,in:3...15)
+                    Stepper("标签数量 \(top)",value:Binding(get:{top},set:{store.settings.inferenceTop=$0}),in:3...15)
+                        .disabled(task != nil || store.busy)
                     LabeledContent("分数阈值",value:threshold.formatted(.percent.precision(.fractionLength(0))))
-                    Slider(value:$threshold,in:0...1,step:0.05)
+                    Slider(value:Binding(get:{threshold},set:{store.settings.inferenceThreshold=$0}),in:0...1,step:0.05)
+                        .disabled(task != nil || store.busy)
+                    if store.inferenceReport != nil && report == nil {
+                        Text(store.settings.inference?.automatic == true ?
+                             "旧报告不适用，下次自动反推时补取。" : "反推条件已变化，请手动重新反推。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Button(task == nil ? "反推这张参考图" : "正在反推…") { start() }
-                        .disabled(task != nil || store.settings.inference == nil || store.reference == nil)
+                        .disabled(task != nil || store.busy || store.settings.inference == nil || store.reference == nil)
                     if task != nil { Button("取消请求") { task?.cancel() } }
                     if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
                 }
@@ -201,11 +213,13 @@ struct InferenceResultView: View {
                         }
                     } else if store.settings.evo.depth>0 { Text("未返回区域线索，继续使用整图和法典。").font(.caption) }
                     if let list=r.artist_candidates { Text("服务器候选 \(list.count) 位 · 可在工坊交叉核验").font(.caption) }
-                    if let plan = r.pipeline {
+                    if let plan = r.displayPipeline {
                         Section(plan.mode == "tipo" ? "TIPO-500M · NAI 提示词" : "主模型精修前 · 候选串") {
                             Text(plan.prompt).font(.callout).textSelection(.enabled)
                             Text(plan.note).font(.footnote).foregroundStyle(.secondary)
-                            Button("复制完整提示词") { UIPasteboard.general.string = plan.prompt; status = "已复制完整提示词" }
+                            Button(r.maySaveWeightedDraft ? "复制完整提示词" : "复制主体提示词") {
+                                UIPasteboard.general.string = plan.prompt; status = "已复制提示词"
+                            }.disabled(plan.prompt.isEmpty)
                             Button("仅保存服务器草案（不查法典）") {
                                 do {
                                     let artists = try store.pipelineArtists(r)
@@ -214,7 +228,7 @@ struct InferenceResultView: View {
                                     try store.addRecipe(draft)
                                     status = "已保存，可在配方中调权重或测图"
                                 } catch { status = error.localizedDescription }
-                            }.disabled(store.busy || task != nil)
+                            }.disabled(store.busy || task != nil || !r.maySaveWeightedDraft)
                         }
                     }
                     Section("画面标签") {
@@ -223,10 +237,22 @@ struct InferenceResultView: View {
                         }
                         Button("复制 NAI 标签串") { copy(r.tags.map(\.tag)) }.disabled(r.tags.isEmpty)
                     }
-                    Section("画风相近的画师") {
-                        if r.artists.isEmpty { Text("这张图的风格证据不足，可继续用法典查找画师。") }
-                        ForEach(r.artists,id:\.tag) { a in row(a.tag,detail:a.evidence + " · " + a.source + " · " + a.model_fit) }
-                        Button("复制画师串") { copy(r.artists.map(\.tag)) }.disabled(r.artists.isEmpty)
+                    if r.weakRanking {
+                        Section("待核对的画师线索") {
+                            Text("分数偏低或接近，名次不能决定权重。请先对照法典样图。").font(.footnote)
+                            ForEach(r.artist_candidates ?? r.artists,id:\.tag) { a in
+                                VStack(alignment:.leading) {
+                                    Text(a.tag).textSelection(.enabled)
+                                    Text(a.evidence + " · " + a.source).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } else {
+                        Section("画风相近的画师") {
+                            if r.artists.isEmpty { Text("这张图的风格证据不足，可继续用法典查找画师。") }
+                            ForEach(r.artists,id:\.tag) { a in row(a.tag,detail:a.evidence + " · " + a.source + " · " + a.model_fit) }
+                            Button("复制画师串") { copy(r.artists.map(\.tag)) }.disabled(r.artists.isEmpty)
+                        }
                     }
                     Text("\(r.model) · \(r.cache_hit ? "命中缓存" : "本次推理")").font(.caption)
                 }
@@ -240,6 +266,7 @@ struct InferenceResultView: View {
     private func start() {
         guard let cfg = store.settings.inference, let image = store.reference else { return }
         let revision = store.referenceRevision, model = store.settings.naiModel
+        let need = store.settings.inferenceRequest(cfg)
         store.inferenceReport = nil; weights = [:]; status = ""
         task = Task {
             defer { task = nil }
@@ -247,13 +274,14 @@ struct InferenceResultView: View {
                 try await QualityCheck.validate([image])
                 try Task.checkCancellation()
                 guard revision==store.referenceRevision else { return }
-                let result = try await InferenceClient.predict(image,model:model,connection:cfg,top:top,threshold:threshold,candidateCount:store.settings.candidateCount,fusionDepth:store.settings.evo.depth)
+                let result = try await InferenceClient.predict(image,model:model,connection:cfg,
+                    top:need.top,threshold:need.threshold,candidateCount:need.count,fusionDepth:need.depth)
                 try Task.checkCancellation()
-                guard revision == store.referenceRevision, cfg == store.settings.inference, model == store.settings.naiModel else { return }
+                guard revision == store.referenceRevision, cfg == store.settings.inference, result.covers(store.settings.inferenceRequest(cfg)) else { return }
                 store.inferenceReport = result
                 if cfg.preferences.enabled {
                     try await store.learning.prepare([image],settings:store.settings,fresh:true)
-                    let candidates = result.artists.compactMap { artist -> LearnedArtist? in
+                    let candidates = (result.weakRanking ? [] : result.artists).compactMap { artist -> LearnedArtist? in
                         let key = PromptBuilder.artistKey(artist.tag).replacingOccurrences(of:" ",with:"_")
                         guard let w=artist.weight, (0.05...5).contains(w), key.range(of:#"^[\w.()~!+'@&\-]{1,113}$"#,options:.regularExpression) != nil else { return nil }
                         return LearnedArtist(tag:"artist:"+key,weight:(w*100).rounded()/100)
@@ -280,7 +308,7 @@ struct InferenceResultView: View {
 
 extension StudioStore {
     func pipelineArtists(_ result: InferenceResult) throws -> [ArtistWeight] {
-        guard result.pipeline != nil, result.artists.count == 3 else { throw StudioError("缺少三位画师候选") }
+        guard result.maySaveWeightedDraft else { throw StudioError("画师证据不足，请先对照独立样图") }
         var keys = Set<String>()
         for artist in result.artists {
             _ = try PromptBuilder.validTag(artist.tag)

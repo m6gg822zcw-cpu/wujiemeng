@@ -23,6 +23,21 @@ struct AnalysisExtension: Codable, Identifiable {
     var restoredCopy:Bool?
 }
 
+enum ExtensionBudget {
+    // Share the budget fairly. Hand spare capacity from shorter items to longer ones.
+    static func divide(_ lengths:[Int],limit:Int) -> [Int] {
+        var result=Array(repeating:0,count:lengths.count)
+        var space=max(0,limit-max(0,lengths.count-1)*2)
+        let order=lengths.indices.sorted { lengths[$0]<lengths[$1] }
+        for (offset,index) in order.enumerated() {
+            let n=min(lengths[index],space/(order.count-offset))
+            result[index]=n
+            space-=n
+        }
+        return result
+    }
+}
+
 enum ExtensionImport {
     static let byteLimit = 8 * 1024 * 1024
     static func parse(_ data: Data, filename: String) throws -> AnalysisExtension {
@@ -168,7 +183,7 @@ enum ExtensionImport {
         try JSONEncoder().encode(items).write(to:Disk.root.appendingPathComponent("extensions-v1.json"),options:[.atomic,.completeFileProtection])
         extensions = items
     }
-    func extensionNotes(_ phase: ExtensionHook, goal: String, draft: [String:Any] = [:]) async throws -> String {
+    func extensionNotes(_ phase: ExtensionHook, goal: String, draft: [String:Any] = [:], limit:Int? = nil) async throws -> String {
         for skipped in extensions where skipped.enabled && skipped.hooks.contains(phase) && NativeModules.includes(skipped) {
             log("扩展跳过",phase.label+" · "+skipped.name+" 已内置")
         }
@@ -181,6 +196,7 @@ enum ExtensionImport {
             input["reference"] = ["width":Int(ref.size.width),"height":Int(ref.size.height),"dataURL":try ref.modelDataURL(maxSide:512),"rgb8x8":sampledColors(ref)] as [String:Any]
         }
         var notes: [String] = []
+        var labels: [String] = []
         for item in active {
             try Task.checkCancellation()
             do {
@@ -188,13 +204,24 @@ enum ExtensionImport {
                 if item.kind == .plugin { result = try await LocalAnalysisPlugin.run(source:item.source,input:input) }
                 else { result = item.source }
                 notes.append("[\(item.kind.label) · \(item.name)]\n" + result)
-                log("扩展", phase.label + " · " + item.name + " · 已应用")
+                labels.append(item.name)
+                log("扩展", phase.label + " · " + item.name + (item.kind == .plugin ? " · 已执行":" · 已读取"))
             } catch {
                 try Task.checkCancellation()
                 log("扩展失败", phase.label + " · " + item.name + " · " + error.localizedDescription)
             }
         }
-        return notes.joined(separator:"\n\n")
+        if let limit {
+            let quotas=ExtensionBudget.divide(notes.map { $0.prefix(limit+1).count },limit:limit)
+            for i in notes.indices {
+                let chunk=notes[i].prefix(quotas[i])
+                if chunk.endIndex != notes[i].endIndex {
+                    log("扩展篇幅",phase.label+" · "+labels[i]+" · "+(chunk.isEmpty ? "本次未使用":"已截短至 \(quotas[i]) 字符"))
+                }
+                notes[i]=String(chunk)
+            }
+        }
+        return notes.filter{!$0.isEmpty}.joined(separator:"\n\n")
     }
 }
 

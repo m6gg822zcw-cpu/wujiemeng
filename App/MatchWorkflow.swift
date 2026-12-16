@@ -76,6 +76,9 @@ extension StudioStore {
             return "双种子实测通过 · 最终配方"
         }
         if (reference==nil || proofDigest != nil),tests.contains(where:{ $0.proves(draft,prompt:text,using:active,reference:proofDigest) }) {
+            if state.progress(for:draft.id) != nil || state.images.contains(where:{$0.trial?.run==draft.id}) {
+                return "单图通过 · 尚未通过双种子验证"
+            }
             return reference==nil ? "原参考图实测通过 · 最终配方":"实测通过 · 最终配方"
         }
         if tests.contains(where:{$0.trial != nil && $0.usableForAnalysis}) { return "已逐项实测 · 尚未通过双种子验证" }

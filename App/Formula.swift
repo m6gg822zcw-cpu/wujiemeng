@@ -193,6 +193,25 @@ struct StyleFormula:Codable,Identifiable {
 }
 
 extension Recipe {
+    var originalSlots:[Int] {
+        guard let source=formula else {return []}
+        let current=FormulaSyntax(style).parts
+        let original=FormulaSyntax(source.positive).parts
+        let unknown=Array(repeating:-1,count:current.count)
+        if let slots=formulaSlots {
+            guard slots.count==current.count else {return unknown}
+            return slots
+        }
+        // A legacy, already adjusted recipe has no edit history for its slots.
+        // Recover only unambiguous positions, never transfer an unlock by name.
+        guard current.count==original.count else {return unknown}
+        func identity(_ text:String)->String {
+            let label=text.trimmingCharacters(in:.whitespacesAndNewlines)
+            return label.replacingOccurrences(of:#"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)::(.+)::$"#,
+                                              with:"$1",options:.regularExpression)
+        }
+        return current.indices.map {identity(current[$0])==identity(original[$0]) ? $0:-1}
+    }
     mutating func authorize(_ library:[ArtistRecord]) throws {
         if let formula { approval=formula.approval(self,added:try PromptBuilder.artistString(self,library:library)) }
     }
@@ -200,6 +219,7 @@ extension Recipe {
         guard let formula else { return }
         artists=[]
         style=formula.positive
+        formulaSlots=nil
         negative=formula.negative
         access = .locked
         approval=nil
@@ -207,6 +227,20 @@ extension Recipe {
 }
 
 extension LabRun {
+    func allowedSlots(_ source:StyleFormula)->Set<Int>? {
+        if let slots=openSlots?[source.id] {return slots}
+        guard let labels=openParts?[source.id] else {return nil}
+        let fields=FormulaSyntax(source.positive).parts
+        return Set(fields.indices.filter {labels.contains(fields[$0].trimmingCharacters(in:.whitespacesAndNewlines))})
+    }
+    mutating func toggleSlot(_ index:Int,for source:StyleFormula) {
+        guard FormulaSyntax(source.positive).parts.indices.contains(index) else {return}
+        var chosen=allowedSlots(source) ?? []
+        if !chosen.insert(index).inserted {chosen.remove(index)}
+        if openSlots==nil {openSlots=[:]}
+        openSlots?[source.id]=chosen.isEmpty ? nil:chosen
+        openParts?[source.id]=nil
+    }
     var sources:[StyleFormula] { formulas ?? [] }
     var strategy:Reproduction { method ?? .progressive }
     func mode(for draft:Recipe)->FormulaAccess {
@@ -260,13 +294,14 @@ extension StyleFormula {
         // may be reweighted. Never repair or reinterpret the unknown tail.
         if !layout.balanced && layout.parts.count<2 {return []}
         var results=[(Recipe,String,String)]()
-        let allowed=run.openParts?[source.id]
+        let allowed=run.allowedSlots(source)
+        let slots=best.originalSlots
         let pattern=try? NSRegularExpression(pattern:#"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))::"#)
         for (i,field) in layout.parts.enumerated() {
             if !layout.balanced && (i>0 || !FormulaSyntax(field).balanced || field.contains("，") || best.style.contains("，")) {continue}
             let label=field.trimmingCharacters(in:.whitespacesAndNewlines)
             guard !label.isEmpty,label.count<1800 else { continue }
-            if let allowed,run.mode(for:best) == .partial,!allowed.contains(label) { continue }
+            if let allowed,run.mode(for:best) == .partial,!allowed.contains(slots[i]) { continue }
             let names=FormulaSyntax.names(label)
             guard names.count<=1 else { continue }
             let name=names.first ?? String(label.prefix(58))
@@ -284,6 +319,7 @@ extension StyleFormula {
                 var changed=layout.parts
                 changed[i]=field.replacingOccurrences(of:label,with:replacement,options:.literal)
                 var draft=best
+                draft.formulaSlots=slots
                 draft.style=changed.joined(separator:",")
                 results.append((draft,"调权 · "+name+" → "+printed,"weight"))
             }
@@ -292,6 +328,8 @@ extension StyleFormula {
                 var changed=layout.parts
                 changed.remove(at:i)
                 var draft=best
+                draft.formulaSlots=slots
+                draft.formulaSlots?.remove(at:i)
                 draft.style=changed.joined(separator:",")
                 results.append((draft,"移除 · "+name,"prune"))
             }
@@ -302,6 +340,8 @@ extension StyleFormula {
                     var changed=layout.parts
                     changed[i]=field.replacingCharacters(in:range,with:new.tag)
                     var draft=best
+                    draft.formulaSlots=slots
+                    draft.formulaSlots?[i] = -1
                     draft.style=changed.joined(separator:",")
                     results.append((draft,"替换 · "+artist+" → "+new.tag,"swap"))
                 }

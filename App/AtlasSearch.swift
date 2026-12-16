@@ -25,6 +25,9 @@ struct AtlasTrail:Codable {
     var details=0
     var valid=0
     var failures=0
+    // Optional fields keep 5.2 reports readable.
+    var duplicates:Int?
+    var unreadable:Int?
     var finished=false
 }
 struct AtlasNomination:Identifiable,Codable {
@@ -45,6 +48,31 @@ struct AtlasSearch:Codable {
     var events=[String]()
     var repeated=0
     var usedKeywords=[String]()
+    var reviewedByBook:[String:Set<String>]?
+    private func scope(_ model:String)->String {
+        model+"|"+(VisionSource.book(model) ?? "web")
+    }
+    func reviewed(_ model:String)->Set<String> {
+        reviewedByBook?[scope(model)] ?? []
+    }
+    // A successful zero-pick vote is still a comparison. Network, decoding
+    // and response format failures stay retryable on the next pass.
+    mutating func remember(_ ids:[String],model:String) {
+        guard !ids.isEmpty else {return}
+        let key=scope(model)
+        if reviewedByBook==nil {reviewedByBook=[:]}
+        reviewedByBook?[key,default:[]].formUnion(ids)
+    }
+    mutating func retryDetail(_ id:String,model:String) {
+        let key=scope(model)
+        reviewedByBook?[key]?.remove(id)
+    }
+    mutating func skipped(_ route:AtlasRoute,duplicates:Int=0,unreadable:Int=0) {
+        guard let i=routes.firstIndex(where:{$0.route==route}) else {return}
+        let old=routes[i]
+        routes[i].duplicates=(old.duplicates ?? 0)+duplicates
+        routes[i].unreadable=(old.unreadable ?? 0)+unreadable
+    }
     var compared:Int {routes.reduce(0){$0+$1.compared}}
     var completed:Int {routes.filter(\.finished).count}
     var primary:String {picks.first(where:{$0.selected})?.title ?? picks.first?.title ?? ""}
@@ -111,7 +139,8 @@ struct AtlasSearch:Codable {
     mutating func finish(_ route:AtlasRoute,reason:String?=nil) {
         guard let i=routes.firstIndex(where:{$0.route==route}) else {return}
         let row=routes[i]
-        let fallback=row.compared==0 ? "未取得可比较样图":row.valid==0 ? "未找到可用原方":"已核对 \(row.valid) 套"
+        let empty=(row.duplicates ?? 0)>0 && row.failures==0 ? "本次范围内没有新样图":"未取得可比较样图"
+        let fallback=row.compared==0 ? empty:row.valid==0 ? "未找到可用原方":"已核对 \(row.valid) 套"
         report(route,reason ?? (row.failures>0 && row.valid==0 ? "部分读取失败 · "+fallback:fallback),log:true)
         routes[i].finished=true
     }
@@ -137,28 +166,32 @@ struct AtlasSearch:Codable {
     }
 }
 
-// Accept legacy numeric arrays and a rationale from the current protocol.
-// Ignore freeform instructions, unknown IDs, duplicate choices and booleans.
+// Never promote a rejection list, an array inside an explanation or a
+// truncated reply. The legacy protocol is a complete top-level JSON array.
 struct AtlasDecision {
-    var indexes:[Int]
-    var reason:String
+    let indexes:[Int]
+    let reason:String
+    let valid:Bool
     static func decode(_ text:String,count:Int)->Self {
-        if let a=text.firstIndex(of:"{"),let b=text.lastIndex(of:"}"),a<b,
-           let value=try? JSONSerialization.jsonObject(with:Data(text[a...b].utf8)) as? [String:Any],
-           let items=value["picks"] as? [Any] {
-            var used=Set<Int>(),valid=[Int]()
-            for item in items {
-                guard let n=ScoreInput.integer(item),n>0,n<=count,used.insert(n).inserted else {continue}
-                valid.append(n-1)
-                if valid.count==2 {break}
-            }
-            var reason=String((value["reason"] as? String ?? "").prefix(110))
-            if !items.isEmpty && valid.isEmpty {reason="返回的样图编号无效"}
-            return Self(indexes:valid,reason:reason)
+        let bad=Self(indexes:[],reason:"选图格式异常，未确认匹配结果",valid:false)
+        guard count>0,let root=try? JSONSerialization.jsonObject(with:Data(text.utf8)) else {return bad}
+        let items:[Any]
+        var reason=""
+        if let object=root as? [String:Any] {
+            guard let picks=object["picks"] as? [Any] else {return bad}
+            items=picks
+            reason=String((object["reason"] as? String ?? "").prefix(110))
+        } else if let array=root as? [Any] {
+            items=array
+        } else {return bad}
+        var seen=Set<Int>(),indexes=[Int]()
+        var valid=items.count<=2
+        for item in items {
+            guard let number=item as? NSNumber,let n=ScoreInput.integer(number),
+                  n>0,n<=count,seen.insert(n).inserted else {valid=false;continue}
+            if indexes.count<2 {indexes.append(n-1)}
         }
-        let indexes=VisualSelection.indexes(text,count:count)
-        let explanation=indexes.isEmpty ? (text.contains("[") ? "未选中可用样图":"模型返回格式异常"):"模型未提供具体理由"
-        return Self(indexes:Array(indexes.prefix(2)),reason:explanation)
+        if reason.isEmpty {reason=valid ? (items.isEmpty ? "确认无匹配":"模型未提供具体理由"):"样图编号异常"}
+        return Self(indexes:indexes,reason:reason,valid:valid)
     }
 }
-

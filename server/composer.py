@@ -50,11 +50,9 @@ def top_artists(model, scores, count=3):
         seen.add(name.casefold())
         prob = float(scores[index])
         rank = len(ranked) + 1
-        # Keep starter weights independent of classifier confidence.
-        weight = (1.0, .78, .62)[rank-1] if rank<=3 else 1.0
         ranked.append((int(index), dict(tag="artist:" + name, source="Kaloscope 2.0",
                       evidence=f"第 {rank} 位 · 分类分数 {prob:.2%}", score=round(prob, 7),
-                      model_fit=f"建议初始权重 {weight:.2f}", weight=round(weight, 2))))
+                      model_fit="待参考图交叉验证")))
         if len(ranked) >= max(3, min(count, 10)):
             break
     if len(ranked) < 3:
@@ -95,13 +93,29 @@ def ordered(groups, count):
     return (lead + rest)[:count]
 
 
-def compose(model, raw, top_k, threshold, target, refiner, candidate_count=3):
+# A draft is only a starting point. These conservative eligibility guards
+# are not calibrated estimates of authorship. Include the 4th score so a
+# tie at the cutoff cannot assign weight based on label-table order.
+def draft_eligible(rows, cutoff=.10):
+    scores = [r["score"] for r in rows[:4]]
+    return (len(scores) >= 3 and all(math.isfinite(p) and 0 <= p <= 1 for p in scores)
+            and scores[2] >= cutoff
+            and all(a - b >= .005 - 1e-9 for a, b in zip(scores, scores[1:])))
+
+
+def compose(model, raw, top_k, threshold, target, refiner, candidate_count=3, artist_threshold=.10):
     scores, style, hit = parallel(model, raw)
     groups = contents(model, scores, threshold)
-    ranked = [row for _,row in top_artists(model.aux, style, candidate_count)]
-    artists = ranked[:3]
-    candidates = [dict(tag=a["tag"], score=a["score"], source=a["source"], evidence=a["evidence"],
-                       model_fit="待参考图交叉验证") for a in ranked]
+    ranked = [row for _,row in top_artists(model.aux, style, max(4, candidate_count))]
+    eligible = draft_eligible(ranked, artist_threshold)
+    candidates = ranked[:max(3, min(10, candidate_count))]
+    artists = [dict(row) for row in candidates[:3]]
+    if eligible:
+        for row, weight in zip(artists, (1.0, .78, .62)):
+            row.update(weight=weight, model_fit=f"建议初始权重 {weight:.2f} · 仅供试验")
+    else:
+        for row in artists:
+            row["model_fit"] = "弱线索 · 请先对照独立样图"
     tags = ordered(groups, top_k)
     fixed = [row["tag"] for key in ("subject", "character", "clothing") for row in groups[key]]
     base = list(dict.fromkeys(fixed + [row["tag"] for row in groups["details"][:18]]))
@@ -110,7 +124,7 @@ def compose(model, raw, top_k, threshold, target, refiner, candidate_count=3):
     if refiner == "tipo" and model.tipo is not None:
         names = ", ".join(a["tag"][7:] for a in artists)
         characters = [item["tag"] for item in groups["character"]]
-        prefix = "artist: " + names + "\n"
+        prefix = "artist: " + names + "\n" if eligible else ""
         if characters:
             prefix += "characters: " + ", ".join(characters) + "\n"
         seed = [x for x in base if x not in characters][:10]
@@ -131,10 +145,12 @@ def compose(model, raw, top_k, threshold, target, refiner, candidate_count=3):
         mode = "vlm"
         note = "请在工坊使用主模型结合原图核对光影、细节和画师权重。"
     scene = ", ".join(dict.fromkeys(fixed + used + base))
-    weighted = ", ".join(f"{artist['weight']:.2f}::{artist['tag']}::" for artist in artists)
+    if not eligible:
+        note = "画师分数偏低或过于接近，暂不加权。请先对照独立样图。" + note
+    weighted = ", ".join(f"{artist['weight']:.2f}::{artist['tag']}::" for artist in artists) if eligible else ""
     prompt = ", ".join(part for part in [weighted, scene] if part)
     return dict(model=model.spec.repo, revision=model.spec.rev, target_nai_model=target,
-                artist_model=model.aux.spec.repo, tags=tags, artists=artists, artist_candidates=candidates, cache_hit=hit,
+                artist_model=model.aux.spec.repo, draft_eligible=eligible, tags=tags, artists=artists, artist_candidates=candidates, cache_hit=hit,
                 prompt=prompt, artist_prompt=weighted, pipeline=dict(mode=mode, scene=scene,
                 prompt=prompt, note=note, completion_tokens=tokens, accepted=used),
                 groups={key: group for key, group in groups.items() if key != "details"})
@@ -233,7 +249,8 @@ def fusion(model, raw, depth, candidates, aliases):
             buf=io.BytesIO()
             crop.save(buf,"PNG")
             scores,_=aux.scores(buf.getvalue())
-            for _,row in top_artists(aux,scores):
+            ranked = [row for _,row in top_artists(aux, scores, 4)]
+            for row in (ranked[:3] if draft_eligible(ranked) else []):
                 tag=canonical(row["tag"])
                 if tag and tag not in hits:
                     hits.append(tag)
@@ -245,3 +262,9 @@ def regional_delta(left, right):
     base={label:metrics for label,_,metrics in regional_view(left)}
     return {label:{k:round(value-base[label][k],5) for k,value in metrics.items()}
             for label,_,metrics in regional_view(right) if label in base}
+
+
+def regional_points(raw_delta):
+    """Keep the original fractional field for v1 clients."""
+    return {area: {metric: round(value * 100, 2) for metric, value in row.items()}
+            for area, row in raw_delta.items()}

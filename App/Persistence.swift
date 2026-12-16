@@ -5,16 +5,19 @@ import Combine
 
 enum Keychain {
     private static let service = "com.wujie.artiststudio"
-    static func read(_ key: String) -> String {
+    static func read(_ key: String) -> String { (try? checkedRead(key)) ?? "" }
+    static func checkedRead(_ key:String) throws -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
             kSecAttrAccount as String: key, kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var data: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &data) == errSecSuccess,
-              let bytes = data as? Data else { return "" }
-        return String(data: bytes, encoding: .utf8) ?? ""
+        let status=SecItemCopyMatching(query as CFDictionary, &data)
+        if status == errSecItemNotFound {return ""}
+        guard status == errSecSuccess,let bytes=data as? Data,
+              let value=String(data:bytes,encoding:.utf8) else {throw StudioError("无法读取钥匙串，请解锁后重试")}
+        return value
     }
     static func write(_ key: String, value: String) throws {
         let query: [String: Any] = [
@@ -43,6 +46,109 @@ enum Keychain {
     }
 }
 
+// Both tokens are updated in one protected Keychain write. Slots derive from
+// actual request destinations, including any gateway prefix and port.
+// Pre-5.3 global slots have no verifiable origin and are never sent.
+struct ConnectionSecrets {
+    static let account="studio.endpoint-keys.v1"
+    enum Service:String {case model,nai}
+    private var values=[String:String]()
+    init() {}
+    static func load() throws -> Self {
+        try decode(Keychain.checkedRead(account))
+    }
+    static func decode(_ raw:String)throws->Self {
+        var result=Self()
+        if !raw.isEmpty {result.values=try JSONDecoder().decode([String:String].self,from:Data(raw.utf8))}
+        return result
+    }
+    static func slot(_ service:Service,base:String)throws->String {
+        let path=service == .model ? "chat/completions":"ai/generate-image"
+        let url=try APIURL.endpoint(base,path:path)
+        guard let host=url.host?.lowercased(),!host.isEmpty,
+              var parts=URLComponents(url:url,resolvingAgainstBaseURL:false),
+              (1...65535).contains(parts.port ?? 443) else {throw StudioError("连接地址无效")}
+        parts.host=host
+        if parts.port==443 {parts.port=nil}
+        guard let identity=parts.string else {throw StudioError("连接地址无效")}
+        return service.rawValue+"."+ModelCache.digest(Data(identity.utf8))
+    }
+    func token(_ service:Service,base:String)->String {
+        guard let id=try? Self.slot(service,base:base) else {return ""}
+        return values[id] ?? ""
+    }
+    static func reader(_ settings:Settings)->(String)->String {
+        let modelBase=settings.apiBase, naiBase=settings.naiBase
+        return { name in
+            guard let service=Service(rawValue:name) else {return Keychain.read(name)}
+            return (try? Self.load().token(service,base:service == .model ? modelBase:naiBase)) ?? ""
+        }
+    }
+    func save(_ settings:Settings,model:String,nai:String,
+              write:(String,String)throws->Void = {try Keychain.write($0,value:$1)}) throws {
+        var updated=values
+        for (service,base,token) in [(Service.model,settings.apiBase,model),(Service.nai,settings.naiBase,nai)] {
+            let id=try Self.slot(service,base:base)
+            let clean=token.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard clean.rangeOfCharacter(from:.controlCharacters)==nil else {throw StudioError("密钥含有控制符")}
+            updated[id]=clean.isEmpty ? nil:clean
+        }
+        if updated != values {
+            let data=try JSONEncoder().encode(updated)
+            try write(Self.account,String(decoding:data,as:UTF8.self))
+        }
+    }
+}
+
+struct ConnectionDraft {
+    private(set) var apiBase:String
+    private(set) var naiBase:String
+    var model:String
+    var naiModel:String
+    var automated:Bool
+    var modelKey:String
+    var naiKey:String
+    private let secrets:ConnectionSecrets
+    init(_ s:Settings,secrets:ConnectionSecrets) {
+        self.secrets=secrets
+        apiBase=s.apiBase; naiBase=s.naiBase; model=s.model; naiModel=s.naiModel
+        modelKey=secrets.token(.model,base:s.apiBase)
+        naiKey=secrets.token(.nai,base:s.naiBase)
+        automated=s.automatedTests && !naiKey.isEmpty
+    }
+    mutating func move(_ service:ConnectionSecrets.Service,to next:String) {
+        let before=service == .model ? apiBase:naiBase
+        guard next != before else {return}
+        let old=try? ConnectionSecrets.slot(service,base:before)
+        let new=try? ConnectionSecrets.slot(service,base:next)
+        if service == .model {
+            apiBase=next
+            if old==nil || old != new {modelKey=secrets.token(.model,base:next)}
+        } else {
+            naiBase=next
+            if old==nil || old != new {naiKey=secrets.token(.nai,base:next); automated=false}
+        }
+    }
+    var official:Bool {
+        URL(string:naiBase.trimmingCharacters(in:.whitespacesAndNewlines))?.host?.lowercased()
+            .trimmingCharacters(in:CharacterSet(charactersIn:".")) == "image.novelai.net"
+    }
+    func applying(to active:Settings)->Settings {
+        var next=active
+        next.apiBase=apiBase.trimmingCharacters(in:.whitespacesAndNewlines)
+        next.naiBase=naiBase.trimmingCharacters(in:.whitespacesAndNewlines)
+        next.model=model.trimmingCharacters(in:.whitespacesAndNewlines)
+        next.naiModel=naiModel
+        next.automatedTests=automated && !official
+        return next
+    }
+    func saved(over active:Settings,write:(String,String)throws->Void = {try Keychain.write($0,value:$1)}) throws -> Settings {
+        let result=applying(to:active)
+        try secrets.save(result,model:modelKey,nai:naiKey,write:write)
+        return result
+    }
+}
+
 enum Disk {
     static var root: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -56,7 +162,11 @@ enum Disk {
         try prepare()
         let url = root.appendingPathComponent("state.json")
         guard FileManager.default.fileExists(atPath: url.path) else { return SavedState() }
-        return try JSONDecoder().decode(SavedState.self, from: Data(contentsOf: url))
+        var snapshot = try JSONDecoder().decode(SavedState.self, from: Data(contentsOf: url))
+        for index in snapshot.images.indices where snapshot.images[index].comparison?.regional_delta != nil {
+            snapshot.images[index].normalizeComparisonUnits()
+        }
+        return snapshot
     }
     static func save(_ state: SavedState) throws {
         try prepare()
@@ -97,12 +207,15 @@ enum Disk {
     }
     @Published var extensions: [AnalysisExtension] = []
     @Published var archivedModules=[AnalysisExtension]()
-    @Published var state: SavedState
+    private var stateRevision:UInt64=0
+    @Published var importStatus=""
+    @Published var state: SavedState {didSet {stateRevision &+= 1}}
     private(set) var proofDigest:String?
     @Published private(set) var reference: UIImage?
     @Published private(set) var ready = false
     private var restoring = false
     private var writable = false
+    private let generationWriter:StateWriter?
     private lazy var writer = StateWriter { [weak self] message in
         DispatchQueue.main.async { self?.notice = "保存失败 · " + message }
     }
@@ -136,7 +249,8 @@ enum Disk {
     @Published var tab = 0
     @Published var busy = false
 
-    init() {
+    init(generationWriter:StateWriter?=nil) {
+        self.generationWriter=generationWriter
         if let data = UserDefaults.standard.data(forKey: "studio.settings.v1"),
            var saved = try? JSONDecoder().decode(Settings.self, from: data) {
             if !UserDefaults.standard.bool(forKey: "studio.migrated.110") {
@@ -249,29 +363,36 @@ enum Disk {
         if currentRecipeID == id { currentRecipeID = state.recipes.first?.id }
     }
 
-    func deleteImage(_ id: UUID) throws {
+    func deleteImage(_ id: UUID, includingProtected:Bool=false) throws {
         guard writable, !busy else { throw StudioError("当前无法删除测图") }
         guard let image = state.images.first(where: { $0.id == id }) else { return }
         guard !image.file.isEmpty, image.file != ".", image.file != "..", !image.file.contains("/") else {
             throw StudioError("图片路径无效")
         }
         var updated = state
+        let impact=updated.deletionImpact([id])
+        guard includingProtected || impact.protected.isEmpty else {throw StudioError(impact.warning)}
+        try updated.detachLabImages([id])
         updated.images.removeAll { $0.id == id }
         let shared = updated.images.contains { $0.file == image.file }
         try writer.commitDeletion(updated, image: shared ? nil : Disk.imageURL(image.file))
         state = updated
     }
 
-    func deleteSelection(recipes: Set<UUID> = [], images: Set<UUID> = []) async throws {
+    func deleteSelection(recipes: Set<UUID> = [], images: Set<UUID> = [], includingProtected:Bool=false) async throws {
         guard writable, !busy else { throw StudioError("当前无法删除，请稍后再试") }
         guard !recipes.isEmpty || !images.isEmpty else { return }
         busy = true
         defer { busy = false }
         var updated = state
-        let removed = Set(updated.images.filter { images.contains($0.id) }.map(\.file))
+        let keep=includingProtected ? Set<UUID>():updated.deletionImpact(images).protected
+        let removable=images.subtracting(keep)
+        guard !removable.isEmpty || !recipes.isEmpty else {throw StudioError("所选图片均为任务关键图，已保留。")}
+        let removed = Set(updated.images.filter { removable.contains($0.id) }.map(\.file))
         updated.recipes.removeAll { recipes.contains($0.id) }
         updated.forgetLabs(recipes)
-        updated.images.removeAll { images.contains($0.id) }
+        try updated.detachLabImages(removable)
+        updated.images.removeAll { removable.contains($0.id) }
         let orphaned = removed.subtracting(updated.images.map(\.file))
         guard orphaned.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }) else {
             throw StudioError("图片路径无效")
@@ -279,46 +400,73 @@ enum Disk {
         try await writer.commitBatch(updated, images: orphaned.map(Disk.imageURL))
         if !recipes.isEmpty { discardUnusedReferences(previous:state,updated:updated) }
         state = updated
+        if !keep.isEmpty {notice="已保留 \(keep.count) 张任务关键图"}
         if let currentRecipeID, recipes.contains(currentRecipeID) { self.currentRecipeID = updated.recipes.first?.id }
     }
 
-    func importData(_ data: Data) throws {
-        let incoming = try JSONDecoder().decode(SavedState.self, from: data)
-        guard incoming.artists.count <= 20000, incoming.recipes.count <= 5000 else {
-            throw StudioError("导入文件过大")
-        }
-        var remap: [UUID: UUID] = [:]
-        var importedSources: [UUID:String] = [:]
-        // Validate before committing so a failed import leaves the current library intact.
-        var merged = state
-        for item in incoming.artists {
-            importedSources[item.id] = item.source
-            _ = try PromptBuilder.validTag(item.tag)
-            let key = PromptBuilder.artistKey(item.tag)
-            if let existing = merged.artists.first(where: { PromptBuilder.artistKey($0.tag) == key }) {
-                remap[item.id] = existing.id
-            } else {
-                var record = item
-                record.id = UUID()
-                if !item.source.hasPrefix("导入资料：") { record.source = "导入资料：" + item.source }
-                remap[item.id] = record.id
-                merged.artists.append(record)
-            }
-        }
-        for var item in incoming.recipes {
-            item.id = UUID()
-            item.artists = try item.artists.map {
-                guard let newID = remap[$0.id] else { throw StudioError("配方引用了缺失的画师") }
-                guard $0.outputTag==nil || FusionNames.clean($0.outputTag ?? "")==FusionNames.clean(merged.artists.first(where:{$0.id==newID})?.tag ?? "") else { throw StudioError("配方画师与输出标签不一致") }
-                return ArtistWeight(id:newID,weight:$0.weight,source:$0.source ?? importedSources[$0.id],locked:$0.locked,
-                                    role:$0.role.flatMap { FusionNames.roles.contains($0) ? $0:nil },outputTag:$0.outputTag)
-            }
-            _ = try PromptBuilder.build(item, library: merged.artists)
-            merged.recipes.insert(item, at: 0)
-        }
-        state = merged
-        currentRecipeID = state.recipes.first?.id
+    func importBackup(_ data:Data) async throws {
+        guard writable,busy else {throw StudioError("当前资料库不可写，未导入")}
+        let snapshot=state, version=stateRevision
+        let merged=try await Task.detached(priority:.userInitiated) {
+            try BackupMerger.merge(data,into:snapshot)
+        }.value
+        try Task.checkCancellation()
+        guard stateRevision==version else {throw StudioError("资料库已变化，请重新导入")}
+        try await writer.commitBatch(merged,images:[])
+        state=merged
+        currentRecipeID=merged.recipes.first?.id
+    }
+    // Synchronous entry point for existing in-memory fixtures.
+    func importData(_ data:Data)throws {
+        state=try BackupMerger.merge(data,into:state)
+        currentRecipeID=state.recipes.first?.id
         save()
+    }
+}
+
+enum BackupMerger {
+    static func merge(_ data:Data,into current:SavedState)throws -> SavedState {
+        let incoming=try JSONDecoder().decode(SavedState.self,from:data)
+        guard incoming.artists.count<=20000,incoming.recipes.count<=5000 else {throw StudioError("导入文件过大")}
+        var merged=current
+        var byName=[String:ArtistRecord](), byOldID=[UUID:ArtistRecord]()
+        for row in current.artists {
+            let key=PromptBuilder.artistKey(row.tag)
+            if byName[key]==nil {byName[key]=row}
+        }
+        var origins=[UUID:String]()
+        for row in incoming.artists {
+            try Task.checkCancellation()
+            guard byOldID[row.id]==nil else {throw StudioError("备份含重复的画师编号")}
+            let key=PromptBuilder.artistKey(try PromptBuilder.validTag(row.tag))
+            origins[row.id]=row.source
+            if let existing=byName[key] {byOldID[row.id]=existing;continue}
+            var copy=row
+            copy.id=UUID()
+            if !copy.source.hasPrefix("导入资料：") {copy.source="导入资料："+copy.source}
+            merged.artists.append(copy)
+            byName[key]=copy
+            byOldID[row.id]=copy
+        }
+        var recipes=[Recipe]()
+        for var item in incoming.recipes {
+            try Task.checkCancellation()
+            item.id=UUID()
+            var library=[ArtistRecord]()
+            item.artists=try item.artists.map {weight in
+                guard let artist=byOldID[weight.id] else {throw StudioError("配方引用了缺失的画师")}
+                if let output=weight.outputTag,FusionNames.clean(output) != FusionNames.clean(artist.tag) {
+                    throw StudioError("配方画师与输出标签不一致")
+                }
+                library.append(artist)
+                return ArtistWeight(id:artist.id,weight:weight.weight,source:weight.source ?? origins[weight.id],locked:weight.locked,
+                    role:weight.role.flatMap {FusionNames.roles.contains($0) ? $0:nil},outputTag:weight.outputTag)
+            }
+            _=try PromptBuilder.build(item,library:library)
+            recipes.append(item)
+        }
+        merged.recipes.insert(contentsOf:recipes.reversed(),at:0)
+        return merged
     }
 }
 
@@ -334,7 +482,7 @@ extension Disk {
         for file in [url,imageURL("source-"+digest+".jpg"),root.appendingPathComponent("reference.jpg")] {
             if let data=try? Data(contentsOf:file),ModelCache.digest(data)==digest {return data}
         }
-        throw StudioError("原图未保留，请重新选择相同的原图，再选回这份配方。")
+        throw StudioError("原图未保留，请选择相同的原图，再打开此任务。")
     }
 }
 
@@ -345,10 +493,13 @@ extension StudioStore {
         }
     }
 
-    func restoreLabInputs(_ run:LabRun) async throws {
-        guard !busy,currentRecipeID==run.id,state.progress(for:run.id) != nil else {
-            throw StudioError("请先选择要恢复的配方。")
+    func restoreLabInputs(_ request:LabRun) async throws {
+        // Always resolve the latest receipt, never write back an old view snapshot.
+        guard !busy,let run=state.progress(for:request.id) else {
+            throw StudioError("任务已变化，请重新选择。")
         }
+        let previous=currentRecipeID
+        let priorSettings=settings
         let next=try run.restoring(settings,baseline:labImage(run.baseline))
         let old=referenceRevision
         busy=true
@@ -358,7 +509,8 @@ extension StudioStore {
             let data=try await Task.detached(priority:.userInitiated) {
                 try Disk.readLabPhoto(run.reference)
             }.value
-            guard referenceRevision==old,currentRecipeID==run.id,let image=UIImage(data:data) else {
+            guard referenceRevision==old,currentRecipeID==previous,settings==priorSettings,
+                  state.progress(for:run.id)?.reference==run.reference,let image=UIImage(data:data) else {
                 throw StudioError("参考图已变化，请重新核对。")
             }
             if let digest=proofDigest,state.labReferences.contains(digest) {writer.keepLabPhoto(digest)}
@@ -371,10 +523,165 @@ extension StudioStore {
             reference=image
             writer.reference(image,original:data)
         }
+        guard proofDigest==run.reference,reference != nil,let latest=state.progress(for:run.id),
+              latest.compatible(next,reference:proofDigest,goal:run.goal) else {
+            throw StudioError("原图或任务设置不匹配，未继续。")
+        }
         settings=next
-        goal=run.goal
-        currentRecipeID=run.id
-        checkpoint(run)
+        goal=latest.goal
+        preferredFormula=nil
+        currentRecipeID=state.recipes.contains(where:{$0.id==latest.id}) ? latest.id:nil
+        checkpoint(latest)
         await flush()
+    }
+}
+
+extension StudioStore {
+    // The injectable writer is for isolated stores without a shared on-disk archive.
+    // A production instance must have finished restoring a writable history.
+    private func generationSink()throws->StateWriter {
+        if !ready, !restoring, let generationWriter { return generationWriter }
+        guard ready && writable else {
+            throw StudioError("历史不可写，未提交生图。请先导出资料并恢复本机存档。")
+        }
+        return writer
+    }
+
+    func reserveGeneration(job:UUID,digest:String,progress:LabRun?=nil) async throws -> UUID {
+        try Task.checkCancellation()
+        let sink=try generationSink()
+        let previous=state.lab
+        if let progress {
+            guard progress.id==job,previous?.id==job else { throw StudioError("任务已切换，未提交生图") }
+            state.lab=progress
+        }
+        let receipt=GenerationReceipt(job:job,digest:digest)
+        let prior=state.generationReceipts
+        state.generationReceipts=Array(([receipt]+(prior ?? [])).prefix(128))
+        do {
+            try await sink.commitGeneration(state)
+            try Task.checkCancellation()
+            return receipt.id
+        } catch {
+            // No request has left the device. Drop the tentative sent bit so
+            // retrying the save does not require confirming a fictitious charge.
+            if progress != nil, state.lab?.id==job { state.lab=previous }
+            state.generationReceipts=prior
+            save()
+            if error is CancellationError { throw error }
+            throw StudioError("提交记录保存失败，未提交生图。请检查设备可用空间或解锁后继续。")
+        }
+    }
+
+    func recordDelivery(_ receipt:UUID,image:UUID?) async throws {
+        guard let i=state.generationReceipts?.firstIndex(where:{$0.id==receipt}) else {
+            throw StudioError("无法关联本次出图记录，已暂停。请检查画廊，勿重复提交。")
+        }
+        state.generationReceipts?[i].status = .delivered
+        state.generationReceipts?[i].image=image
+        do {
+            try await generationSink().commitGeneration(state)
+        } catch {
+            throw StudioError("已收到图片，保存记录失败。请保留当前画面并导出，勿重复提交。")
+        }
+    }
+}
+
+// Only files written by FormulaPreview and LearningOrigin are eligible.
+// Gallery originals, studies, lab archives and unknown files are never candidates.
+struct StoragePreview {
+    var sourceBytes=0, formulaBytes=0, cachedBytes=0
+    var removable=[String:Int]()
+    var reclaimable:Int {removable.values.reduce(0,+)}
+    static func scan(_ states:[SavedState],folder:URL,protect:Set<String> = [],
+                     journal:LearningJournal=LearningJournal()) throws -> Self {
+        var keep=protect
+        var knownGroups=Set<String>()
+        for state in states {
+            for image in state.images {
+                keep.insert(image.file)
+                if let origin=image.origin {
+                    keep.formUnion(origin.files)
+                    knownGroups.insert(origin.group)
+                }
+                if let hash=image.proofReference {keep.insert("source-"+hash+".jpg")}
+                if let name=image.recipe.formula?.preview {keep.insert(name)}
+            }
+            for item in state.recipes {
+                if let name=item.formula?.preview {keep.insert(name)}
+            }
+            var jobs=Array((state.parkedLabs ?? [:]).values)
+            if let current=state.lab {jobs.append(current)}
+            for run in jobs {
+                keep.insert("source-"+run.reference+".jpg")
+                keep.formUnion(run.extraFiles)
+                for source in run.sources {if let name=source.preview {keep.insert(name)}}
+                if let name=run.pending?.recipe.formula?.preview {keep.insert(name)}
+                if let name=run.priority?.preview {keep.insert(name)}
+                for pick in run.atlas?.picks ?? [] {if let name=pick.preview {keep.insert(name)}}
+            }
+        }
+        let groups=(journal.rows+journal.pending).filter{!$0.revoked && !knownGroups.contains($0.feedback.reference_group)}
+        let uncertain=groups.contains{$0.feedback.group_size != 1}
+        let singles=Set(groups.map{$0.feedback.reference_group})
+        let urls=try FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+        var result=Self()
+        for url in urls {
+            let name=url.lastPathComponent
+            let source=name.hasPrefix("source-")
+            let prefix=source ? "source-":"formula-"
+            guard name.hasPrefix(prefix),name.hasSuffix(".jpg") else {continue}
+            let hash=String(name.dropFirst(prefix.count).dropLast(4))
+            guard hash.count==64,hash.allSatisfy({$0.isHexDigit}) else {continue}
+            let meta=try url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+            guard meta.isRegularFile==true,meta.isSymbolicLink != true,let size=meta.fileSize else {continue}
+            if source {result.sourceBytes+=size} else {result.formulaBytes+=size}
+            if keep.contains(name) {continue}
+            if source && (uncertain || (!singles.isEmpty && singles.contains(ModelCache.digest(Data(hash.utf8))))) {continue}
+            result.removable[name]=size
+        }
+        return result
+    }
+}
+
+extension StudioStore {
+    func storagePreview(removing confirmed:Set<String> = []) async throws -> StoragePreview {
+        guard ready,writable,!busy else {throw StudioError("请等待当前任务结束或资料库可写后重试")}
+        busy=true
+        defer {busy=false}
+        await writer.flush()
+        let current=state, journal=learning.journal
+        var protected=Set(learning.origin?.files ?? [])
+        if let name=preferredFormula?.preview {protected.insert(name)}
+        if let digest=proofDigest {protected.insert("source-"+digest+".jpg")}
+        let exclusions=protected
+        var preview=try await Task.detached(priority:.utility) {
+            let manager=FileManager.default
+            let root=Disk.root
+            let folder=root.appendingPathComponent("Images")
+            let states=[current,try Disk.load()]
+            var combined=journal
+            let archive=root.appendingPathComponent("learning-v1.json")
+            if manager.fileExists(atPath:archive.path) {
+                let saved=try JSONDecoder().decode(LearningJournal.self,from:Data(contentsOf:archive))
+                combined.rows+=saved.rows
+                combined.pending+=saved.pending
+            }
+            var keep=exclusions
+            let context=root.appendingPathComponent("current-source-v2.json")
+            if manager.fileExists(atPath:context.path) {
+                let old=try JSONDecoder().decode(LearningOrigin.self,from:Data(contentsOf:context))
+                keep.formUnion(old.files)
+            }
+            var plan=try StoragePreview.scan(states,folder:folder,protect:keep,journal:combined)
+            for name in confirmed.intersection(Set(plan.removable.keys)) {
+                try manager.removeItem(at:folder.appendingPathComponent(name))
+                let amount=plan.removable.removeValue(forKey:name) ?? 0
+                if name.hasPrefix("source-") {plan.sourceBytes-=amount} else {plan.formulaBytes-=amount}
+            }
+            return plan
+        }.value
+        preview.cachedBytes=await VisionSource.shared.diskUsage()
+        return preview
     }
 }

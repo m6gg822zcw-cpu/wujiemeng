@@ -129,6 +129,28 @@ extension UIImage {
     }
 }
 
+// Local to one comparison. Reuse exactly the same pixels for a second opinion.
+// Encode serially off the main actor and drop intermediate bitmaps after each frame.
+enum ReviewFrames {
+    static func encode(_ images:[UIImage], maxSide:CGFloat = 1120) async throws -> [String] {
+        try Task.checkCancellation()
+        let job=Task.detached(priority:.userInitiated) { () throws -> [String] in
+            var frames=[String]()
+            var slots=[ObjectIdentifier:Int]()
+            for image in images {
+                try Task.checkCancellation()
+                let id=ObjectIdentifier(image)
+                if let index=slots[id] { frames.append(frames[index]); continue }
+                let text=try autoreleasepool { try image.modelDataURL(maxSide:maxSide) }
+                slots[id]=frames.count
+                frames.append(text)
+            }
+            return frames
+        }
+        return try await withTaskCancellationHandler(operation:{ try await job.value },onCancel:{job.cancel()})
+    }
+}
+
 enum ImageLoader {
     static func saveGenerated(_ data: Data) throws -> (String, UIImage) {
         guard let image = load(data, limit: 1280) else { throw StudioError("图像解码失败") }

@@ -38,11 +38,16 @@ final class Diagnostics: NSObject, MXMetricManagerSubscriber {
     }
 }
 
-// Changes are coalesced on a serial queue. At most one pending snapshot waits for an active write.
+// Coalesce ordinary snapshots only. A generation receipt is a write barrier:
+// never replace it with a later snapshot, and acknowledge the actual disk result.
 final class StateWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "atelier.persistence", qos: .utility)
     private let lock = NSLock()
-    private var pending: SavedState?
+    private struct Snapshot {
+        let state: SavedState
+        let receipt: CheckedContinuation<Void, Error>?
+    }
+    private var pending = [Snapshot]()
     private var active = false
     private let write: (SavedState) throws -> Void
     private let failure: (String) -> Void
@@ -51,8 +56,17 @@ final class StateWriter: @unchecked Sendable {
         self.failure = failure
     }
     func submit(_ state: SavedState) {
+        enqueue(Snapshot(state:state,receipt:nil))
+    }
+    func commitGeneration(_ state:SavedState) async throws {
+        try await withCheckedThrowingContinuation { (ack: CheckedContinuation<Void, Error>) in
+            enqueue(Snapshot(state:state,receipt:ack))
+        }
+    }
+    private func enqueue(_ snapshot:Snapshot) {
         lock.lock()
-        pending = state
+        if let last=pending.last, last.receipt == nil { pending.removeLast() }
+        pending.append(snapshot)
         let start = !active
         active = true
         lock.unlock()
@@ -61,11 +75,16 @@ final class StateWriter: @unchecked Sendable {
     private func drain() {
         while true {
             lock.lock()
-            guard let value = pending else { active = false; lock.unlock(); return }
-            pending = nil
+            guard !pending.isEmpty else { active = false; lock.unlock(); return }
+            let snapshot = pending.removeFirst()
             lock.unlock()
-            do { try autoreleasepool { try write(value) } }
-            catch { failure(error.localizedDescription) }
+            do {
+                try autoreleasepool { try write(snapshot.state) }
+                snapshot.receipt?.resume()
+            } catch {
+                if let ack=snapshot.receipt { ack.resume(throwing:error) }
+                else { failure(error.localizedDescription) }
+            }
         }
     }
     func commitDeletion(_ state: SavedState, image: URL?) throws {

@@ -58,6 +58,7 @@ enum NodeTestSite: CaseIterable, Sendable {
         atlasStore = nil
         publicStore = nil
         Task { await PublicDanTransport.shared.resetDownloads() }
+        Task { await VisionSource.shared.resetDownloads() }
     }
 
     var enabled: Bool { route != nil }

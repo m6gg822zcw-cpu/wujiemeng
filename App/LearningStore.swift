@@ -267,14 +267,14 @@ import SwiftUI
     func accepts(_ hint: LearningHint) -> Bool {
         enabled && !skip && hint.task == task && hint.generation == generation
     }
-    func retrieve(stage:String, artists:[LearnedArtist], explicit:[String], continuing:Bool) async -> LearningHint? {
+    func retrieve(stage:String, artists:[LearnedArtist], explicit:[String], continuing:Bool, weak:String = "") async -> LearningHint? {
         lookup?.cancel()
         items=[]
         guard enabled, !skip, let cfg, let current=origin, !current.optedOut,
               current.task==task, current.model==model,
               let key=capability?.store_id, capability?.available==true else { return nil }
         guard !journal.paused(service:cfg.credentialSlot,store:key) else { status="改评或撤回待同步，暂不使用记忆"; return nil }
-        let tags = LearningRules.normalize(styles.isEmpty ? explicit : styles)
+        let tags = styles.isEmpty ? LearningRules.planningTags(explicit,weak:weak) : LearningRules.normalize(styles)
         guard !tags.isEmpty else { status="可选画风标签，跳过后按原流程分析"; return nil }
         let q = LearningQuery(store_id:key,target_nai_model:model,reference_group:current.group,group_size:current.files.count,
                               stage:stage,mode:mode,style_tags:tags,issue:issue,artists:artists,limit:4,budget_tokens:cfg.preferences.budget)

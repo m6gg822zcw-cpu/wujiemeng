@@ -64,6 +64,7 @@ class CompositionTests(unittest.TestCase):
             self.assertNotIn("fusion",client.post("/api/predict",content=raw,headers=h).json())
             self.assertEqual(client.post("/api/predict?fusion_depth=4",content=raw,headers=h).status_code,422)
             r=client.post("/api/predict?fusion_depth=2",content=raw,headers=h).json()
+            self.assertEqual(r["profile_revision"], health["profile_revision"])
             self.assertEqual(len(r["artists"]),3)
             self.assertEqual(len(r["fusion"]["regions"]),2)
             self.assertEqual(len(r["fusion"]["axes"]),12)
@@ -81,6 +82,50 @@ class CompositionTests(unittest.TestCase):
             self.assertEqual(data["artist_candidates"][0]["tag"],"artist:artist 12")
             self.assertEqual(data["prompt"].count("::artist:"),3)
             self.assertTrue(all("weight" not in row for row in data["artist_candidates"]))
+
+    def test_flat_artist_scores_stay_unweighted_in_both_orders(self):
+        m = self.fixture()
+        m.aux.labels = [(f"artist_{i}", 1) for i in range(10000)]
+        m.aux.scores = Mock(return_value=(np.full(10000, .0001), True))
+        for _ in range(2):
+            data = tagger.predict(m, b"sample", 10, .35, "nai", [], candidate_count=10)
+            self.assertFalse(data["draft_eligible"])
+            self.assertEqual(len(data["artist_candidates"]), 10)
+            self.assertEqual(len(data["artists"]), 3)
+            self.assertTrue(all("weight" not in row for row in data["artists"]))
+            self.assertEqual(data["artist_prompt"], "")
+            self.assertEqual(data["pipeline"]["prompt"], data["pipeline"]["scene"])
+            self.assertNotIn("artist:", m.tipo.expand.call_args.args[0])
+            m.aux.labels.reverse()
+
+    def test_candidate_margin_includes_fourth_and_honors_threshold(self):
+        m = self.fixture()
+        for scores, threshold, allowed in [
+            ([.36, .24, .2, .2], .1, False), ([.4, .25, .16, .159], .1, False),
+            ([.4, .25, .16, .1], .17, False), ([.4, .25, .16, .1], .1, True)
+        ]:
+            m.aux.scores = Mock(return_value=(np.array(scores), True))
+            data = tagger.predict(m, b"sample", 10, .35, "nai", [], artist_threshold=threshold)
+            self.assertEqual(data["draft_eligible"], allowed)
+            self.assertEqual(len(data["artist_candidates"]), 3)
+            self.assertEqual(data["prompt"].count("::artist:"), 3 if allowed else 0)
+
+    def test_paired_delta_points_preserve_raw_fractions(self):
+        m = self.fixture()
+        def image(level):
+            buf = io.BytesIO()
+            Image.new("RGB", (360, 360), (level,)*3).save(buf, "PNG")
+            return buf.getvalue()
+        for left, right, expected in [(75,105,11.76),(75,75,0),(105,75,-11.76)]:
+            a, b = image(left), image(right)
+            report = app.composer.compare(m, a, b)
+            self.assertEqual(report["visual_delta"]["亮度"], expected)
+            raw = app.composer.regional_delta(a, b)
+            points = app.composer.regional_points(raw)
+            self.assertEqual(set(points), {"上部", "中央", "下部"})
+            for area in points:
+                self.assertAlmostEqual(raw[area]["亮度"], (right-left)/255, places=4)
+                self.assertEqual(points[area]["亮度"], expected)
 
     def test_kaloscope_class_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +190,9 @@ class CompositionTests(unittest.TestCase):
             self.assertEqual(reply.status_code, 200, reply.text)
             report = reply.json()
             self.assertLess(report["visual_delta"]["饱和度"], 0)
+            self.assertNotIn("regional_delta_points", report)
+            regional = client.post("/api/compare?fusion_depth=1", headers=h, files=files).json()
+            self.assertEqual(regional["regional_delta_points"], app.composer.regional_points(regional["regional_delta"]))
             self.assertEqual(len(report["artists"]),3)
             self.assertIn("artist:four", report["summary"])
             self.assertEqual(reply.headers["cache-control"],"no-store")

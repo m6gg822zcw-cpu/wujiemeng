@@ -336,7 +336,7 @@ def artist_candidates(model, scores, cutoff, limit):
 
 def predict(model, raw, top_k, threshold, target, library, artist_threshold=.10, artist_top_k=5, refiner="tipo", candidate_count=3):
     if getattr(getattr(model, "aux", None), "spec", None) == KALOSCOPE:
-        return composer.compose(model, raw, top_k, threshold, target, refiner, candidate_count)
+        return composer.compose(model, raw, top_k, threshold, target, refiner, candidate_count, artist_threshold)
     scores, hit = model.scores(raw)
     tags = []
     hints = {}

@@ -20,6 +20,10 @@ from starlette.datastructures import UploadFile
 from tagger import MAX_BYTES, MIRROR, REPO, REV, Tagger, predict, inventory as list_models
 
 HERE = Path(__file__).resolve().parent
+# Includes both ONNX heads and the optional prompt refiner. Older clients
+# continue to read model / revision as the primary ONNX identity.
+PROFILE_REVISION = "|".join(s.repo + "@" + s.rev for s in tagger.ACTIVE +
+                            ((tagger.TIPO,) if tagger.WITH_TIPO else ()))
 
 
 @asynccontextmanager
@@ -111,7 +115,7 @@ async def health(request: Request, inventory: bool = False):
     authorize(request)
     state = "error" if app.state.error else "ready" if app.state.model else "loading"
     response = dict(service="wujiemeng", api_version=1, status=state, model=REPO, revision=REV,
-                    mirror=MIRROR, detail=app.state.error)
+                    mirror=MIRROR, detail=app.state.error, profile_revision=PROFILE_REVISION)
     response["learning"] = await app.state.learning.health()
     response["evolution"] = dict(contract="evolution-v1", max_candidates=10,
                                  paired=PAIRED, catalog=response["learning"]["ready"])
@@ -179,7 +183,7 @@ async def inference(request: Request, top_k: int = Query(10, ge=3, le=15),
                                                        result.get("artist_candidates",[]),app.state.aliases)
             except (ValueError,RuntimeError,OSError):
                 result["fusion_status"]="unavailable"
-        return JSONResponse(dict(result, request_id=str(uuid4()), elapsed_ms=round(1000 * (time.monotonic()-started))),
+        return JSONResponse(dict(result, profile_revision=PROFILE_REVISION, request_id=str(uuid4()), elapsed_ms=round(1000 * (time.monotonic()-started))),
                             headers={"Cache-Control": "no-store"})
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -214,6 +218,8 @@ async def compare_images(request: Request, fusion_depth:int=Query(0,ge=0,le=3)):
         report = await inference_job(app, composer.compare, app.state.model, *pair)
         if fusion_depth and hasattr(composer,"regional_delta"):
             report["regional_delta"] = await inference_job(app,composer.regional_delta,*pair)
+            if hasattr(composer, "regional_points"):
+                report["regional_delta_points"] = composer.regional_points(report["regional_delta"])
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

@@ -86,15 +86,19 @@ struct StudioDocumentPicker: UIViewControllerRepresentable {
 @MainActor extension StudioStore {
     func importDocuments(_ urls: [URL], allowBackup: Bool) async -> String {
         guard !busy else { return "当前任务正在运行，请在任务结束后导入" }
+        busy=true
+        defer {busy=false;importStatus=""}
         var messages: [String] = []
-        for url in urls {
+        for (index,url) in urls.enumerated() {
+            importStatus="正在读取文件 · "+String(index+1)+" / "+String(urls.count)
             do {
                 let file = try await Task.detached(priority: .userInitiated) {
                     try StudioDocument.read(url, allowBackup: allowBackup)
                 }.value
                 switch file {
                 case .backup(let data):
-                    try importData(data)
+                    importStatus="正在核对画师与配方…"
+                    try await importBackup(data)
                     messages.append("已导入画师与配方")
                 case .module(let item):
                     if NativeModules.includes(item) {

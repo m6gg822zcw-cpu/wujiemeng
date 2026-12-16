@@ -2221,7 +2221,7 @@ extension RecipeWorkflowTests {
     @MainActor func testGeneratedImageReviewReplacesOneArtistThenCertifiesOnlyPassingRecipe() async throws {
         for (serverOnly,firstGrade,swaps) in [(false,60,1),(true,60,1),(true,35,3),(false,72,2),(true,84,1),(true,76,0)] {
             let web=FixtureResearchLoader()
-            let store=StudioStore()
+            let store=StudioStore(generationWriter:isolatedGenerationWriter53())
             let old=store.settings,goal=store.goal,selection=store.currentRecipeID
             defer { store.settings=old; store.goal=goal; store.currentRecipeID=selection; MockProtocol.handler=nil }
             var s=Settings()
@@ -2472,7 +2472,7 @@ final class ProofAndBrowserTests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testWrongDanIDsStillReachManualRenderAndCancelDoesNotPayAgain() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let old=store.settings,goal=store.goal,selection=store.currentRecipeID
         defer {
             store.settings=old; store.goal=goal; store.currentRecipeID=selection; MockProtocol.handler=nil
@@ -3099,7 +3099,7 @@ private struct DisabledDanTransport:DanTransport {
 
 extension RecipeWorkflowTests {
     @MainActor func testDisabledDanGradesLocalArtistSampleAndGeneratedImageWithIndependentSources() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.state,previous=store.settings,oldGoal=store.goal,selection=store.currentRecipeID,skip=store.learning.skip
         defer {
             store.state=prior; store.settings=previous; store.goal=oldGoal; store.currentRecipeID=selection
@@ -3216,7 +3216,7 @@ extension AtlasTests {
 
 extension RecipeWorkflowTests {
     @MainActor func testManualReferenceTestGetsTwelveScoresWithoutDanServerOrMemory() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let old=store.state,settings=store.settings,selection=store.currentRecipeID,skip=store.learning.skip
         defer { store.state=old;store.settings=settings;store.currentRecipeID=selection;store.learning.skip=skip;MockProtocol.handler=nil }
         var s=Settings()
@@ -3848,7 +3848,7 @@ final class VisualPickingTests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testMissingSampleUsesOneSoloRequestThenReusesPictureForNewReference() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let previous=store.settings,oldGoal=store.goal,selected=store.currentRecipeID,prior=store.state,skip=store.learning.skip
         store.state=SavedState()
         defer {
@@ -4542,7 +4542,7 @@ final class ProgressiveTests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testLabResumesReviewWithoutPayingTwiceAndConfirmsOnNewSeed() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
         defer {
             store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
@@ -4822,7 +4822,7 @@ extension RecipeWorkflowTests {
     }
 
     @MainActor func testCompleteSourceActuallySentAndConfirmedWithoutSplitting() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
         defer {
             store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
@@ -4977,7 +4977,7 @@ extension RecipeWorkflowTests {
         try await recoveryFixture("seed")
     }
     @MainActor private func recoveryFixture(_ scenario:String) async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
         defer {
             store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
@@ -5115,7 +5115,7 @@ final class RecipeContinuationTests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testContinueCompletedRecipeAcrossSwitchAndInterruptedReview() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
         defer {
             store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
@@ -5323,7 +5323,7 @@ final class VisionFiveTests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testWeakOriginalGetsItsOwnAdjustmentBeforeSwitch() async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
         defer {
             store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
@@ -5582,7 +5582,7 @@ final class SubjectPrompt51Tests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testDifferentSubjectsSendIndependentShotsAndOnlyNewImageForReview()async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.settings,selection=store.currentRecipeID
         defer {
             MockProtocol.handler=nil
@@ -5749,7 +5749,7 @@ final class StyleBench52Tests:XCTestCase {
 
 extension RecipeWorkflowTests {
     @MainActor func testParallelScreeningRejectsFalseMatchThenConfirmsOnOriginalScene()async throws {
-        let store=StudioStore()
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
         let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
         defer {
             store.settings=prior;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil
@@ -5831,5 +5831,804 @@ extension RecipeWorkflowTests {
         XCTAssertEqual(reviews,3)
         XCTAssertEqual(probes,3)
         print("BENCH_REAL_REQUEST_PATH_OK",sent.count,board.spent,final.history.count)
+    }
+}
+
+// Unit fixtures that use their own state without restore() must not overwrite
+// the application archive when exercising a paid request through MockProtocol.
+private func isolatedGenerationWriter53() -> StateWriter {
+    let file=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    return StateWriter(write:{ snapshot in
+        defer { try? FileManager.default.removeItem(at:file) }
+        try JSONEncoder().encode(snapshot).write(to:file,options:.atomic)
+    },failure:{XCTFail($0)})
+}
+
+extension StudioTests {
+    @MainActor func testGeneration53RejectsUnavailableArchiveAndFailedReceipts() async throws {
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        var requests=0
+        MockProtocol.handler={_ in requests+=1;return (500,Data())}
+        defer {MockProtocol.handler=nil}
+        for mode in ["unavailable","main","bench"] {
+            let writer=StateWriter(write:{ snapshot in
+                XCTAssertEqual(snapshot.generationReceipts?.first?.job,snapshot.lab?.id)
+                XCTAssertEqual(snapshot.generationReceipts?.first?.digest.count,64)
+                XCTAssertEqual(snapshot.lab?.blocked,true)
+                XCTAssertEqual(snapshot.lab?.bench?.blocked==true,mode=="bench")
+                throw StudioError("simulated disk full")
+            },failure:{XCTFail($0)})
+            let store=StudioStore(generationWriter:mode=="unavailable" ? nil:writer)
+            let initial=store.settings,goal=store.goal,selection=store.currentRecipeID
+            defer {
+                store.settings=initial;store.goal=goal;store.currentRecipeID=selection
+                for image in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(image.file))}
+            }
+            var s=Settings()
+            s.model="fixture";s.naiBase="https://images.example.org";s.automatedTests=true
+            s.useModelCache=false;s.benchMode = .short;s.evo.webDiscovery=true
+            s.maxImages=6
+            store.settings=s
+            store.goal="blue coat"
+            store.replaceReference(qualityFixture())
+            let digest=try XCTUnwrap(store.proofDigest)
+            var run=LabRun(reference:digest,goal:store.goal,controls:try LabRun.controls(s),scene:"blue coat")
+            run.features="lineart"
+            if mode=="bench" {
+                let source=try StyleFormula(title:"solo",source:Settings.atlas,model:s.naiModel,positive:"artist:one")
+                run.collect([source])
+                var report=AtlasSearch(runID:run.id)
+                report.begin(AtlasRoute.allCases,groups:["lineart"],refill:false)
+                report.record(source,route:.pageSolo,prior:false)
+                report.settle()
+                run.atlas=report
+                let draft=LabCompiler.base(run,settings:s)
+                let step=try LabStep.make(draft,"baseline","baseline",[])
+                let saved=try ImageLoader.saveGenerated(XCTUnwrap(qualityFixture().pngData()))
+                var shot=TestImage(file:saved.0,recipe:draft,prompt:run.scene,negative:draft.negative,seed:s.seed,settings:s)
+                let grade=LabGrade(content:Array(repeating:94,count:7),style:Array(repeating:55,count:12),severe:false,reason:"ready",fix:"",remove:"",closer:true)
+                shot.trial=TrialResult(run:run.id,label:"baseline",kind:"baseline",grade:grade,kept:true,key:step.key)
+                shot.proofReference=digest;shot.qualityChecked=true
+                store.state.images=[shot];run.history=[shot.id];run.current=shot.id;run.best=shot.id
+                run.frozen=true;run.tries=1
+            }
+            store.checkpoint(run)
+            let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),readKey:{_ in "fixture"})
+            defer {agent.stop()}
+            agent.start(progressive:true,resume:true)
+            for _ in 0..<150 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+            XCTAssertFalse(agent.running,mode)
+            XCTAssertTrue(store.notice.contains("未提交生图"),mode+" "+store.notice)
+            XCTAssertEqual(store.state.lab?.blocked,false)
+            XCTAssertNil(store.state.generationReceipts?.first)
+            XCTAssertEqual(requests,0)
+        }
+    }
+
+    @MainActor func testGeneration53DeliveredResponseSurvivesCancellation() async throws {
+        let file=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {try? FileManager.default.removeItem(at:file)}
+        let writer=StateWriter(write:{try JSONEncoder().encode($0).write(to:file,options:.atomic)},failure:{XCTFail($0)})
+        let store=StudioStore(generationWriter:writer)
+        let draft=Recipe(name:"receipt",artists:[],scene:"blue coat",style:"",negative:"",analysis:"")
+        let token=try await store.reserveGeneration(job:draft.id,digest:"fixture")
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        let task=Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            let saved=try await Task.detached { try ImageLoader.saveGenerated(png) }.value
+            let shot=TestImage(file:saved.0,recipe:draft,prompt:"blue coat",negative:"",seed:42,settings:Settings())
+            store.state.images=[shot]
+            try await store.recordDelivery(token,image:shot.id)
+            try Task.checkCancellation()
+        }
+        defer {for image in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(image.file))}}
+        do {try await task.value;XCTFail("expected cancellation")} catch is CancellationError {}
+        let restored=try JSONDecoder().decode(SavedState.self,from:Data(contentsOf:file))
+        let shot=try XCTUnwrap(restored.images.first)
+        XCTAssertEqual(restored.images.count,1)
+        XCTAssertEqual(restored.generationReceipts?.first?.image,shot.id)
+        XCTAssertEqual(restored.generationReceipts?.first?.status.rawValue,"delivered")
+        XCTAssertTrue(FileManager.default.fileExists(atPath:Disk.imageURL(shot.file).path))
+    }
+
+    @MainActor func testGeneration53ResumeLastBenchImageWithoutNewGeneration() async throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let initial=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {store.settings=initial;store.goal=goal;store.currentRecipeID=selection;MockProtocol.handler=nil}
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let saved=try ImageLoader.saveGenerated(XCTUnwrap(qualityFixture().pngData()))
+        defer {try? FileManager.default.removeItem(at:Disk.imageURL(saved.0))}
+        for mode in [BenchMode.short,.standard,.deep] {
+            var s=Settings()
+            s.model="fixture";s.naiBase="https://images.example.org";s.automatedTests=true;s.useModelCache=false
+            s.benchMode=mode;s.evo.webDiscovery=true;s.maxImages=0;s.evo.budget=1
+            store.settings=s
+            store.goal="blue coat"
+            store.replaceReference(qualityFixture())
+            var run=LabRun(reference:try XCTUnwrap(store.proofDigest),goal:store.goal,controls:try LabRun.controls(s),scene:store.goal)
+            let source=try StyleFormula(title:"solo",source:Settings.atlas,model:s.naiModel,positive:"artist:one")
+            run.collect([source])
+            var board=StyleBench()
+            let count=s.benchPolicy.limit
+            for _ in 1..<count {
+                var prior=BenchTicket(source:source.id,scene:.body)
+                prior.sent=true;prior.image=UUID();board.pending=prior
+                board.finish(prior,nil,"prior")
+            }
+            var ticket=BenchTicket(source:source.id,scene:.face)
+            let draft=try run.benchRecipe(ticket,s)
+            let shot=TestImage(file:saved.0,recipe:draft,prompt:try PromptBuilder.build(draft,library:[]),negative:draft.negative,seed:s.seed,settings:s)
+            ticket.sent=true;ticket.image=shot.id;board.pending=ticket;run.bench=board
+            var state=SavedState()
+            state.lab=run;state.images=[shot]
+            store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(state))
+            var reviews=0
+            MockProtocol.handler={request in
+                XCTAssertFalse(request.url?.path.contains("generate-image")==true)
+                reviews+=1
+                return try reply41(#"{"axes":[90,92,90,91,89,92,93],"verdict":"match","region":"肩缘","evidence":"暗面连续塑形","contrast":"并非白色饰边"}"#)
+            }
+            let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),readKey:{_ in "fixture"})
+            defer {agent.stop()}
+            agent.start(progressive:true,resume:true)
+            for _ in 0..<150 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+            XCTAssertFalse(agent.running)
+            XCTAssertEqual(reviews,1,store.notice)
+            XCTAssertEqual(agent.attempts,0)
+            XCTAssertEqual(store.state.lab?.bench?.spent,count)
+            XCTAssertEqual(store.state.lab?.bench?.results.last?.ticket.id,ticket.id)
+            XCTAssertNotNil(store.state.lab?.bench?.results.last?.grade)
+            XCTAssertNil(store.state.lab?.bench?.pending)
+        }
+    }
+}
+
+extension StudioTests {
+    func testAtlasRejectsEmbeddedListsAndDistinguishesNoMatch() {
+        let cache=ModelCacheUse.atlasSelection(3)
+        for body in [#"{"rejected":[1,2]}"#, #"{"reason":"[1]"}"#, #"{"wrong":[2]}"#,
+                     "不符合 [1,2]", #"{"picks":null,"other":[1]}"#, #"{"picks":[3]"#] {
+            let result=AtlasDecision.decode(body,count:3)
+            XCTAssertFalse(result.valid,body)
+            XCTAssertTrue(result.indexes.isEmpty,body)
+            XCTAssertTrue(VisualSelection.indexes(body,count:3).isEmpty)
+            XCTAssertNil(cache.reusablePart(of:["content":body]))
+        }
+        for body in ["[true]","[4]","[1,1]","[1,2,3]",#"{"picks":["2"]}"#] {
+            XCTAssertFalse(AtlasDecision.decode(body,count:3).valid)
+            XCTAssertNil(cache.reusablePart(of:["content":body]))
+        }
+        for body in ["[]",#"{"picks":[],"reason":"排除 [1,2]"}"#] {
+            let result=AtlasDecision.decode(body,count:3)
+            XCTAssertTrue(result.valid)
+            XCTAssertTrue(result.indexes.isEmpty)
+            XCTAssertNotNil(cache.reusablePart(of:["content":body]))
+        }
+        XCTAssertEqual(AtlasDecision.decode(#"{"picks":[3],"rejected":[1,2]}"#,count:3).indexes,[2])
+        XCTAssertEqual(AtlasDecision.decode("[3,2]",count:3).indexes,[2,1])
+    }
+
+    func testAtlasCacheWillNotReplayARejectionList() async throws {
+        let file=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cfg=URLSessionConfiguration.ephemeral
+        cfg.protocolClasses=[MockProtocol.self]
+        let session=URLSession(configuration:cfg)
+        defer {session.invalidateAndCancel();MockProtocol.handler=nil;try? FileManager.default.removeItem(at:file)}
+        let api=APIClient(session:session,cache:ModelCache(file:file))
+        var s=Settings()
+        s.model="vision-atlas"
+        s.useModelCache=true
+        MockProtocol.requests=0
+        MockProtocol.handler={_ in
+            let value=MockProtocol.requests==1 ? #"{"rejected":[1,2]}"# : #"{"picks":[]}"#
+            let message=["role":"assistant","content":value]
+            return (200,try JSONSerialization.data(withJSONObject:["choices":[["message":message]]]))
+        }
+        for attempt in 1...3 {
+            let reply=try await api.completion(messages:[["role":"user","content":"choose"]],tools:[],
+                                                settings:s,key:"local",reuse:.atlasSelection(2))
+            let body=try XCTUnwrap(reply["content"] as? String)
+            XCTAssertEqual(AtlasDecision.decode(body,count:2).valid,attempt>1)
+        }
+        XCTAssertEqual(MockProtocol.requests,2)
+    }
+
+    func testAtlasSessionsFollowRouteChangesAndDisallowFailover() throws {
+        var transport=VisionSource.Transport()
+        defer {transport.reset()}
+        let route=ResearchRoute(port:8123,password:"fixture",mediaPort:8124)
+        let next=ResearchRoute(port:9123,password:"fixture2",mediaPort:9124)
+        for media in [false,true] {
+            let direct=transport.session(route:nil,image:media)
+            XCTAssertTrue(direct.configuration.proxyConfigurations.isEmpty)
+            let a=transport.session(route:route,image:media)
+            XCTAssertFalse(a === direct)
+            XCTAssertTrue(a === transport.session(route:route,image:media))
+            XCTAssertFalse(try XCTUnwrap(a.configuration.proxyConfigurations.first).allowFailover)
+            let b=transport.session(route:next,image:media)
+            XCTAssertFalse(a === b)
+            XCTAssertFalse(try XCTUnwrap(b.configuration.proxyConfigurations.first).allowFailover)
+            let off=transport.session(route:nil,image:media)
+            XCTAssertFalse(off === b)
+            XCTAssertTrue(off.configuration.proxyConfigurations.isEmpty)
+        }
+        let page=transport.session(route:route,image:false)
+        let picture=transport.session(route:route,image:true)
+        XCTAssertFalse(page === picture)
+    }
+
+    func testTwoRefillsSkipConfirmedCardsAcrossRelaunchAndReportExhaustion() async throws {
+        let source=VisionSource()
+        let model=Settings.full5
+        let rows=try XCTUnwrap(PaintAtlas.members[0]).prefix(6)
+        XCTAssertEqual(rows.count,6)
+        func entry(_ id:String,_ tags:String,_ mix:Bool)->VisionSource.Entry {
+            VisionSource.Entry(id:id,title:id,tags:tags,negative:nil,image:"a.png",
+                               assetCodexId:nil,assetRev:nil,rating:"safe",path:[mix ? "画风组词典":"单画师词典"])
+        }
+        var singles=[String:VisionSource.Entry]()
+        for row in rows {singles[row.entry]=entry(row.entry,"artist:"+row.name,false)}
+        let mixes=(0..<6).map{entry("m"+String($0),"watercolor, artist:sample_"+String($0),true)}
+        let db=VisionSource.Index(cards:singles,solo:[:],mixes:mixes)
+        var report=AtlasSearch(runID:UUID())
+        for pass in 0...3 {
+            report.begin([.indexSolo,.indexMix],groups:["test"],refill:pass>0)
+            let prior=report.reviewed(model)
+            let solo=await source.examples(db,groups:[0],model:model,mode:.eco,reviewed:prior,skip:[])
+            let mix=await source.combinations(db,groups:[],names:[],keywords:["watercolor"],model:model,limit:2,
+                                              reviewed:prior,skip:[])
+            for batch in [solo,mix] {
+                XCTAssertEqual(batch.entries.count,pass<3 ? 2:0)
+                XCTAssertTrue(prior.isDisjoint(with:batch.entries.map(\.id)))
+                XCTAssertEqual(batch.skipped,pass*2)
+                report.remember(batch.entries.map(\.id),model:model)
+            }
+            report.skipped(.indexSolo,duplicates:solo.skipped)
+            report.finish(.indexSolo)
+            if pass==3 {XCTAssertTrue(report.routes[0].state.contains("没有新样图"))}
+            report=try JSONDecoder().decode(AtlasSearch.self,from:JSONEncoder().encode(report))
+        }
+        XCTAssertEqual(report.reviewed(model).count,12)
+        XCTAssertTrue(report.reviewed("nai-diffusion-4-5-full").isEmpty)
+        XCTAssertTrue(AtlasSearch(runID:UUID()).reviewed(model).isEmpty)
+    }
+
+    @MainActor func testBlockedAtlasTermHasNoSubmissionLogOrWebView() async throws {
+        let browser=BrowserEngine()
+        browser.url=Settings.atlas
+        let store=StudioStore()
+        let old=store.state
+        defer {store.state=old;browser.releasePage()}
+        store.state.logs=[]
+        let agent=AgentEngine(store:store,browser:browser)
+        let result=try await agent.execute("fill_input",args:["id":"1","value":"高对比"],settings:Settings())
+        XCTAssertEqual(result.payload["submitted"] as? Bool,false)
+        XCTAssertTrue(store.state.logs.contains{$0.kind=="法典已拦截"})
+        XCTAssertFalse(store.state.logs.contains{$0.kind=="法典逐项检索"})
+        XCTAssertFalse(browser.requested)
+    }
+}
+
+extension StudioTests {
+    func testStableFormulaSlotsAcrossSuccessiveAdjustmentsAndDuplicates() throws {
+        let s=Settings()
+        let item=try StyleFormula(title:"slots",source:Settings.atlas,model:s.naiModel,
+                                  positive:"1.63::mixed media::, 1.63::mixed media::, artist:one",negative:"noise")
+        var run=LabRun(reference:"fixture",goal:"",controls:"",scene:"umbrella")
+        run.toggleSlot(1,for:item)
+        let base=item.original(run,s)
+        let first=LabCompiler.choices(run,best:base,library:[],precision:.maximum)
+        let next=try XCTUnwrap(first.first{$0.recipe.style=="1.63::mixed media::, 1.68::mixed media::, artist:one"})
+        XCTAssertTrue(first.allSatisfy{$0.recipe.style.hasPrefix("1.63::mixed media::,")})
+        let restored=try JSONDecoder().decode(Recipe.self,from:JSONEncoder().encode(next.recipe))
+        let savedRun=try JSONDecoder().decode(LabRun.self,from:JSONEncoder().encode(run))
+        let second=LabCompiler.choices(savedRun,best:restored,library:[],precision:.maximum)
+        let kept=try XCTUnwrap(second.first{$0.recipe.style=="1.63::mixed media::, 1.73::mixed media::, artist:one"})
+        XCTAssertEqual(kept.recipe.negative,"noise")
+        XCTAssertEqual(kept.recipe.originalSlots,[0,1,2])
+        let deleted=try XCTUnwrap(first.first{$0.kind=="prune"})
+        XCTAssertEqual(deleted.recipe.originalSlots,[0,2])
+        XCTAssertTrue(LabCompiler.choices(run,best:deleted.recipe,library:[],precision:.maximum).isEmpty)
+        run.toggleSlot(1,for:item)
+        run.toggleSlot(2,for:item)
+        run.options=[ArtistRecord(tag:"artist:two",source:Settings.atlas,evidence:"verified",note:"")]
+        let replace=try XCTUnwrap(LabCompiler.choices(run,best:base,library:[],precision:.maximum).first{$0.kind=="swap"})
+        XCTAssertEqual(replace.recipe.originalSlots,[0,1,-1])
+        XCTAssertTrue(LabCompiler.choices(run,best:replace.recipe,library:[],precision:.maximum).isEmpty)
+    }
+
+    @MainActor func testRunnerUpUsesOwnConfirmationAndManualScoreCannotCertifyLab() async throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior
+            store.goal=goal
+            store.currentRecipeID=selection
+            MockProtocol.handler=nil
+            for item in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(item.file))}
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.useModelCache=false
+        s.evo.webDiscovery=false
+        s.benchMode = .off
+        s.seed=42
+        s.maxImages=4
+        store.settings=s
+        store.goal="画法复测"
+        store.currentRecipeID=nil
+        store.replaceReference(qualityFixture())
+        let digest=try XCTUnwrap(store.proofDigest)
+        let a=try StyleFormula(title:"A",source:Settings.atlas,model:s.naiModel,positive:"artist:one")
+        let b=try StyleFormula(title:"B",source:Settings.atlas,model:s.naiModel,positive:"artist:two, artist:three")
+        var run=LabRun(reference:digest,goal:store.goal,controls:try LabRun.controls(s),scene:"blue coat")
+        run.features="轮廓与暗面"
+        run.collect([a,b])
+        store.checkpoint(run)
+        let png=try XCTUnwrap(qualityFixture().pngData())
+        let scores=[60,95,55,92,91]
+        var sent=[String](),seeds=[Int](),reviews=0
+        MockProtocol.handler={request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                sent.append(try XCTUnwrap(body["input"] as? String))
+                let values=try XCTUnwrap(body["parameters"] as? [String:Any])
+                seeds.append(try XCTUnwrap(values["seed"] as? Int))
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let instruction=messages.first?["content"] as? String ?? ""
+            guard instruction.contains("渐进实测复盘"),scores.indices.contains(reviews) else {
+                XCTFail("不应在达标候补前调权或重复请求")
+                return try reply41("{}")
+            }
+            let score=scores[reviews]
+            reviews+=1
+            let grade=LabGrade(content:Array(repeating:94,count:7),style:Array(repeating:score,count:12),
+                               severe:false,reason:"fixture",fix:"",remove:"",closer:reviews<=2)
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),
+                              api:APIClient(session:URLSession(configuration:config)),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true,resume:true)
+        for _ in 0..<450 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(agent.running)
+        let partial=try XCTUnwrap(store.matchingLab,store.notice)
+        XCTAssertEqual(sent.count,4)
+        XCTAssertFalse(partial.finished)
+        let first=try XCTUnwrap(store.labImage(partial.best))
+        XCTAssertEqual(first.recipe.formula?.id,a.id)
+        var manual=first
+        manual.id=UUID()
+        manual.trial=nil
+        manual.fusionReview=FusionReview(scores:Array(repeating:96,count:12),previous:nil,bestID:nil)
+        store.state.images.insert(manual,at:0)
+        let label=store.proofLabel(first.recipe)
+        XCTAssertTrue(label.contains("单图通过"),label)
+        XCTAssertFalse(label.contains("最终配方"),label)
+        store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+        agent.start(progressive:true,resume:true)
+        for _ in 0..<450 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertFalse(agent.running)
+        let finished=try XCTUnwrap(store.matchingLab,store.notice)
+        XCTAssertTrue(finished.finished,store.notice+" "+finished.status)
+        XCTAssertEqual(finished.highestSingle,first.id)
+        let winner=try XCTUnwrap(store.labImage(finished.best))
+        XCTAssertEqual(winner.recipe.formula?.id,b.id)
+        XCTAssertEqual(winner.trial?.grade.match,92)
+        XCTAssertEqual(store.labImage(winner.trial?.confirmation)?.trial?.grade.match,91)
+        XCTAssertTrue(store.proofLabel(winner.recipe).contains("双种子实测通过"))
+        XCTAssertEqual(sent,["blue coat","artist:one, blue coat","artist:one, blue coat",
+                             "artist:two, artist:three, blue coat","artist:two, artist:three, blue coat"])
+        XCTAssertEqual(seeds,[42,42,104771,42,104771])
+        XCTAssertEqual(reviews,5)
+    }
+}
+
+extension StudioTests {
+    @MainActor func testOpenParkedFirstFrameByTaskIDAndOnlyReviewIt() async throws {
+        try Disk.prepare()
+        let store=StudioStore()
+        let originalSettings=store.settings,selection=store.currentRecipeID,goal=store.goal
+        let source=qualityFixture()
+        let file=UUID().uuidString+".png"
+        defer {
+            store.settings=originalSettings
+            store.currentRecipeID=selection
+            store.goal=goal
+            MockProtocol.handler=nil
+            try? FileManager.default.removeItem(at:Disk.imageURL(file))
+        }
+        var settings=Settings()
+        settings.naiBase="https://images.example.org"
+        settings.model="fixture"
+        settings.maxImages=8
+        settings.cfgRescale=0
+        settings.automatedTests=true
+        settings.useModelCache=false
+        settings.evo.webDiscovery=false
+        settings.evo.publicSearch=false
+        settings.benchMode = .off
+        store.settings=settings
+        store.replaceReference(source)
+        let digest=try XCTUnwrap(store.proofDigest)
+        let controls=try LabRun.controls(settings)
+        var first=LabRun(reference:digest,goal:"A",controls:controls,scene:"blue jacket")
+        first.rememberInputs(settings)
+        let draft=LabCompiler.base(first,settings:settings)
+        var step=try LabStep.make(draft,"test","baseline",[])
+        let frame=TestImage(file:file,recipe:draft,prompt:try PromptBuilder.build(draft,library:[]),
+                            negative:draft.negative,seed:settings.seed,settings:settings,proofReference:digest,qualityChecked:true)
+        try XCTUnwrap(source.pngData()).write(to:Disk.imageURL(file))
+        step.sent=true
+        step.image=frame.id
+        first.pending=step
+        first.current=frame.id
+        first.tries=1
+        first.keys.insert(step.key)
+        store.state=SavedState(images:[frame],lab:first)
+        store.replaceReference(qualityFixture(flat:true))
+        let otherDigest=try XCTUnwrap(store.proofDigest)
+        XCTAssertNotEqual(otherDigest,digest)
+        let second=LabRun(reference:otherDigest,goal:"B",controls:controls,scene:"coat")
+        store.checkpoint(second)
+        store.goal="B"
+        store.currentRecipeID=second.id
+        store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+        XCTAssertTrue(store.state.recipes.isEmpty)
+        let archived=try XCTUnwrap(store.state.unfinishedLabs.first{$0.id==first.id})
+        store.settings.naiBase="https://different.example.org"
+        do {try await store.restoreLabInputs(archived);XCTFail("Changed host accepted")}
+        catch {XCTAssertEqual(store.state.lab?.id,second.id)}
+        store.settings=settings
+        try await store.restoreLabInputs(archived)
+        XCTAssertEqual(store.proofDigest,digest)
+        XCTAssertEqual(store.matchingLab?.pending?.image,frame.id)
+        XCTAssertEqual(store.matchingLab?.keys,first.keys)
+        XCTAssertEqual(store.goal,"A")
+        XCTAssertNil(store.recipe)
+        XCTAssertEqual(store.state.progress(for:second.id)?.reference,otherDigest)
+        let cfg=URLSessionConfiguration.ephemeral
+        cfg.protocolClasses=[MockProtocol.self]
+        let grade=LabGrade(content:Array(repeating:95,count:7),style:Array(repeating:70,count:12),
+                           severe:false,reason:"baseline",fix:"",remove:"",closer:true)
+        let json=String(decoding:try JSONEncoder().encode(grade),as:UTF8.self)
+        MockProtocol.requests=0
+        MockProtocol.handler={request in
+            XCTAssertTrue(request.url?.path.hasSuffix("/chat/completions")==true)
+            return try reply41(json)
+        }
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:cfg)),
+                              dan:DanAPI(transport:DisabledDanTransport()),readKey:{$0=="nai" ? "":"fixture"})
+        defer {agent.stop()}
+        agent.start(progressive:true,resume:true,reviewOnly:true)
+        for _ in 0..<300 where agent.running {try await Task.sleep(for:.milliseconds(40))}
+        XCTAssertFalse(agent.running,store.notice)
+        XCTAssertEqual(MockProtocol.requests,1,store.notice)
+        XCTAssertEqual(agent.attempts,0)
+        XCTAssertEqual(store.recipe?.id,first.id,store.notice)
+        XCTAssertEqual(store.matchingLab?.history,[frame.id])
+        XCTAssertEqual(store.matchingLab?.tries,1)
+        XCTAssertNil(store.matchingLab?.pending)
+        agent.start(progressive:true,resume:true,reviewOnly:true)
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(MockProtocol.requests,1)
+    }
+
+    @MainActor func testGalleryProtectsPendingAndBestAcrossTasksAndPersistsExplicitRemoval() async throws {
+        let store=StudioStore()
+        await store.restore()
+        let original=store.state
+        let originalSelection=store.currentRecipeID
+        var a=LabRun(reference:"a",goal:"A",controls:"1",scene:"jacket")
+        var b=LabRun(reference:"b",goal:"B",controls:"2",scene:"coat")
+        let draft=LabCompiler.base(a,settings:Settings())
+        let photos=(0..<4).map{ _ in TestImage(file:UUID().uuidString+".png",recipe:draft,prompt:"jacket",negative:"",seed:1,settings:Settings()) }
+        defer {
+            store.state=original
+            store.currentRecipeID=originalSelection
+            try? Disk.save(original)
+            for shot in photos {try? FileManager.default.removeItem(at:Disk.imageURL(shot.file))}
+        }
+        for shot in photos {try Data([7]).write(to:Disk.imageURL(shot.file))}
+        let pending=photos[0].id,best=photos[1].id,ordinary=photos[2].id,older=photos[3].id
+        a.pending=LabStep(recipe:draft,label:"first",kind:"baseline",key:"submitted",sent:true,image:pending)
+        a.current=pending
+        a.keys=["submitted"]
+        a.tries=1
+        b.best=best
+        b.current=best
+        b.history=[older,best]
+        b.keys=["older","best"]
+        b.tries=2
+        store.state=SavedState(images:photos,lab:a)
+        store.state.activate(b)
+        let impact=store.state.deletionImpact([ordinary,pending,best])
+        XCTAssertEqual(impact.protected,[pending,best])
+        XCTAssertEqual(impact.affected.count,2)
+        XCTAssertThrowsError(try store.deleteImage(pending))
+        XCTAssertThrowsError(try store.deleteImage(best))
+        try await store.deleteSelection(images:[pending,ordinary,best])
+        let saved=try Disk.load()
+        XCTAssertEqual(Set(saved.images.map(\.id)),[pending,best,older])
+        XCTAssertEqual(saved.progress(for:a.id)?.pending?.image,pending)
+        XCTAssertEqual(saved.progress(for:b.id)?.best,best)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:Disk.imageURL(photos[2].file).path))
+        try store.deleteImage(pending,includingProtected:true)
+        try await store.deleteSelection(images:[best],includingProtected:true)
+        let reloaded=try Disk.load()
+        XCTAssertNil(reloaded.progress(for:a.id)?.pending)
+        XCTAssertEqual(reloaded.progress(for:a.id)?.keys,a.keys)
+        XCTAssertEqual(reloaded.progress(for:a.id)?.tries,1)
+        XCTAssertTrue(reloaded.progress(for:a.id)?.needsRollback==true)
+        XCTAssertNil(reloaded.progress(for:b.id)?.best)
+        XCTAssertEqual(reloaded.progress(for:b.id)?.history,[older])
+        XCTAssertTrue(reloaded.progress(for:b.id)?.needsRollback==true)
+        XCTAssertEqual(reloaded.progress(for:b.id)?.keys,b.keys)
+    }
+
+    func testPendingBenchAndUnknownRequestSurviveParkingAndDeletionChecks() throws {
+        var first=LabRun(reference:"x",goal:"a",controls:"1",scene:"blue jacket")
+        let image=UUID()
+        let ticket=BenchTicket(source:"fixture",scene:.light,sent:true,image:image)
+        first.bench=StyleBench(pending:ticket)
+        first.tries=1
+        var second=LabRun(reference:"x",goal:"b",controls:"1",scene:"coat")
+        second.pending=LabStep(recipe:LabCompiler.base(second,settings:Settings()),label:"x",kind:"baseline",key:"x",sent:true)
+        second.keys=["x"]
+        let oldBest=UUID()
+        second.best=oldBest
+        var state=SavedState(lab:first)
+        state.activate(second)
+        XCTAssertTrue(state.unfinishedLabs.contains{$0.id==second.id && $0.blocked})
+        XCTAssertEqual(state.deletionImpact([image]).protected,[image])
+        var candidate=state
+        XCTAssertThrowsError(try candidate.detachLabImages([oldBest]))
+        try state.detachLabImages([image])
+        XCTAssertNil(state.progress(for:first.id)?.bench?.pending)
+        XCTAssertEqual(state.progress(for:first.id)?.bench?.spent,1)
+        XCTAssertEqual(state.progress(for:second.id)?.keys,second.keys)
+        XCTAssertTrue(state.progress(for:second.id)?.blocked==true)
+    }
+}
+
+extension StudioTests {
+    func testEndpointDraftNeverTransfersCredentialsOnCancelOrFailedSave()throws {
+        var active=Settings()
+        active.apiBase="https://one.example/v1"
+        active.naiBase="https://one.example/"
+        active.automatedTests=true
+        var source=ConnectionDraft(active,secrets:ConnectionSecrets())
+        XCTAssertTrue(source.modelKey.isEmpty && source.naiKey.isEmpty)
+        source.modelKey="fixture-model"
+        source.naiKey="fixture-image"
+        source.automated=true
+        var bytes=""
+        var writes=0
+        active=try source.saved(over:active) { slot,payload in
+            XCTAssertEqual(slot,ConnectionSecrets.account)
+            bytes=payload
+            writes+=1
+        }
+        XCTAssertEqual(writes,1)
+        let keys=try ConnectionSecrets.decode(bytes)
+        var next=ConnectionDraft(active,secrets:keys)
+        XCTAssertEqual(next.modelKey,"fixture-model")
+        XCTAssertEqual(next.naiKey,"fixture-image")
+        next.move(.model,to:"https://ONE.example:443/v1/")
+        XCTAssertEqual(next.modelKey,"fixture-model")
+        for other in ["https://one.example/v2","https://one.example:8181/v1","https://two.example/v1"] {
+            next.move(.model,to:other)
+            XCTAssertEqual(next.modelKey,"")
+            XCTAssertEqual(next.applying(to:active).apiBase,other)
+            XCTAssertEqual(next.naiKey,"fixture-image")
+            XCTAssertEqual(active.apiBase,"https://one.example/v1")
+            next.move(.model,to:active.apiBase)
+            XCTAssertEqual(next.modelKey,"fixture-model")
+        }
+        next.move(.nai,to:"https://two.example/")
+        XCTAssertTrue(next.naiKey.isEmpty)
+        XCTAssertFalse(next.automated)
+        next.naiKey="fixture-next"
+        let old=active
+        do {
+            active=try next.saved(over:active){_,_ in throw StudioError("write failed")}
+            XCTFail("Failed write committed")
+        } catch {}
+        XCTAssertEqual(active,old)
+        XCTAssertEqual(keys.token(.nai,base:active.naiBase),"fixture-image")
+        XCTAssertEqual(keys.token(.nai,base:"https://two.example/"),"")
+        XCTAssertEqual(keys.token(.model,base:active.naiBase),"")
+    }
+
+    func testBulkArtistMergeUsesExistingIDsAndRejectsBrokenLinks()throws {
+        let first=ArtistRecord(tag:"artist:Painter Zero",source:"local",evidence:"",note:"")
+        var people=(1...19999).map {ArtistRecord(tag:"painter_"+String($0),source:"a",evidence:"",note:"")}
+        let alias=ArtistRecord(tag:"painter_zero",source:"b",evidence:"",note:"")
+        people.append(alias)
+        let reference=ArtistWeight(id:alias.id,weight:1)
+        let tail=ArtistWeight(id:people[19998].id,weight:1)
+        let sample=Recipe(name:"bulk",artists:[reference,tail],scene:"solo",style:"",negative:"",analysis:"")
+        let original=SavedState(artists:[first])
+        let payload=try JSONEncoder().encode(SavedState(artists:people,recipes:[sample]))
+        let result=try BackupMerger.merge(payload,into:original)
+        XCTAssertEqual(result.artists.count,20000)
+        XCTAssertEqual(result.recipes.first?.artists.first?.id,first.id)
+        XCTAssertEqual(result.recipes.first?.artists.last?.id,result.artists.last?.id)
+        let absent=try JSONEncoder().encode(SavedState(artists:[alias],recipes:[sample]))
+        XCTAssertThrowsError(try BackupMerger.merge(absent,into:original))
+        XCTAssertEqual(original.artists.count,1)
+        XCTAssertTrue(original.recipes.isEmpty)
+    }
+
+    func testOrphanPreviewKeepsSharedReferencesAndGallery()throws {
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:folder)}
+        let file="source-"+String(repeating:"a",count:64)+".jpg"
+        let preview="formula-"+String(repeating:"b",count:64)+".jpg"
+        for name in [file,preview,"original.jpg","study-123.jpg"] {
+            try Data([1,2,3]).write(to:folder.appendingPathComponent(name))
+        }
+        var state=SavedState()
+        var first=LabRun(reference:"a",goal:"",controls:"",scene:"")
+        first.extraFiles=[file]
+        var second=LabRun(reference:"b",goal:"",controls:"",scene:"")
+        second.extraFiles=[file]
+        state.activate(first)
+        state.activate(second)
+        state.forgetLabs([second.id])
+        let fixture=try StyleFormula(title:"x",source:Settings.atlas,model:Settings.full5,positive:"artist:one",preview:preview)
+        let recipe=Recipe(name:"",artists:[],scene:"",style:"",negative:"",analysis:"",formula:fixture)
+        state.images=[TestImage(file:"original.jpg",recipe:recipe,prompt:"",negative:"",seed:1,settings:Settings())]
+        XCTAssertTrue(try StoragePreview.scan([state],folder:folder).removable.isEmpty)
+        state.forgetLabs([first.id])
+        XCTAssertEqual(try StoragePreview.scan([state],folder:folder).reclaimable,3)
+        state.images=[]
+        XCTAssertEqual(try StoragePreview.scan([state],folder:folder).reclaimable,6)
+        XCTAssertEqual(try StoragePreview.scan([state],folder:folder,protect:[file]).reclaimable,3)
+    }
+
+    func testNativeCacheEvictsLeastRecentlyUsedOnly()throws {
+        let fm=FileManager.default
+        let folder=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:folder)}
+        let old=folder.appendingPathComponent(String(repeating:"a",count:64))
+        let new=folder.appendingPathComponent(String(repeating:"b",count:64))
+        let other=folder.appendingPathComponent("notes")
+        for url in [old,new,other] {try Data([1,2,3]).write(to:url)}
+        try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:1600000000)],ofItemAtPath:old.path)
+        XCTAssertEqual(VisionSource.trimCache(in:folder,limit:3),3)
+        XCTAssertFalse(fm.fileExists(atPath:old.path))
+        XCTAssertTrue(fm.fileExists(atPath:new.path))
+        XCTAssertTrue(fm.fileExists(atPath:other.path))
+    }
+}
+
+extension StudioTests {
+    @MainActor func testFlatLegacyKaloscopeCannotProduceWeightedDraft() throws {
+        let legacy = #"{"model":"camie","revision":"r","target_nai_model":"nai","request_id":"one","tags":[],"artists":[{"tag":"artist:a","evidence":"A","source":"Kaloscope 2.0","model_fit":"starter","score":0.0001,"weight":1},{"tag":"artist:b","evidence":"B","source":"Kaloscope 2.0","model_fit":"starter","score":0.0001,"weight":0.78},{"tag":"artist:c","evidence":"C","source":"Kaloscope 2.0","model_fit":"starter","score":0.0001,"weight":0.62}],"pipeline":{"mode":"tipo","scene":"cloud","prompt":"1.00::artist:a::, cloud","note":"old"},"cache_hit":true}"#
+        let report = try JSONDecoder().decode(InferenceResult.self,from:Data(legacy.utf8))
+        XCTAssertTrue(report.weakRanking)
+        XCTAssertFalse(report.maySaveWeightedDraft)
+        XCTAssertEqual(report.artists.count, 3)
+        XCTAssertEqual(report.displayPipeline?.prompt,"cloud")
+        XCTAssertTrue(report.evidence.artists.isEmpty)
+        let store = StudioStore()
+        XCTAssertThrowsError(try store.pipelineArtists(report))
+        XCTAssertTrue(store.state.artists.isEmpty)
+        var rows = report.artists
+        rows[0].score = 0.42
+        rows[1].score = 0.26
+        rows[2].score = 0.15
+        var good = InferenceResult(pipeline:report.pipeline, model:"camie",revision:"r",
+                                   target_nai_model:"nai",request_id:"two",tags:[],artists:rows,cache_hit:false)
+        XCTAssertTrue(good.maySaveWeightedDraft)
+        good.draft_eligible = false
+        XCTAssertFalse(good.maySaveWeightedDraft)
+        good.draft_eligible = nil
+        good.artist_candidates = rows + [.init(tag:"artist:d",evidence:"D",source:"Kaloscope 2.0",model_fit:"",score:0.149)]
+        XCTAssertTrue(good.weakRanking)
+    }
+
+    func testRegionalComparisonUsesPointsOnceForNewAndLegacyReports() throws {
+        let legacy = #"{"summary":"全图变化（百分制差值） · 亮度 +11.76\n中央变化 亮度+0.118","visual_delta":{"亮度":11.76},"regional_delta":{"中央":{"亮度":0.11764},"下部":{"亮度":-0.11764},"上部":{"亮度":0}}}"#
+        var report = try JSONDecoder().decode(InferenceClient.Comparison.self,from:Data(legacy.utf8))
+        let normalized = report.normalizedSummary
+        XCTAssertTrue(normalized.contains("中央变化（百分制差值） · 亮度+11.76"))
+        XCTAssertTrue(normalized.contains("下部变化（百分制差值） · 亮度-11.76"))
+        XCTAssertTrue(normalized.contains("上部变化（百分制差值） · 亮度+0.00"))
+        XCTAssertEqual(normalized.components(separatedBy:"+11.76").count,3)
+        XCTAssertFalse(normalized.contains("+0.118"))
+        XCTAssertEqual(report.regional_delta?["中央"]?["亮度"],0.11764)
+        report.regional_delta_points = ["中央":["亮度":11.76]]
+        report.summary = normalized
+        XCTAssertEqual(report.normalizedSummary,normalized)
+    }
+
+    func testPrivateInferenceCoverageIsRequestScopedEvenWhenHitsAreSparse() throws {
+        var s = Settings()
+        let cfg = InferenceConnection()
+        s.evo.mode = .eco
+        s.evo.cross = true
+        let fast = s.inferenceRequest(cfg)
+        s.evo.mode = .maximum
+        let deep = s.inferenceRequest(cfg)
+        XCTAssertEqual(fast.count,3)
+        XCTAssertEqual(deep.count,10)
+        XCTAssertFalse(fast.covers(deep))
+        XCTAssertTrue(deep.covers(fast))
+        var report = InferenceResult(artist_candidates:[],model:"camie",revision:"v1",
+            target_nai_model:s.naiModel,request_id:"fixture",tags:[],artists:[],cache_hit:true)
+        XCTAssertFalse(report.covers(fast))
+        report.requested = deep
+        XCTAssertTrue(report.covers(deep))
+        XCTAssertTrue(report.covers(fast))
+        s.inferenceThreshold = 0.55
+        XCTAssertFalse(report.covers(s.inferenceRequest(cfg)))
+        var other = cfg
+        other.preferVLM = true
+        s.inferenceThreshold = nil
+        XCTAssertFalse(report.covers(s.inferenceRequest(other)))
+        let json = #"{"status":"ready","service":"wujiemeng","model":"camie","revision":"v1","profile_revision":"v1/k2","mirror":"x","detail":"","api_version":1}"#
+        let health = try JSONDecoder().decode(InferenceHealth.self,from:Data(json.utf8))
+        XCTAssertFalse(report.matches(health))
+        report.profile_revision = "v1/k2"
+        XCTAssertTrue(report.matches(health))
+        report.profile_revision = "v1/k1"
+        XCTAssertFalse(report.matches(health))
+    }
+}
+
+extension StudioTests {
+    func testLearning53PlanningTagsAreGroundedAndOrdered() {
+        let raw=["厚涂","硬光","线条","粗线","未知类型","high contrast"]
+        XCTAssertEqual(LearningRules.planningTags(raw,weak:"光影"),["hard_light","high_contrast","painterly","bold_line"])
+        XCTAssertEqual(LearningRules.planningTags(raw,weak:"线条").first,"bold_line")
+        XCTAssertEqual(LearningRules.planningTags(["厚涂"],weak:"光影"),["painterly"])
+        XCTAssertTrue(LearningRules.planningTags(["人物站位"],weak:"配色").isEmpty)
+    }
+
+    @MainActor func testExtension53FairLimitsAndOptOut() async throws {
+        let store=StudioStore()
+        let first=AnalysisExtension(name:"A",kind:.preset,hooks:[.analysis],source:String(repeating:"光",count:700))
+        let last=AnalysisExtension(name:"B",kind:.skill,hooks:[.analysis],source:"最后的提示")
+        store.extensions=[first,last]
+        let analysis=try await store.extensionNotes(.analysis,goal:"复现",limit:100)
+        XCTAssertEqual(analysis.count,100)
+        XCTAssertTrue(analysis.hasSuffix("最后的提示"))
+        XCTAssertTrue(analysis.contains("光"))
+        XCTAssertTrue(store.state.logs.contains{ $0.kind=="扩展篇幅" })
+        let review=try await store.extensionNotes(.review,goal:"复现",limit:50)
+        XCTAssertTrue(review.isEmpty)
+        store.extensions[1].enabled=false
+        let changed=try await store.extensionNotes(.analysis,goal:"复现",limit:100)
+        XCTAssertFalse(changed.contains("最后的提示"))
+    }
+
+    @MainActor func testReviewFrames53RetainOrderAndSize() async throws {
+        func swatch(_ tint:UIColor) -> UIImage {
+            UIGraphicsImageRenderer(size:CGSize(width:60,height:30)).image { c in
+                tint.setFill()
+                c.fill(CGRect(x:0,y:0,width:60,height:30))
+            }
+        }
+        let a=swatch(.blue),b=swatch(.red)
+        let result=try await ReviewFrames.encode([a,b,a],maxSide:40)
+        XCTAssertEqual(result.count,3)
+        XCTAssertEqual(result.first,result.last)
+        XCTAssertNotEqual(result.first,result.dropFirst().first)
+        let url=try XCTUnwrap(result.first)
+        let bytes=try XCTUnwrap(Data(base64Encoded:String(url.dropFirst("data:image/jpeg;base64,".count))))
+        XCTAssertEqual(UIImage(data:bytes)?.cgImage?.width,40)
+        XCTAssertEqual(UIImage(data:bytes)?.cgImage?.height,20)
     }
 }

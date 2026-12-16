@@ -197,6 +197,19 @@ enum LearningRules {
     static let issues = ["none","hard_edges","flat_shading","heavy_light","oversaturated","material","too_cartoon","blur","content"]
     static let labels = Dictionary(uniqueKeysWithValues:zip(styles+issues,["柔光","硬光","厚涂","赛璐璐","细线","粗线","柔边","高对比","低对比","低饱和","鲜艳","水彩","半写实","平涂","未指定","边缘过硬","明暗过平","光影过重","过饱和","材质","过于卡通","模糊","主体或构图"]))
     static func label(_ key: String) -> String { labels[key] ?? key }
+    // Order tags by the weak axis without inventing a signed defect (e.g. weak
+    // lighting does not imply excessive light). An explicit user choice wins.
+    static func planningTags(_ values:[String], weak:String) -> [String] {
+        let groups:[String:Set<String>]=[
+            "线条":["fine_line","bold_line","soft_edge"],
+            "光影":["soft_light","hard_light","high_contrast","low_contrast"],
+            "配色":["muted_color","vivid_color","low_contrast","high_contrast"],
+            "上色":["flat_color","cel_shading","painterly","watercolor"],
+            "笔触":["painterly","watercolor","soft_edge"]]
+        let tags=normalize(values)
+        guard let preferred=groups[weak] else { return tags }
+        return tags.filter{preferred.contains($0)}+tags.filter{!preferred.contains($0)}
+    }
     static func normalize(_ values: [String]) -> [String] {
         let tags = Set(values.map { value in
             let key = value.lowercased().trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:" ",with:"_")
@@ -238,6 +251,7 @@ struct LearningHint {
     let text: String
     let scope: String
     let estimate: Int
+    let included: Int
     let task: UUID
     let generation: UUID
     let direction: LearningItem?
@@ -261,6 +275,7 @@ struct LearningHint {
         }
         guard !rows.isEmpty else { return nil }
         text=rendered
+        included=rows.count
         estimate=Self.cost(rendered)
         self.task=task
         self.generation=generation

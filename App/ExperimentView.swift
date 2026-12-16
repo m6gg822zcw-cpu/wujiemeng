@@ -44,6 +44,13 @@ struct PrecisionBar:View {
                         Button("不限制本批张数"){ store.settings.labLimit = -1 }
                         Text("默认每批快速 6 张、标准 16 张、精细 32 张。按实际生成次数计费。全局轮数和生图上限仍有效。").font(.footnote)
                     }
+                    Section("模型用量") {
+                        if store.settings.evo.stylePlugin ?? true {
+                            Toggle("用视觉模型核对局部",isOn:Binding(get:{store.settings.evo.planStyle ?? true},set:{store.settings.evo.planStyle=$0}))
+                        }
+                        Text("快速档也可进行原图观察、局部分类和疑难复核。关闭局部核对可省去这三步。内容解析、选图和测图复盘另计。跨主体测图包含在本批张数内。").font(.footnote)
+                        Text("任务结束后，操作记录会分列主模型、协作模型、NAI 提交和缓存命中次数。").font(.footnote).foregroundStyle(.secondary)
+                    }
                     Toggle("本机记录画师调试效果",isOn:$store.settings.evo.track)
                     Text("至少两张不同原图的同类试验才会用于新任务。已排除学习的任务不会写入。").font(.caption)
                 }.navigationTitle("精度与用量")
@@ -195,13 +202,23 @@ struct ExperimentPanel:View {
     @State private var page=0
     @State private var retry=false
     @State private var manual=false
-    private let captions=["原图","历史最佳","本轮"]
     private var best:TestImage? { store.labImage(run.best) }
     private var current:TestImage? { store.labImage(run.current) }
-    private func test(_ index:Int)->TestImage? { index==1 ? best:current }
+    private var peak:TestImage? { store.labImage(run.highestSingle) }
+    private var captions:[String] {
+        let confirmed=best?.trial?.confirmation
+        if confirmed != nil,confirmed==run.current,let peak,peak.id != run.best {
+            return ["原图","单张最高","通过首图","第二种子"]
+        }
+        return ["原图","历史最佳","本轮"]
+    }
+    private func test(_ index:Int)->TestImage? {
+        if captions.count==4 {return index==1 ? peak:index==2 ? best:current}
+        return index==1 ? best:current
+    }
     private var strip:some View {
         HStack(alignment:.top,spacing:8) {
-            ForEach(0..<3,id:\.self) { i in
+            ForEach(captions.indices,id:\.self) { i in
                 Button { page=i;zoom=true } label: {
                     VStack(spacing:5) {
                         ComparisonPhoto(reference:store.reference,test:test(i),index:i,size:450)
@@ -211,6 +228,7 @@ struct ExperimentPanel:View {
                         if i==0 { Text("内容 / 画风").font(.caption2).foregroundStyle(.secondary) }
                         else if let grade=test(i)?.trial?.grade {
                             Text("\(grade.structure) / \(grade.match)").font(.caption.monospacedDigit())
+                            if captions.count==4 { Text(grade.weak).font(.caption2).foregroundStyle(.secondary) }
                         }
                     }
                 }.buttonStyle(.plain).disabled(i != 0 && test(i)==nil)
@@ -219,29 +237,33 @@ struct ExperimentPanel:View {
         .fullScreenCover(isPresented:$zoom) {
             NavigationStack {
                 TabView(selection:$page) {
-                    ForEach(0..<3,id:\.self) { i in
+                    ForEach(captions.indices,id:\.self) { i in
                         MagnifiedTrial(reference:store.reference,test:test(i),index:i).tag(i)
                     }
-                }.tabViewStyle(.page).navigationTitle(captions[page]).navigationBarTitleDisplayMode(.inline)
+                }.tabViewStyle(.page).navigationTitle(captions.indices.contains(page) ? captions[page]:"实测对照").navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("完成"){zoom=false} }
             }.preferredColorScheme(.dark)
         }
     }
     private var resumeTitle:String {
-        if run.pending?.image != nil {return "继续复盘"}
+        if run.hasSavedReview {return "仅复盘已存图"}
         if run.repair.waiting && run.pending==nil && !run.frozen {return "重新规划"}
         return "继续实测"
     }
     @ViewBuilder private var controls:some View {
         if !store.busy && !run.finished {
-            if run.blocked {
+            if run.needsRollback==true {
+                Label("关键图已删除，请在下方历史中回退。没有可用轮次时请新建试验。",systemImage:"exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            } else if run.blocked {
+                Text("任务 "+run.shortTaskName+" · 请先在服务端核对扣费及出图记录。").font(.caption)
                 if run.bench?.blocked==true {
-                    Button("略过未确认的独立样图，继续原任务") {
+                    Button("略过未确认的独立样图，保留原任务") {
                         var next=run
                         if let ticket=next.bench?.pending {
                             next.bench?.finish(ticket,nil,"上次结果未确认，已跳过")
+                            next.status="已跳过独立样图 · 等待手动继续"
                             store.checkpoint(next)
-                            agent.start(progressive:true,resume:true)
                         }
                     }
                 }
@@ -267,13 +289,13 @@ struct ExperimentPanel:View {
                             copy.prepareReplan()
                             store.checkpoint(copy)
                         }
-                        agent.start(progressive:true,resume:true)
+                        agent.start(progressive:true,resume:true,reviewOnly:run.hasSavedReview)
                     }
                         .buttonStyle(.borderedProminent).foregroundStyle(Theme.paper)
-                    if run.pending?.image==nil {
+                    if !run.hasSavedReview {
                         Button("手动调整"){manual=true}.buttonStyle(.bordered)
                     }
-                    if best != nil {
+                    if best != nil && !run.hasSavedReview {
                         Button("结束并保存") {
                             do {
                                 try store.saveWinner(run)
@@ -304,7 +326,7 @@ struct ExperimentPanel:View {
                                 Text("内容 \(trial.grade.structure) · 画风 \(trial.grade.match)").font(.caption)
                             }
                             Spacer()
-                            if trial.kept && (test.id != run.best || store.prompt != test.prompt || store.recipe?.negative != test.negative || store.recipe?.parameters != test.recipe.parameters) && !run.blocked {
+                            if trial.kept && (test.id != run.best || store.prompt != test.prompt || store.recipe?.negative != test.negative || store.recipe?.parameters != test.recipe.parameters) && !run.blocked && !run.hasSavedReview {
                                 Button("回到此轮"){ restore(test,trial) }.font(.caption).disabled(store.busy)
                             }
                         }
@@ -314,9 +336,16 @@ struct ExperimentPanel:View {
         }
     }
     private func restore(_ test:TestImage,_ report:TrialResult) {
+        guard report.run==run.id,report.kept,report.grade.valid,test.recipe.id==run.id,
+              test.proofReference==run.reference,test.usableForAnalysis,
+              FileManager.default.fileExists(atPath:Disk.imageURL(test.file).path) else {
+            store.notice="这轮试验的图片缺失或不匹配，请选择其他轮次。"
+            return
+        }
         var next=run
         next.workingID=nil
         next.branches=nil
+        next.needsRollback=nil
         next.best=test.id
         next.current=test.id
         next.pending=nil
@@ -341,6 +370,9 @@ struct ExperimentPanel:View {
                 Text(run.finished ? "复现记录":run.frozen ? "画风微调":"内容校准").font(.headline)
                 Spacer()
                 Text("累计 \(run.tries) 次提交").font(.caption).foregroundStyle(.secondary)
+            }
+            if run.hasSavedReview {
+                Text("已保存待评图片。仅复盘会调用评分模型，不会提交新的生图。").font(.caption).foregroundStyle(Theme.cyan)
             }
             strip
             WorkflowProgress(agent:agent,run:run)
@@ -488,6 +520,8 @@ struct ContinueOptimization:View {
                             }
                         }
                     }
+            } else if let saved,saved.blocked || saved.hasSavedReview || saved.needsRollback==true {
+                Text("请在上方试验记录处理当前任务 · "+saved.recoveryLabel).font(.caption).foregroundStyle(Theme.cyan)
             } else if store.reference != nil && saved==nil && !hasTrials {
                 Text("这份配方没有实测进度。可指定为新任务基底，再点击开始反推。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -512,6 +546,60 @@ struct ContinueOptimization:View {
                     Button("转为渐进微调并继续"){agent.start(optimizingCurrent:true,allowAdjustment:true)}
                 }
             }
+        }
+    }
+}
+
+struct UnfinishedLabPicker:View {
+    @ObservedObject var store:StudioStore
+    let restored:()->Void
+    @State private var open=false
+    @State private var problem=""
+    private var tasks:[LabRun] {store.state.unfinishedLabs}
+    var body:some View {
+        if !tasks.isEmpty {
+            Button {problem="";open=true} label:{
+                HStack {
+                    Label("未完成任务 · \(tasks.count)",systemImage:"clock.arrow.circlepath")
+                    Spacer()
+                    if let urgent=tasks.first(where:{$0.blocked || $0.hasSavedReview}) {
+                        Text(urgent.blocked ? "待核对请求":"有图待复盘").font(.caption).foregroundStyle(.orange)
+                    }
+                    Image(systemName:"chevron.right")
+                }
+            }.font(.subheadline).accessibilityIdentifier("unfinished-labs")
+                .sheet(isPresented:$open) {
+                    NavigationStack {
+                        List {
+                            Text("打开会恢复原图、目标、底模和参数，保留当前连接和预算。不会提交生图。").font(.footnote).foregroundStyle(.secondary)
+                            ForEach(tasks,id:\.id) { task in
+                                Button {load(task)} label:{
+                                    HStack(alignment:.top) {
+                                        if let shot=store.labImage(task.pending?.image ?? task.bench?.pending?.image ?? task.current) {
+                                            GalleryImage(name:shot.file,limit:200).frame(width:56,height:74)
+                                        }
+                                        VStack(alignment:.leading,spacing:4) {
+                                            Text(task.shortTaskName).font(.subheadline.bold()).foregroundStyle(Theme.ink)
+                                            Text(task.recoveryLabel).foregroundStyle(task.blocked ? Color.orange:Theme.cyan)
+                                            Text("提交 \(task.tries) 张 · 已评 \(task.history.count) 轮").foregroundStyle(.secondary)
+                                            Text(task.status).lineLimit(2).foregroundStyle(.secondary)
+                                        }.font(.caption)
+                                    }
+                                }.disabled(store.busy)
+                            }
+                        }.navigationTitle("未完成任务")
+                            .toolbar {Button("关闭"){open=false}}
+                            .alert("未能恢复任务",isPresented:Binding(get:{!problem.isEmpty},set:{if !$0 {problem=""}})) {
+                                Button("知道了"){problem=""}
+                            } message:{Text(problem)}
+                    }
+                }
+        }
+    }
+    private func load(_ task:LabRun) {
+        Task {
+            do {try await store.restoreLabInputs(task);restored();open=false}
+            catch {problem=error.localizedDescription}
         }
     }
 }
