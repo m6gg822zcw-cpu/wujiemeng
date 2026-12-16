@@ -105,7 +105,7 @@ struct FormulaPoolView:View {
     var body:some View {
         DisclosureGroup("候选配方 · 单画师 \(singles.count) · 整套 \(groups.count)") {
             VStack(alignment:.leading,spacing:10) {
-                Text(run.strategy.rawValue+" · 先实测完整原文，再按成绩调整").font(.caption).foregroundStyle(.secondary)
+                Text(run.usesStyleFirst ? "画风词优先 · 整套配方只提供候选。指定基底后切换为原方首测。":run.strategy.rawValue+" · 先实测完整原文，再按成绩调整").font(.caption).foregroundStyle(.secondary)
                 if run.pinned != nil {
                     Button("取消指定基底") {
                         var next=run
@@ -210,6 +210,7 @@ private struct FormulaCandidateView:View {
         next.finished=false
         next.pending=nil
         next.refining=nil
+        next.styleFirst=false
         next.pinned=item.id
         next.misses=0
         next.next=item.title
@@ -255,6 +256,11 @@ struct FormulaStrategyBar:View {
             })) {
                 ForEach(Reproduction.allCases,id:\.self) { method in Text(method.rawValue).tag(method) }
             }.pickerStyle(.segmented)
+            if (store.settings.reproduction ?? .progressive) == .progressive && store.preferredFormula==nil {
+                Toggle("新任务先测画风词，再逐位加画师",isOn:Binding(
+                    get:{store.settings.styleFirst ?? true},set:{store.settings.styleFirst=$0}))
+                    .font(.subheadline).tint(Theme.violet).accessibilityIdentifier("style-first")
+            }
             if let planned=store.preferredFormula {
                 HStack {
                     Text("新任务基底 · "+planned.title).lineLimit(1)
@@ -348,6 +354,7 @@ private struct ShortFormulaCopy:View {
             next.collect([copy])
             next.oversized=nil
             next.refining=nil
+            next.styleFirst=false
             next.pinned=copy.id
             next.finished=false
             next.pending=nil

@@ -8,8 +8,8 @@
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>无间梦境</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>5.4.0</string>
-    <key>CFBundleVersion</key><string>54</string>
+    <key>CFBundleShortVersionString</key><string>5.5.0</string>
+    <key>CFBundleVersion</key><string>55</string>
     <key>UTImportedTypeDeclarations</key>
     <array><dict>
         <key>UTTypeIdentifier</key><string>com.wujie.artiststudio.skill</string>

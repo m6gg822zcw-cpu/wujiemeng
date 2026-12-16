@@ -21,6 +21,9 @@ struct LabRun:Codable {
     var layers:StyleLayers?
     var formulas:[StyleFormula]?
     var method:Reproduction?
+    // A nil flag means a legacy checkpoint and preserves its original order.
+    var styleFirst:Bool?
+    var styleAnchor:UUID?
     var protections:[String:FormulaAccess]?
     var openParts:[String:Set<String>]? // Legacy labels, read on first edit.
     var openSlots:[String:Set<Int>]?
@@ -77,6 +80,7 @@ struct LabStep:Codable {
     // Bind a confirmation to the actual first sample, even if a different
     // candidate still holds the highest individual score.
     var confirmationTarget:UUID?
+    var styleParent:UUID?
     var sourceTrial:UUID?
     var sourceKey:String?
     var negativeEdit:NegativeEdit?
@@ -449,6 +453,12 @@ extension StudioStore {
         var run=LabRun(id:draft.id,reference:digest,goal:goal,controls:controls,scene:best.recipe.scene)
         run.rememberInputs(settings)
         run.method=settings.reproduction ?? .progressive
+        if let base=rows.last(where:{$0.trial?.kind=="styleBase" && $0.recipe.style==best.recipe.style}),
+           best.recipe.formula==nil {
+            run.method = .progressive
+            run.styleFirst=true
+            run.styleAnchor=base.id
+        }
         run.workingID=nil
         run.best=best.id
         run.current=best.id
@@ -589,6 +599,8 @@ extension LabRun {
         mark(recovery?.anchor,"校准依据")
         mark(current,"当前轮次")
         mark(baseline,"基准图")
+        mark(styleAnchor,"纯画风词基准")
+        mark(pending?.styleParent,"画师对照依据")
         mark(pending?.sourceTrial,"调整依据")
         mark(pending?.negativeEdit?.anchor,"负面词对照原图")
         mark(highestSingle,"单图最高分")
@@ -656,7 +668,8 @@ extension SavedState {
             let affected=task.protectedImages().keys.contains(where:ids.contains)
             if task.blocked && affected {throw StudioError(task.shortTaskName+" 有结果未知的请求，请先核对。")}
             let lostBest=removed(task.best)
-            let lostTarget=removed(task.pending?.confirmationTarget) || removed(task.pending?.negativeEdit?.anchor)
+            let lostStyle=removed(task.styleAnchor)
+            let lostTarget=lostStyle || removed(task.pending?.styleParent) || removed(task.pending?.confirmationTarget) || removed(task.pending?.negativeEdit?.anchor)
             let lostPending=removed(task.pending?.image)
             let lostBench=removed(task.bench?.pending?.image)
             if (lostBest || lostTarget) && ((task.pending?.image != nil && !lostPending) || (task.bench?.pending?.image != nil && !lostBench)) {
@@ -664,6 +677,7 @@ extension SavedState {
             }
             task.history.removeAll(where:ids.contains)
             if removed(task.baseline) {task.baseline=nil}
+            if lostStyle { task.styleAnchor=nil }
             if removed(task.recovery?.anchor) {task.recovery=nil}
             if let branches=task.branches {
                 task.branches=branches.filter{!ids.contains($0.value.anchor)}
@@ -690,7 +704,7 @@ extension SavedState {
             if lostBest {task.best=nil}
             if removed(task.highestSingle) {task.highestSingle=nil}
             if removed(task.current) {task.current=task.best ?? task.history.last}
-            if lostBest || ((lostPending || affected) && task.best==nil && task.current==nil && !task.hasSavedReview && task.tries>0) {
+            if lostBest || (lostStyle && task.usesStyleFirst && !task.finished) || ((lostPending || affected) && task.best==nil && task.current==nil && !task.hasSavedReview && task.tries>0) {
                 task.needsRollback=true
                 task.finished=false
                 task.frozen=false

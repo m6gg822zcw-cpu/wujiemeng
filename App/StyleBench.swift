@@ -182,7 +182,7 @@ struct StyleBench:Codable {
 }
 extension LabRun {
     var canScreen:Bool {
-        strategy != .exact && refining != true && priority==nil && pinned==nil && workingID==nil &&
+        !usesStyleFirst && strategy != .exact && refining != true && priority==nil && pinned==nil && workingID==nil &&
         (branches ?? [:]).isEmpty && !finished
     }
     func benchRecipe(_ ticket:BenchTicket,_ s:Settings)throws->Recipe {

@@ -4550,6 +4550,7 @@ extension RecipeWorkflowTests {
         }
         var cfg=Settings()
         cfg.model="lab-fixture"
+        cfg.styleFirst=false // Exercise the original catalog-first path and its interrupted receipt.
         cfg.useHuaPi=false // Isolate the interrupted single-artist trial from bundled recipes.
         cfg.naiBase="https://images.example.org"
         cfg.automatedTests=true
@@ -7067,5 +7068,390 @@ extension StudioTests {
         XCTAssertNil(plan())
         XCTAssertTrue(NegativeExperiment.newConflict(negative:"1.10::lineart::",from:"",to:"[line_art]"))
         XCTAssertFalse(NegativeExperiment.newConflict(negative:"lineart",from:"lineart",to:"lineart, soft light"))
+    }
+}
+
+extension StudioTests {
+    func testCreator55StrictBulkPasteAndDraftRoundTrip() throws {
+        var draft=CreatorDraft()
+        try draft.pasteArtists("1.25::artist:Sample A, artist:sample_b::，artist:C\n0.55::four::")
+        XCTAssertEqual(draft.artists.map(\.tag),["artist:sample_a","artist:sample_b","artist:c","artist:four"])
+        XCTAssertEqual(draft.artists.map(\.weight),[1.25,1.25,1,0.55])
+        draft.artists[1].locked=true
+        draft.artists[3].enabled=false
+        let snapshot=draft
+        for text in ["another, sample_a","another,1.00::artist:broken","0::artist:none::","5.1::artist:x::",
+                     "artist:first, artist:FIRST","0.25::artist:four::","1.0::artist:alpha, artist:::","[artist:bad]",""] {
+            XCTAssertThrowsError(try draft.pasteArtists(text))
+            XCTAssertEqual(draft,snapshot)
+        }
+        XCTAssertThrowsError(try draft.add("artist:sample b"))
+        XCTAssertThrowsError(try draft.add("other",weight:.infinity))
+        XCTAssertEqual(try JSONDecoder().decode(CreatorDraft.self,from:JSONEncoder().encode(draft)),snapshot)
+        let product=try draft.compile(settings:Settings(),library:[])
+        XCTAssertEqual(product.parts.prompt,"1.25::artist:sample_a::, 1.25::artist:sample_b::, 1.00::artist:c::")
+        XCTAssertEqual(product.recipe.artists[1].locked,true)
+        XCTAssertEqual(product.additions.count,3)
+        XCTAssertNil(product.recipe.parameters)
+    }
+
+    func testCreator55StyleOnlyAndConflictsPreserveUserTerms() throws {
+        var draft=CreatorDraft()
+        let settings=Settings()
+        XCTAssertThrowsError(try draft.compile(settings:settings,library:[]))
+        draft.style="1.10::watercolor (medium), muted colors::, [lineart]"
+        draft.scene="1.40::person::, [green eyes]"
+        draft.negative=" 1.30::line_art::, [signature] "
+        let product=try draft.compile(settings:settings,library:[])
+        XCTAssertEqual(product.parts.prompt,draft.style+", person, green eyes")
+        XCTAssertEqual(product.parts.negative,draft.negative)
+        XCTAssertTrue(product.warnings.contains{$0.contains("冲突")})
+        XCTAssertTrue(product.recipe.artists.isEmpty)
+        XCTAssertTrue(product.additions.isEmpty)
+        draft.negative="1.20::open"
+        XCTAssertThrowsError(try draft.compile(settings:settings,library:[]))
+        draft.negative=""
+        draft.style="artist:untracked"
+        XCTAssertThrowsError(try draft.compile(settings:settings,library:[]))
+        draft.style="{unfinished"
+        XCTAssertThrowsError(try draft.compile(settings:settings,library:[]))
+    }
+
+    @MainActor func testCreator55IndependentSaveAndLibraryReuse() throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let previous=store.currentRecipeID
+        defer {store.currentRecipeID=previous}
+        let record=try store.addArtist(tag:"Old Artist",source:"saved",evidence:"known",note:"")
+        let run=LabRun(reference:"reference",goal:"keep",controls:"fixture",scene:"original")
+        store.state.lab=run
+        store.currentRecipeID=run.id
+        var draft=CreatorDraft()
+        try draft.add("artist:OLD_artist",weight:0.456)
+        try draft.add("new_artist",weight:1.005)
+        let first=try store.saveCreator(draft)
+        let second=try store.saveCreator(draft)
+        XCTAssertNotEqual(first.id,second.id)
+        XCTAssertEqual(first.artists.first?.id,record.id)
+        XCTAssertEqual(first.artists.map(\.id),second.artists.map(\.id))
+        XCTAssertEqual(first.artists.first?.weight,0.46)
+        XCTAssertEqual(store.state.artists.count,2)
+        XCTAssertEqual(store.state.recipes.count,2)
+        XCTAssertEqual(store.currentRecipeID,run.id)
+        XCTAssertEqual(store.state.lab?.id,run.id)
+        XCTAssertEqual(try PromptBuilder.build(first,library:store.state.artists),"0.46::artist:old_artist::, 1.01::artist:new_artist::")
+        try draft.add("third")
+        store.busy=true
+        XCTAssertThrowsError(try store.saveCreator(draft))
+        store.busy=false
+        draft.artists[2].weight = .nan
+        XCTAssertThrowsError(try store.saveCreator(draft))
+        XCTAssertEqual(store.state.artists.count,2)
+        XCTAssertEqual(store.state.recipes.count,2)
+    }
+}
+
+extension StudioTests {
+    func testTechniquePackages55KeepOnlyObservedPaintingTerms() {
+        var run=LabRun(reference:"ref",goal:"",controls:"",scene:"woman, blue coat")
+        run.layers=StyleLayers(base:.init(labels:["水彩","柔光"],areas:["整体"]),
+                               secondary:.init(labels:["细线"],areas:["头发"]),percent:65)
+        run.words=["1.3::artist:someone::","masterpiece","blue coat","soft_lighting","水彩","high contrast",
+                   "blurry_background","1girl","-1.2::monochrome::","https://example.org/pencil"]
+        let packages=StyleVocabulary.packages(run,negative:"[harsh shadows], 1.10::blurry::")
+        XCTAssertEqual(packages,["watercolor (medium), soft lighting, thin lineart",
+                                 "watercolor (medium), soft lighting","watercolor (medium)"])
+        XCTAssertEqual(StyleVocabulary.packages(run,negative:"line_art, [soft_lighting], watercolor, harsh shadows, blurry"),[])
+        run.layers=nil
+        run.words=["artist:lineart","artist:soft_lighting","1girl","sky","best quality","red shirt","nonsense"]
+        XCTAssertTrue(StyleVocabulary.packages(run,negative:"").isEmpty)
+        run.words=["soft shadows","hard shadows","cel shading"]
+        let options=StyleVocabulary.packages(run,negative:"")
+        XCTAssertEqual(Set(options).count,3)
+        XCTAssertFalse(options.contains(where:{$0.contains("hard shadows") && $0.contains("soft shadows")}))
+    }
+
+    func testTechniquePackages55RespectFormulaOriginAndAllowedPositions() throws {
+        var run=LabRun(reference:"ref",goal:"",controls:"",scene:"a cup")
+        run.originalModel=Settings.full5
+        func source(_ text:String,_ model:String=Settings.full5)throws->StyleFormula {
+            try StyleFormula(title:"formula",source:"atlas",model:model,positive:text)
+        }
+        let ignored=try source("artist:closed_one, monochrome")
+        let partial=try source("artist:blocked_one, 1.1::artist:open_one::, backlighting, best quality, blue eyes, thin lineart")
+        let other=try source("artist:other_one, lineless","nai-diffusion-4-5-full")
+        let unclear=try source("[artist:unclosed_one, pixel art")
+        run.collect([ignored,other,unclear,partial])
+        run.protections=[ignored.id:.locked,partial.id:.partial]
+        run.openSlots=[partial.id:[1,2,3,4]]
+        XCTAssertEqual(StyleVocabulary.packages(run,negative:""),["backlighting"])
+        let pool=StyleVocabulary.artistPool(run,library:[])
+        XCTAssertEqual(pool.map(\.tag),["artist:open_one"])
+        XCTAssertEqual(pool.first?.source,partial.source)
+        XCTAssertEqual(StyleVocabulary.artistPool(run,library:[]).first?.id,pool.first?.id)
+        run.method = .exact
+        XCTAssertTrue(StyleVocabulary.packages(run,negative:"").isEmpty)
+        XCTAssertTrue(StyleVocabulary.artistPool(run,library:[]).isEmpty)
+    }
+
+    func testTechniquePool55KeepsProvenanceAndExcludesSuppressedArtists() throws {
+        var run=LabRun(reference:"ref",goal:"",controls:"",scene:"")
+        let existing=ArtistRecord(tag:"artist:saved name",source:"saved",evidence:"",note:"")
+        run.options=[ArtistRecord(tag:"artist:saved_name",source:"current",evidence:"sourced",note:""),
+                     ArtistRecord(tag:"artist:nosource",source:" ",evidence:"",note:""),
+                     ArtistRecord(tag:"artist:soft_lighting",source:"index",evidence:"",note:"")]
+        let formula=try StyleFormula(title:"sample",source:"document",model:Settings.full5,
+            positive:"1.1::artist:saved_name::, [artist:another_name], -1.2::artist:negative_name::, artist:excluded_name, 1.2::watercolor, woman::",
+            negative:"artist:excluded_name")
+        run.collect([formula])
+        let artists=StyleVocabulary.artistPool(run,library:[existing])
+        XCTAssertEqual(artists.map(\.tag),["artist:saved_name","artist:another_name"])
+        XCTAssertEqual(artists.first?.id,existing.id)
+        XCTAssertEqual(artists.first?.source,"current")
+        XCTAssertEqual(StyleVocabulary.packages(run,negative:""),["watercolor (medium)"])
+        XCTAssertEqual(run.sources.first?.positive,formula.positive)
+    }
+}
+
+extension StudioTests {
+    @MainActor func testStyle55TestsTechniquesBeforeStackingSourcedArtists() async throws {
+        try await styleSequence55(.stack)
+    }
+    @MainActor func testStyle55RejectsWorseArtistAndTriesAnotherFromStyleBase() async throws {
+        try await styleSequence55(.rollback)
+    }
+    @MainActor func testStyle55ResumesSavedStyleReviewBeforeSpendingArtistBudget() async throws {
+        try await styleSequence55(.interrupted)
+    }
+    @MainActor func testStyle55BudgetAndExactStrategyTakePrecedence() async throws {
+        try await styleSequence55(.budget)
+        try await styleSequence55(.literal)
+    }
+
+    private enum StyleFixture55 {case stack,rollback,interrupted,budget,literal}
+
+    @MainActor private func styleSequence55(_ fixture:StyleFixture55) async throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let prior=store.settings,goal=store.goal,selection=store.currentRecipeID
+        defer {
+            store.settings=prior
+            store.goal=goal
+            store.currentRecipeID=selection
+            MockProtocol.handler=nil
+            for image in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(image.file))}
+        }
+        var s=Settings()
+        s.model="fixture"
+        s.naiBase="https://images.example.org"
+        s.automatedTests=true
+        s.useModelCache=false
+        s.evo.webDiscovery=true
+        s.evo.publicSearch=false
+        s.benchMode = .standard
+        s.seed=173
+        s.maxImages=(fixture == .budget || fixture == .literal) ? 2:5
+        s.reproduction=fixture == .literal ? .exact:.progressive
+        s.styleFirst=true
+        store.settings=s
+        store.goal="先看线条及上色"
+        store.currentRecipeID=nil
+        let reference=qualityFixture()
+        store.replaceReference(reference)
+        let scene="blue coat, red umbrella"
+        let formula=try StyleFormula(title:"原始配方",source:Settings.atlas,model:s.naiModel,
+                                     positive:"1.33::artist:one::, [artist:two]",negative:"noise")
+        var run=LabRun(reference:try XCTUnwrap(store.proofDigest),goal:store.goal,controls:try LabRun.controls(s),scene:scene)
+        run.method=s.reproduction
+        run.styleFirst=true
+        run.features="赛璐璐与细线"
+        run.words=["cel shading","thin lineart"]
+        run.options=["artist:one","artist:two"].map { ArtistRecord(tag:$0,source:Settings.atlas,evidence:"法典样图已核验",note:"") }
+        run.collect([formula])
+        // A shortlisted formula and a live screening budget would otherwise cause
+        // an independent artist test in parallel with the first content review.
+        var report=AtlasSearch(runID:run.id)
+        report.picks=[AtlasNomination(id:formula.id,title:formula.title,kind:formula.kind.rawValue,
+                                      preview:nil,artists:2,routes:[.indexMix],selected:true)]
+        run.atlas=report
+        store.checkpoint(run)
+        let png=try XCTUnwrap(reference.pngData())
+        let scores=fixture == .rollback ? [55,72,60,94,93]:[55,72,81,94,93]
+        var wire=[(prompt:String,seed:Int,controls:Data)]()
+        var reviews=0
+        var interrupt=fixture == .interrupted
+        MockProtocol.handler={ request in
+            let body=try body41(request)
+            if request.url?.path.hasSuffix("generate-image")==true {
+                XCTAssertEqual(reviews,wire.count,"A new image must wait for the previous review.")
+                let prompt=try XCTUnwrap(body["input"] as? String)
+                var params=try XCTUnwrap(body["parameters"] as? [String:Any])
+                let seed=try XCTUnwrap(params.removeValue(forKey:"seed") as? Int)
+                XCTAssertEqual(params["negative_prompt"] as? String,
+                               fixture == .literal && !wire.isEmpty ? formula.negative:LabCompiler.negative)
+                params.removeValue(forKey:"v4_prompt")
+                let controls=try JSONSerialization.data(withJSONObject:params,options:[.sortedKeys])
+                wire.append((prompt,seed,controls))
+                return (200,png)
+            }
+            let messages=try XCTUnwrap(body["messages"] as? [[String:Any]])
+            let instruction=messages.first?["content"] as? String ?? ""
+            guard instruction.contains("渐进实测复盘"),scores.indices.contains(reviews) else {
+                XCTFail("Unexpected call during a preloaded style sequence")
+                return try reply41("{}")
+            }
+            XCTAssertEqual(wire.count,reviews+1)
+            if reviews==1 && interrupt {interrupt=false;return try reply41("{}")}
+            let score=scores[reviews]
+            let grade=LabGrade(content:Array(repeating:94,count:7),style:Array(repeating:score,count:12),
+                               severe:false,reason:"对比完成",fix:"",remove:"",closer:score != 60,defects:[])
+            reviews+=1
+            return try reply41(String(decoding:try JSONEncoder().encode(grade),as:UTF8.self))
+        }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),
+                              api:APIClient(session:URLSession(configuration:config)),readKey:{_ in "fixture"})
+        defer {agent.stop()}
+        @MainActor func resume(_ only:Bool=false) async throws ->LabRun {
+            agent.start(progressive:true,resume:true,reviewOnly:only)
+            for _ in 0..<450 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+            XCTAssertFalse(agent.running)
+            store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+            return try XCTUnwrap(store.matchingLab,store.notice)
+        }
+        var result=try await resume()
+        if fixture == .interrupted {
+            XCTAssertEqual(wire.count,2)
+            XCTAssertEqual(reviews,1)
+            XCTAssertEqual(result.pending?.kind,"styleBase")
+            let saved=try XCTUnwrap(result.pending?.image)
+            store.notice=""
+            store.settings.maxImages=0
+            result=try await resume(true)
+            XCTAssertEqual(wire.count,2)
+            XCTAssertEqual(reviews,2)
+            XCTAssertEqual(result.history.last,saved)
+            XCTAssertNil(result.pending)
+            store.settings.maxImages=3
+            result=try await resume()
+        }
+        let images=result.history.compactMap {store.labImage($0)}
+        let expected=s.maxImages
+        XCTAssertEqual(wire.count,expected,store.notice+" "+result.status)
+        XCTAssertEqual(reviews,expected)
+        XCTAssertEqual(images.count,expected)
+        guard wire.count==expected,images.count==expected else {return}
+        XCTAssertEqual(wire[0].prompt,scene)
+        XCTAssertEqual(result.sources.first?.checksum,formula.checksum)
+        XCTAssertEqual(images.first?.trial?.kind,"baseline")
+        if fixture == .literal {
+            XCTAssertEqual(images[1].trial?.kind,"formula")
+            XCTAssertEqual(wire[1].prompt,formula.positive+", "+scene)
+            return
+        }
+        XCTAssertEqual(images[1].trial?.kind,"styleBase")
+        let base=images[1].recipe
+        XCTAssertFalse(base.style.isEmpty)
+        XCTAssertTrue(base.artists.isEmpty)
+        XCTAssertFalse(wire[1].prompt.contains("artist:"))
+        XCTAssertEqual(wire[1].prompt,base.style+", "+scene)
+        for (i,image) in images.enumerated() {
+            XCTAssertNil(image.recipe.formula)
+            XCTAssertEqual(image.recipe.scene,scene)
+            XCTAssertEqual(wire[i].controls,wire[0].controls)
+            XCTAssertEqual(wire[i].prompt,image.prompt)
+            if i>0 {XCTAssertEqual(image.recipe.style,base.style)}
+        }
+        if fixture == .budget {
+            XCTAssertEqual(result.best,images[1].id)
+            XCTAssertFalse(result.finished)
+            return
+        }
+        XCTAssertEqual(images.compactMap{$0.trial?.kind},["baseline","styleBase","artist","artist","confirm"])
+        let first=try XCTUnwrap(images[2].recipe.artists.first)
+        XCTAssertEqual(images[2].recipe.artists.count,1)
+        let next=images[3].recipe.artists
+        XCTAssertEqual(images[2].trial?.kept,fixture != .rollback)
+        if fixture == .rollback {
+            XCTAssertEqual(next.count,1)
+            XCTAssertFalse(next.contains{$0.id==first.id})
+        } else {
+            XCTAssertEqual(next.count,2)
+            XCTAssertEqual(next.first?.id,first.id)
+            XCTAssertEqual(next.first?.weight,first.weight)
+        }
+        XCTAssertTrue(result.finished)
+        XCTAssertEqual(result.best,images[3].id)
+        XCTAssertEqual(images[3].trial?.confirmation,images[4].id)
+        XCTAssertEqual(wire[3].prompt,wire[4].prompt)
+        XCTAssertEqual(store.prompt,wire[3].prompt)
+        XCTAssertTrue(wire.prefix(4).allSatisfy{$0.seed==Int(s.seed)})
+        XCTAssertNotEqual(wire[4].seed,wire[3].seed)
+    }
+}
+
+extension StudioTests {
+    @MainActor func testCreator55SingleImageNeverUsesWorkbenchPhotoOrReview() async throws {
+        let store=StudioStore(generationWriter:isolatedGenerationWriter53())
+        let prior=store.settings,selection=store.currentRecipeID
+        defer {
+            store.settings=prior
+            store.currentRecipeID=selection
+            MockProtocol.handler=nil
+            for image in store.state.images {try? FileManager.default.removeItem(at:Disk.imageURL(image.file))}
+        }
+        var settings=Settings()
+        settings.naiBase="https://images.example.org"
+        settings.maxImages=1
+        settings.evo.track=true
+        store.settings=settings
+        XCTAssertTrue(store.newStyleFirst)
+        let photo=qualityFixture()
+        let png=try XCTUnwrap(photo.pngData())
+        store.replaceReference(photo)
+        let run=LabRun(reference:try XCTUnwrap(store.proofDigest),goal:"original",controls:try LabRun.controls(settings),scene:"city")
+        store.state.lab=run
+        store.currentRecipeID=run.id
+        var draft=CreatorDraft()
+        draft.style="soft lighting"
+        draft.scene="1.25::a red umbrella::"
+        draft.negative="signature"
+        try draft.add("studio_control",weight:0.85)
+        store.creatorDraft=draft
+        store.state=try JSONDecoder().decode(SavedState.self,from:JSONEncoder().encode(store.state))
+        XCTAssertEqual(store.creatorDraft,draft)
+        var requests=0
+        MockProtocol.handler={ request in
+            requests+=1
+            let body=try body41(request)
+            XCTAssertTrue(request.url?.path.hasSuffix("/generate-image")==true)
+            XCTAssertEqual(body["input"] as? String,"0.85::artist:studio_control::, soft lighting, a red umbrella")
+            let params=try XCTUnwrap(body["parameters"] as? [String:Any])
+            XCTAssertNil(params["image"])
+            XCTAssertEqual(params["negative_prompt"] as? String,"signature")
+            return (200,png)
+        }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[MockProtocol.self]
+        let agent=AgentEngine(store:store,browser:BrowserEngine(),api:APIClient(session:URLSession(configuration:config)),
+                              readKey:{$0=="nai" ? "fixture":""})
+        defer {agent.stop()}
+        agent.testCreator(draft)
+        agent.testCreator(draft)
+        for _ in 0..<300 where agent.running {try await Task.sleep(for:.milliseconds(50))}
+        XCTAssertEqual(requests,1)
+        let shot=try XCTUnwrap(store.labImage(agent.creatorTestID),store.notice)
+        XCTAssertEqual(shot.excludeFromLearning,true)
+        XCTAssertNil(shot.trial)
+        XCTAssertNil(shot.origin)
+        XCTAssertNil(shot.proofReference)
+        XCTAssertEqual(try PromptBuilder.build(shot.recipe,library:store.state.artists),shot.prompt)
+        XCTAssertEqual(store.currentRecipeID,run.id)
+        XCTAssertEqual(store.state.lab?.id,run.id)
+        XCTAssertTrue(store.state.recipes.isEmpty)
+        XCTAssertEqual(store.proofDigest,run.reference)
+        store.settings.maxImages=0
+        agent.testCreator(draft)
+        XCTAssertFalse(agent.running)
+        XCTAssertEqual(requests,1)
     }
 }

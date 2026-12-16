@@ -57,6 +57,9 @@ struct StudioView: View {
                 } else if store.tab == 0 {
                     Workbench(store: store, agent: agent)
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.paper)
+                } else if store.tab == 7 {
+                    ArtistCreator(store:store,agent:agent)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity).background(Theme.paper)
                 } else if store.tab == 2 {
                     RecipePane(store: store, share: $share) { url in
                         Task {
@@ -126,6 +129,7 @@ struct StudioView: View {
             case 3: Diagnostics.shared.mark("画廊页")
             case 4: Diagnostics.shared.mark("学习页")
             case 5: Diagnostics.shared.mark("浏览页")
+            case 7: Diagnostics.shared.mark("画师串创作")
             default: Diagnostics.shared.mark("工坊页")
             }
         }
@@ -211,6 +215,7 @@ struct StudioView: View {
     private var bottomBar: some View {
         HStack(spacing: 0) {
             tab("工坊", icon: "sparkle", value: 0)
+            tab("创作", icon:"paintbrush.pointed.fill",value:7)
             tab("资料库", icon: "books.vertical", value: 6)
             tab("配方", icon: "slider.horizontal.3", value: 2)
             tab("画廊", icon: "photo.on.rectangle.angled", value: 3)
@@ -224,7 +229,7 @@ struct StudioView: View {
             VStack(spacing: 5) {
                 Capsule().fill(active ? Theme.violet : Color.clear).frame(width:20,height:2)
                 Image(systemName: icon).font(.system(size: 19, weight: .medium))
-                Text(name).font(.caption.weight(active ? .bold : .regular))
+                Text(name).font(.caption.weight(active ? .bold : .regular)).lineLimit(1).minimumScaleFactor(0.75)
             }.foregroundStyle(active ? Theme.violet : Color.secondary).frame(maxWidth: .infinity,minHeight:44).contentShape(Rectangle())
         }.accessibilityLabel(name).accessibilityIdentifier("tab-\(value)")
     }
@@ -330,7 +335,8 @@ struct Workbench: View {
                     Button("新建试验") { agent.start(supplementaryReferences:extraImages,progressive:true) }
                 }
                 if store.reference != nil {
-                    Text("基准图与画风检索同步进行。先校正构图，再测完整配方并逐项调整。NAI 接收文字和生成参数。").font(.caption).foregroundStyle(.secondary)
+                    Text(store.newStyleFirst ? "先校正构图，再单独测试画风词。每次只加一位画师，倒退就回退，最后换种子复测。":"基准图与画风检索同步进行。先校正构图，再测完整配方并逐项调整。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if store.matchingLab==nil,agent.discoveryRevision == store.referenceRevision, !agent.styleReport.isEmpty {
                     DisclosureGroup {

@@ -9,6 +9,7 @@ import Combine
     @Published var stage = "等待开始"
     @Published var rounds = 0
     @Published var attempts = 0
+    @Published private(set) var creatorTestID:UUID?
     @Published private(set) var atlasReport:AtlasSearch?
     private var atlasPreviews=[String:VisualCard]()
     private var previousAtlasIDs=Set<String>()
@@ -1502,7 +1503,7 @@ import Combine
         test.qualityChecked=true
         if independent {
             test.excludeFromLearning=true
-            test.review="换主体测试 · 独立样图，不与旧参考图评分"
+            test.review=recipe.parentID==nil ? "画师串创作 · 单张试图，独立保存在画廊":"换主体测试 · 独立样图，不与旧参考图评分"
             if let parent=recipe.parentID,store.state.lab?.id==parent,store.state.lab?.bench?.pending?.id==recipe.id {
                 // Persist the independently delivered image and its ticket together,
                 // even when a cancellation lands before the comparison returns.
@@ -1843,6 +1844,42 @@ import Combine
         store.log("结构检查",message)
         store.save()
         await store.flush()
+    }
+
+    // The editor owns its own draft. This explicit single render never binds
+    // the workbench photo, selected recipe, inference service or a lab ticket.
+    func testCreator(_ draft:CreatorDraft) {
+        guard !running,!store.busy,store.creatorWritable else {return}
+        let settings=store.settings
+        guard !readKey("nai").isEmpty else {store.notice="请先设置 NAI 密钥";return}
+        guard settings.allowsImage(0) else {store.notice="当前生图预算为零，未提交";return}
+        let product:CreatorProduct
+        do {
+            product=try draft.compile(settings:settings,library:store.state.artists)
+            _=try NAIRequest.payload(prompt:product.parts.prompt,negative:product.parts.negative,settings:settings)
+            _=try APIURL.endpoint(settings.naiBase,path:"ai/generate-image")
+        } catch {store.notice=error.localizedDescription;return}
+        store.state.artists.append(contentsOf:product.additions)
+        creatorTestID=nil
+        progressive=false
+        rounds=0
+        studyAttempts=0
+        attempts=1
+        running=true
+        store.busy=true
+        api.usage.reset(budget:settings.evo.budget)
+        stage="画师串创作 · 单张试图"
+        task=Task {
+            defer {closeUsage();running=false;store.busy=false;task=nil}
+            do {
+                let (test,_)=try await generate(recipe:product.recipe,settings:settings,manual:true,
+                                                compareReference:false,independent:true)
+                creatorTestID=test.id
+                stage=test.qualityHold==nil ? "创作试图已保存到画廊":"试图质量异常，已保存供核对"
+                store.log("画师串创作",stage)
+            } catch is CancellationError { stage="已停止，请先核对生图记录" }
+            catch {stage="创作试图失败";store.notice=error.localizedDescription}
+        }
     }
 
     func manualTest(description: String = "",trial:SubjectTrial?=nil,inspect:Bool=false) {
@@ -3966,7 +4003,7 @@ extension AgentEngine {
             if run.features.isEmpty { run.features="依据可见差异逐项校验" }
         }
         try ensureRun(s)
-        let terms=styleProfile.topics(focus:axis)
+        let terms=run.usesStyleFirst ? styleProfile.topics():styleProfile.topics(focus:axis)
         var rows=[ArtistRecord]()
         let pool=staged+store.state.artists
         for candidate in candidateContext(baseline:nil) {
@@ -4021,7 +4058,7 @@ extension AgentEngine {
         run.options=Array((fresh+run.options).prefix(56))
         let dictionary=StyleDatabase.shared.dictionary
         var used=Set(run.words)
-        for term in terms where dictionary.contains(term.word) || styleWords.contains(term.word) {
+        for term in terms where run.usesStyleFirst || dictionary.contains(term.word) || styleWords.contains(term.word) {
             let word=term.word.replacingOccurrences(of:"_",with:" ")
             if used.insert(word).inserted { run.words.append(word) }
         }
@@ -4042,7 +4079,7 @@ extension AgentEngine {
         stage="对照原图 · 7 项内容与 12 项画风"
         var images=[photo]
         var info="第一张为原图，最后一张为本次实测图。"
-        let best=store.labImage(step.negativeEdit?.anchor ?? step.confirmationTarget ?? run.best)
+        let best=store.labImage(step.negativeEdit?.anchor ?? step.styleParent ?? step.confirmationTarget ?? run.best)
         if let best {
             guard let prior=await Task.detached(priority:.userInitiated,operation:{
                 ImageLoader.load(Disk.imageURL(best.file),limit:1280)
@@ -4050,6 +4087,8 @@ extension AgentEngine {
             images.append(prior)
             if let edit=step.negativeEdit {
                 info+="第二张为同种子对照图。按原图独立评分，重点核对 "+edit.issue.code+" 是否仍然存在，仍有此问题要在 defects 中保留同一代码。"
+            } else if step.styleParent != nil {
+                info+="第二张是同种子调整前的对照图。比较最后一张是否更接近第一张，按实际画法打分，勿因增加词条而加分。"
             } else {
                 info += step.confirmationTarget==nil ? "中间是历史最佳图。":"中间是待复测配方的首张图，只按原图评分。"
             }
@@ -4239,6 +4278,37 @@ extension AgentEngine {
         return nil
     }
 
+    private func sequenceStep(_ run:inout LabRun,_ best:TestImage,_ photo:UIImage,_ s:Settings) async throws ->LabStep? {
+        if run.features.isEmpty && run.words.isEmpty && run.layers==nil {
+            run=try await labDiscover(run,photo,s)
+            store.checkpoint(run)
+        }
+        guard let report=best.trial else {throw StudioError("缺少本轮对照评分，请恢复试验")}
+        var choices=store.styleAlternatives(run)
+        let artistTested=run.history.contains { store.labImage($0)?.trial?.kind=="artist" }
+        let styled = !best.recipe.style.isEmpty
+        if styled,report.grade.passed,!run.testedSeed.contains(report.key),
+           artistTested || !choices.contains(where:{$0.kind=="artist"}) {
+            var draft=best.recipe
+            draft.parameters?.seed=best.seed &+ 104729
+            var check=try LabStep.make(draft,"独立种子复测 · 保留画风词与画师","confirm",store.state.artists)
+            check.confirmationTarget=best.id
+            if !run.keys.contains(check.key) {return check}
+        }
+        if styled,report.grade.passed,run.testedSeed.contains(report.key),
+           let alternative=backupConfirmation(run,best,s) {return alternative}
+        if styled,let candidate=negativePlan(run,best,s) {return candidate}
+        if choices.isEmpty,run.expanded<3,api.usage.remaining>2,run.refining != true {
+            run=try await labDiscover(run,photo,s,expand:true)
+            store.checkpoint(run)
+            choices=store.styleAlternatives(run)
+        }
+        if run.misses>0,run.misses%3==0,let tune=choices.first(where:{$0.kind=="weight"}) {
+            return tune
+        }
+        return choices.first
+    }
+
     private func labStep(_ run:inout LabRun,_ original:UIImage,_ s:Settings) async throws ->LabStep? {
         let library=store.state.artists
         let best=store.labImage(run.best)
@@ -4248,6 +4318,7 @@ extension AgentEngine {
             return try await nextContent(&run,original,s)
         }
         guard let best else { throw StudioError("历史最佳图不可用，请选择仍保留的轮次") }
+        if run.usesStyleFirst {return try await sequenceStep(&run,best,original,s)}
         if run.priority==nil,run.refining != true,let trial=best.trial,
            trial.grade.passed,trial.confirmation==nil,run.testedSeed.contains(trial.key) {
             // The main loop applies the usual review, image, round and consent
@@ -4341,8 +4412,9 @@ extension AgentEngine {
         }
         guard !step.sent else { throw StudioError("上次请求结果未知，请先确认是否重新提交") }
         guard !run.keys.contains(step.key) else { throw StudioError("同一试验已经提交，已拦截重复请求") }
+        let available=run.usesStyleFirst ? StyleVocabulary.artistPool(run,library:store.state.artists):run.options
         for item in step.recipe.artists where !store.state.artists.contains(where:{$0.id==item.id}) {
-            guard let row=run.options.first(where:{$0.id==item.id}),!row.source.isEmpty else { throw StudioError("候选来源已失效") }
+            guard let row=available.first(where:{$0.id==item.id}),!row.source.isEmpty else { throw StudioError("候选来源已失效") }
             store.state.artists.append(row)
         }
         let prompt=try PromptBuilder.build(step.recipe,library:store.state.artists)
@@ -4424,6 +4496,32 @@ extension AgentEngine {
             accepted=better && (old==nil || old?.id==base.id || accepted)
             if !accepted {run.current=base.id}
         }
+        var sequenceDelta=""
+        if let id=step.styleParent {
+            guard run.usesStyleFirst,let base=store.reviewedStyleImage(id,run:run),let previous=base.trial,
+                  test.proofReference==run.reference,test.recipe.parameters==base.recipe.parameters,
+                  test.seed==base.seed,test.recipe.scene==base.recipe.scene,test.negative==base.negative,
+                  test.recipe.formula==nil,step.recipe.negative==test.negative,
+                  (try LabRun.controls(base.settings))==(try LabRun.controls(test.settings)),
+                  (try LabStep.make(test.recipe,"","",store.state.artists)).key==step.key else {
+                throw StudioError("画风对照的来源或参数已变化，已保存图片，未替换配方")
+            }
+            if step.kind=="styleBase" {
+                guard test.recipe.artists.isEmpty,!test.recipe.style.isEmpty else {throw StudioError("首测混入画师，未采纳")}
+                if grade.ready,accepted || grade.match > (store.labImage(run.styleAnchor)?.trial?.grade.match ?? -1) {
+                    run.styleAnchor=test.id
+                }
+            } else {
+                guard test.recipe.style==base.recipe.style else {throw StudioError("增加画师时画风词发生变化，未采纳")}
+                // A rejected technique can be tried as a control only after
+                // its alternatives ran out. Win against both it and the winner.
+                if old?.id != id {
+                    accepted=accepted && grade.improves(previous.grade,frozen:true)
+                }
+            }
+            let gain=grade.match-previous.grade.match
+            sequenceDelta=" · 对照画风 \(gain>=0 ? "+":"")\(gain)"
+        }
         if wasFrozen,!checking,grade.ready,(control==nil || accepted),
            grade.match > (store.labImage(run.highestSingle)?.trial?.grade.match ?? -1) {
             run.highestSingle=test.id
@@ -4467,7 +4565,7 @@ extension AgentEngine {
             run.collect([solo])
         }
         var local:LabGrade?
-        var effectText=""
+        var effectText=sequenceDelta
         if let anchor=control,let edit=step.negativeEdit {
             let style=grade.match-anchor.match,content=grade.structure-anchor.structure
             effectText=" · 对照画风 \(style >= 0 ? "+":"")\(style) · 内容 \(content >= 0 ? "+":"")\(content)"
@@ -4508,7 +4606,8 @@ extension AgentEngine {
             let image=store.state.images[i],library=store.state.artists
             NegativeLearning.record(edit,image:image,prior:anchor,run:run,library:library,state:&store.state)
         }
-        if control==nil,wasFrozen,!checking,!run.skipLearning,s.evo.track,!store.learning.skip,let prior,let old {
+        let comparison=store.labImage(step.styleParent) ?? old
+        if control==nil,wasFrozen,!checking,!run.skipLearning,s.evo.track,!store.learning.skip,let old=comparison,let prior=old.trial?.grade {
             if let source=test.recipe.formula {
                 let base=step.kind=="formula" ? store.state.images.first(where:{
                     $0.recipe.id==run.id && $0.recipe.scene==run.scene && $0.recipe.formula==nil &&
@@ -4531,6 +4630,11 @@ extension AgentEngine {
         run.detail=grade.reason
         run.history.append(test.id)
         run.next=run.finished ? "已保存最终配方":run.frozen ? "核对"+(accepted ? grade.weak:prior?.weak ?? grade.weak):"修正内容与构图"
+        if run.usesStyleFirst,run.frozen,!run.finished {
+            if run.styleAnchor==nil {run.next="单独测试画风词"}
+            else if accepted && grade.passed && !test.recipe.artists.isEmpty {run.next="换种子复测当前组合"}
+            else {run.next="沿用已测画风 · 逐位对照画师"}
+        }
         run.pending=nil
         store.checkpoint(run)
         if accepted || run.finished { try store.saveWinner(run) }
@@ -4565,6 +4669,7 @@ extension AgentEngine {
             run=LabRun(reference:digest,goal:store.goal,controls:controls,scene:scene)
             run.rememberInputs(s)
             run.method=s.reproduction ?? .progressive
+            run.styleFirst=store.newStyleFirst
             if let selected=store.preferredFormula,selected.model==s.naiModel {
                 run.priority=selected
                 store.preferredFormula=nil
@@ -4659,6 +4764,10 @@ extension AgentEngine {
                 guard let proposal=try await labStep(&run,original,s) else {
                     if run.frozen { run.status="已试完当前候选 · 保留最佳结果，可指定其他基底" }
                     if run.frozen && run.strategy == .exact { run.status="原方已测完 · 可查看结果或指定其他配方" }
+                    if run.frozen && run.usesStyleFirst {
+                        run.status=run.styleAnchor==nil ? "还没有合格的纯画风词对照图，未添加画师":"本轮可用画师与调权方案已试完，保留最佳结果"
+                        run.next="可补充画风描述新建任务，或在候选配方中手动指定原方"
+                    }
                     break
                 }
                 run.pending=proposal
@@ -4733,6 +4842,22 @@ extension AgentEngine {
                 throw StudioError("复测首张、参数或原图已变化，已阻止提交")
             }
         }
+        if run.usesStyleFirst {
+            guard step.recipe.formula==nil else {throw StudioError("先完成画风词实测，指定基底后方可测试整套配方")}
+            if run.frozen && !["confirm","negative"].contains(step.kind) {
+                guard let id=step.styleParent,let base=store.reviewedStyleImage(id,run:run),
+                      base.recipe.parameters==step.recipe.parameters,step.recipe.scene==base.recipe.scene,
+                      step.recipe.negative==base.negative,step.sourceTrial==nil,step.confirmationTarget==nil,
+                      let allowed=store.styleAlternatives(run).first(where:{$0.key==step.key && $0.kind==step.kind && $0.styleParent==id}),
+                      allowed.recipe.style==step.recipe.style,
+                      allowed.recipe.artists.map(\.id)==step.recipe.artists.map(\.id),
+                      allowed.recipe.artists.map(\.weight)==step.recipe.artists.map(\.weight) else {
+                    throw StudioError("画风对照图或候选发生变化，请重新选择本轮调整")
+                }
+            } else if !run.frozen && (!step.recipe.artists.isEmpty || !step.recipe.style.isEmpty) {
+                throw StudioError("请先完成构图校准")
+            }
+        }
         if step.kind=="negative" || step.negativeEdit != nil {
             var context=run
             if step.explicitRetry==true {context.negativeAttempts=max(0,(run.negativeAttempts ?? 0)-1)}
@@ -4749,7 +4874,7 @@ extension AgentEngine {
             // Baselines use the current profile. Every ordinary edit inherits
             // its actual source, including accepted tests and 5.3 checkpoints.
             let base=NegativeEngine.baseline(profile:s.ucProfile,positive:step.recipe.scene)
-            let expected=step.kind=="baseline" ? base:store.labImage(step.sourceTrial ?? run.best ?? run.current)?.negative
+            let expected=step.kind=="baseline" ? base:store.labImage(step.sourceTrial ?? step.styleParent ?? run.best ?? run.current)?.negative
             guard let expected,expected==step.recipe.negative else {
                 throw StudioError("负面词与调整来源不一致，已阻止生图")
             }

@@ -350,6 +350,13 @@ struct ExperimentPanel:View {
         next.workingID=nil
         next.branches=nil
         next.needsRollback=nil
+        if next.usesStyleFirst {
+            if test.recipe.style.isEmpty {next.styleAnchor=nil}
+            else if let root=run.history.compactMap({store.labImage($0)}).last(where:{
+                $0.trial?.kind=="styleBase" && $0.recipe.style==test.recipe.style && $0.trial?.grade.ready==true
+            }) {next.styleAnchor=root.id}
+            else {store.notice="纯画风词对照图已移除，请选择内容基准或新建任务";return}
+        }
         next.best=test.id
         next.current=test.id
         next.pending=nil
@@ -380,6 +387,18 @@ struct ExperimentPanel:View {
             }
             strip
             WorkflowProgress(agent:agent,run:run)
+            if run.usesStyleFirst {
+                if let root=store.labImage(run.styleAnchor),let grade=root.trial?.grade {
+                    DisclosureGroup("纯画风词 \(grade.match) 分 · 最佳配方 \(best?.recipe.artists.count ?? 0) 位画师") {
+                        ComparisonPhoto(reference:nil,test:root,index:1,size:640)
+                            .frame(height:180)
+                        Text(root.recipe.style).textSelection(.enabled)
+                        Text(grade.reason).foregroundStyle(.secondary)
+                    }.font(.footnote)
+                } else {
+                    Text("画风词优先 · 完成画风对照后逐位测试画师").font(.caption).foregroundStyle(Theme.cyan)
+                }
+            }
             if let board=run.bench {BenchDetails(store:store,run:run,board:board)}
             Text(run.status).font(.subheadline.bold()).foregroundStyle(Theme.cyan)
             if !run.detail.isEmpty { Text(run.detail).font(.footnote).foregroundStyle(.secondary) }
@@ -457,7 +476,7 @@ private struct TrialEditor:View {
                         }
                     }
                     Section("指定下一轮 · 每次一项") {
-                        let choices=LabCompiler.choices(run,best:best.recipe,library:store.state.artists+run.options,precision:store.settings.evo.mode)
+                        let choices=run.usesStyleFirst ? store.styleAlternatives(run):LabCompiler.choices(run,best:best.recipe,library:store.state.artists+run.options,precision:store.settings.evo.mode)
                         ForEach(choices,id:\.key) { step in Button(step.label){queue(step)} }
                         if choices.isEmpty { Text("先继续实测，让模型检索候选。") }
                     }

@@ -182,3 +182,29 @@ extension LifecycleUITests {
         XCTAssertEqual(size.value as? String,"1536 × 1024",app.debugDescription)
     }
 }
+
+extension LifecycleUITests {
+    @MainActor func testIndependentCreator55OpensWithoutPhotoOrAPI() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+        app.launch()
+        let tab=app.buttons["tab-7"]
+        XCTAssertTrue(tab.waitForExistence(timeout:20))
+        tab.tap()
+        XCTAssertTrue(app.textFields["creator-name"].waitForExistence(timeout:12))
+        let style=app.buttons["creator-styles"]
+        XCTAssertTrue(style.waitForExistence(timeout:8))
+        let preview=XCTAttachment(data:app.screenshot().pngRepresentation,uniformTypeIdentifier:"public.png")
+        preview.name="ArtistCreator.png"
+        preview.lifetime = .keepAlways
+        add(preview)
+        style.tap()
+        let close=app.buttons["creator-palette-close"]
+        XCTAssertTrue(close.waitForExistence(timeout:12))
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout:8))
+        app.buttons["tab-0"].tap()
+        XCTAssertTrue(app.buttons["generationSize"].waitForExistence(timeout:12))
+    }
+}

@@ -49,6 +49,7 @@ struct Settings: Codable, Equatable {
     var outputPolicy41:Bool?
     var previousTokenLimit:Int?
     var reproduction:Reproduction?
+    var styleFirst:Bool?
     var tokenField = "max_tokens"
     var sendParallelToolParameter = false
     var fixedOutputSize: Bool?
@@ -193,6 +194,7 @@ struct SavedState: Codable {
     var logs: [RunLog] = []
     var assessments: [StyleMatch]?
     var studies:[ArtistStudy]?
+    var creatorDraft:CreatorDraft?
     var lab:LabRun?
     var parkedLabs:[String:LabRun]?
     var localTrials:[TrialMemory]?

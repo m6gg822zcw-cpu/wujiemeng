@@ -315,6 +315,15 @@ enum Disk {
         restoring = false
         Diagnostics.shared.mark("工坊就绪")
     }
+    var creatorWritable:Bool { (ready && writable) || (!ready && !restoring && generationWriter != nil) }
+    var creatorDraft:CreatorDraft {
+        get { state.creatorDraft ?? CreatorDraft() }
+        set {
+            guard creatorWritable,!busy,newValue != state.creatorDraft else {return}
+            state.creatorDraft=newValue
+            save()
+        }
+    }
     var recipe: Recipe? { state.recipes.first { $0.id == currentRecipeID } }
     var prompt: String {
         guard let recipe else { return "" }

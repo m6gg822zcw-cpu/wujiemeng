@@ -4,7 +4,7 @@ struct BenchSettings:View {
     @ObservedObject var store:StudioStore
     private var limit:Int {store.settings.benchPolicy.limit}
     private var eligible:Bool {
-        store.settings.reproduction != .exact && store.preferredFormula==nil && AtlasRoute.allowed(store.settings)
+        !store.newStyleFirst && store.settings.reproduction != .exact && store.preferredFormula==nil && AtlasRoute.allowed(store.settings)
     }
     var body:some View {
         VStack(alignment:.leading,spacing:4) {
@@ -24,7 +24,7 @@ struct BenchSettings:View {
                 Text("按生成张数和模型调用计费，计入每批上限。仅测试入选原方，可关闭。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             } else if limit>0 {
-                Text("原方复现、指定配方或关闭自动查法典时，沿用原流程。").font(.caption).foregroundStyle(.secondary)
+                Text(store.newStyleFirst ? "画风词优先时，按同一主体逐位测试画师。":"原方复现、指定配方或关闭自动查法典时，沿用原流程。").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
